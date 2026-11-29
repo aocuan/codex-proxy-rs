@@ -1,14 +1,25 @@
-//! 从上游分组声明提取实际存在的推理档位，不按型号前缀猜测成员
+//! 从上游分组声明解析思考档位及其来源账号
 
 use crate::transport::Catalog;
-use gateway_core::routing::UpstreamModelId;
+use gateway_core::{
+    account::AccountCatalogObservation,
+    routing::{ReasoningModelVariant, UpstreamModelId},
+};
+use std::collections::BTreeMap;
 
-pub(super) fn variants(catalog: &Catalog) -> Vec<(UpstreamModelId, String, UpstreamModelId)> {
-    let mut variants = Vec::new();
-    let Some(groups) = catalog.grouped_models.as_object() else {
-        return variants;
+pub(super) fn collect(
+    groups: &mut BTreeMap<UpstreamModelId, BTreeMap<String, ReasoningModelVariant>>,
+    catalog: &Catalog,
+    accounts: &[AccountCatalogObservation],
+) {
+    let Some(declarations) = catalog
+        .metadata
+        .get("groupedModels")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
     };
-    for (group, description) in groups {
+    for (group, description) in declarations {
         let Ok(group_id) = UpstreamModelId::new(group) else {
             continue;
         };
@@ -19,10 +30,9 @@ pub(super) fn variants(catalog: &Catalog) -> Vec<(UpstreamModelId, String, Upstr
             let Some(suffix) = level["thinkingSuffix"].as_str() else {
                 continue;
             };
-            if suffix.is_empty()
-                || !suffix
-                    .split('-')
-                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+            if !suffix
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
             {
                 continue;
             }
@@ -31,9 +41,17 @@ pub(super) fn variants(catalog: &Catalog) -> Vec<(UpstreamModelId, String, Upstr
             if catalog.models.contains_key(&target)
                 && let Ok(target) = UpstreamModelId::new(target)
             {
-                variants.push((group_id.clone(), level, target));
+                groups
+                    .entry(group_id.clone())
+                    .or_default()
+                    .entry(level)
+                    .or_insert_with(|| ReasoningModelVariant {
+                        model: target,
+                        accounts: Default::default(),
+                    })
+                    .accounts
+                    .extend(accounts.iter().map(|account| account.account_id.clone()));
             }
         }
     }
-    variants
 }

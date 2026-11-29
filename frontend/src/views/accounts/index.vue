@@ -277,6 +277,7 @@ const {
   editingAccount,
   name: editingName,
   notes: editingNotes,
+  platformIcon: editingPlatformIcon,
   schedulingEnabled,
   concurrencyLimit: editingConcurrencyLimit,
   weight: editingWeight,
@@ -453,7 +454,8 @@ const {
 
             <template #provider="{ row }">
               <ProviderIconGroup
-                :provider="row.provider"
+                class="[&_svg]:size-3.25"
+                :platform-icon="row.platformIcon" :provider="row.provider"
                 :authentication-kind="row.authenticationKind"
               />
             </template>
@@ -574,7 +576,7 @@ const {
       :error="importTaskError"
       @select="importTasks.select"
       @stop="importTasks.stop"
-      @after-leave="importTasks.refresh(true)"
+      @closed="importTasks.refresh(true)"
       @view-accounts="showImportTasks = false; loadAccounts()"
     />
 
@@ -590,13 +592,14 @@ const {
       :saving="creatingAccount"
       @create="handleCreate"
       @generate-oauth="handleAuthorizeOAuth"
-      @after-leave="clearCreate"
+      @closed="clearCreate"
     />
 
     <AccountEditModal
       v-model="showEditModal"
       v-model:name="editingName"
       v-model:notes="editingNotes"
+      v-model:platform-icon="editingPlatformIcon"
       v-model:enabled="schedulingEnabled"
       v-model:concurrency-limit="editingConcurrencyLimit"
       v-model:weight="editingWeight"

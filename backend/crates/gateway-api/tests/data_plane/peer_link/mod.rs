@@ -91,6 +91,7 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
         last_error_message: None,
     };
     *fixture.account.lock().unwrap() = Some(AccountPageItem {
+        platform_icon: None,
         protection_rules: Vec::new(),
         capacity: AccountCapacity {
             used_slots: None,
@@ -135,6 +136,7 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
         paused_windows: Vec::new(),
         upstream: None,
         plan_type: Some("pro".into()),
+        plan_type_display: None,
         observed_at: Some(now),
         refresh_token_expires_at: None,
         windows: vec![ProviderQuotaWindow {

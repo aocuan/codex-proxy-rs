@@ -17,7 +17,9 @@ use gateway_core::engine::provider::{
     ProviderRequestObservation, ProviderSelectionObservation, ProviderStream,
 };
 use gateway_core::engine::upstream_adapter::UpstreamAdapterSelection;
-use gateway_core::engine::{AttemptContext, AttemptTransport, ContinuationAttempt};
+use gateway_core::engine::{
+    AttemptContext, AttemptTransport, ClientReplayTrigger, ContinuationAttempt,
+};
 use gateway_core::error::{
     ClientVisibleUpstreamError, ClientVisibleUpstreamResponse, ContinuationFailure,
     ContinuationRecoveryDisposition, OpaqueUpstreamValue, ProviderConnectionObservation,
@@ -80,9 +82,8 @@ use crate::transport::diagnostics::{
     CodexFailureCategory, CodexUpstreamFailure, CodexUpstreamSendPhase,
 };
 use crate::transport::protocol::responses::{
-    CodexResponsesRequest, PREVIOUS_RESPONSE_NOT_FOUND_CODE, PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE,
-    PreviousResponseScope, ResponseEventSignals, TransportRequirement, fast_policy_tier,
-    transport_requirement,
+    CodexResponsesRequest, PreviousResponseScope, ResponseEventSignals, TransportRequirement,
+    fast_policy_tier, transport_requirement,
 };
 use crate::transport::request::{
     CodexRequestEncodeError, RequestAccountScope, align_structured_location_fields,
@@ -101,6 +102,7 @@ use crate::transport::{
     CodexUpstreamDiagnostics, CodexWebSocketPool, endpoint_url,
 };
 
+mod chat;
 mod execution;
 mod failure;
 mod guardian;
@@ -304,22 +306,26 @@ impl CodexProvider {
             .peer_route()
             .filter(|_| self.selector.is_peer(account))
             .cloned();
-        let Some(profile) = context.request_profile() else {
-            return Ok(client);
-        };
-        let profile = serde_json::from_value(Value::Object(profile.expose_to_provider().clone()))
+        let profile = match context.request_profile() {
+            None => self.client.profile_state().snapshot(),
+            Some(profile) => serde_json::from_value::<crate::profile::CodexWireProfile>(
+                Value::Object(profile.expose_to_provider().clone()),
+            )
             .map_err(|error: serde_json::Error| {
-            let diagnostic = ProviderDiagnostic::new(format!(
-                "OpenAI request profile decoding failed: {:?}, line={}, column={}",
-                error.classify(),
-                error.line(),
-                error.column(),
-            ))
-            .with_classification("prepare", "request_profile_decode_failed");
-            provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent)
-                .with_diagnostic(diagnostic)
-        })?;
-        Ok(client.with_request_profile(profile))
+                let diagnostic = ProviderDiagnostic::new(format!(
+                    "OpenAI request profile decoding failed: {:?}, line={}, column={}",
+                    error.classify(),
+                    error.line(),
+                    error.column(),
+                ))
+                .with_classification("prepare", "request_profile_decode_failed");
+                provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent)
+                    .with_diagnostic(diagnostic)
+            })?,
+        };
+        client = client.with_websocket_settings(*context.openai_websocket_pool());
+        Ok(client
+            .with_request_profile(profile.with_request_settings(context.openai_request_settings())))
     }
 
     // Provider 构造集中装配独立领域服务和透明传输依赖，拆分参数会模糊所有权
@@ -419,7 +425,9 @@ impl Provider for CodexProvider {
         settings: &gateway_core::settings::SettingsValues,
     ) -> Option<UpstreamModelId> {
         guardian::review_model(
-            settings.openai_oauth_guardian_review_model(),
+            settings
+                .openai_request_settings()
+                .oauth_guardian_review_model,
             model,
             operation,
             previous,
@@ -613,11 +621,15 @@ impl Provider for CodexProvider {
         Option<Vec<gateway_core::routing::ProviderModelDescriptor>>,
         gateway_core::routing::ProviderCatalogUnavailable,
     > {
-        if protocol != "codex" {
+        if !matches!(
+            protocol,
+            gateway_protocol::openai::OPENAI_PROTOCOL
+                | gateway_protocol::anthropic::ANTHROPIC_PROTOCOL
+        ) {
             return Ok(None);
         }
         self.catalog
-            .client_model_catalog(scope)
+            .client_model_catalog(scope, protocol)
             .await
             .map(Some)
             .map_err(|_| gateway_core::routing::ProviderCatalogUnavailable)
@@ -740,12 +752,13 @@ impl Provider for CodexProvider {
             &[],
             context.client_api_key_ref(),
         );
-        if context.continuation_attempt() == ContinuationAttempt::RotateForClientReplay
+        if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
-                || context.account_selection_policy().account_affinity()
-                    == AccountAffinity::Relaxed)
+                || (trigger == ClientReplayTrigger::UpstreamCapacity
+                    && context.account_selection_policy().account_affinity()
+                        == AccountAffinity::Relaxed))
         {
-            // 没有可持续的会话绑定就无法保证完整历史使用替代账号，交回原始容量错误
+            // 上游过载时宽松亲和无法固定替代账号；本地排队超时则可按实时空位调度完整请求
             return Err(provider_error(
                 ProviderErrorKind::NoEligibleAccount,
                 UpstreamSendState::NotSent,
@@ -761,6 +774,7 @@ impl Provider for CodexProvider {
             self.selector
                 .select_with_cyber_policy(
                     &SelectCodexCredential {
+                        protocol: generate.protocol_payload().protocol(),
                         upstream_model: upstream_model.as_str(),
                         request_url: &self.responses_url,
                         attempt: &context,
@@ -772,7 +786,25 @@ impl Provider for CodexProvider {
                     guardian,
                 )
                 .await
-                .map_err(map_selection_error)
+                .map_err(|error| {
+                    let can_request_replay = matches!(
+                        error,
+                        CredentialSelectionError::QueueRejected(
+                            gateway_core::concurrency::QueueRejection::Timeout
+                        )
+                    ) && context.continuation_attempt()
+                        == ContinuationAttempt::Native
+                        && !adapted
+                        && selection_session_affinity.is_some();
+                    let error = map_selection_error(error);
+                    if can_request_replay {
+                        error.with_continuation_recovery_disposition(
+                            ContinuationRecoveryDisposition::ClientReplayRequired,
+                        )
+                    } else {
+                        error
+                    }
+                })
         };
         // 恢复期间排队也消耗启动窗口；只包住选账号，不限制业务响应时长
         let lease = if let Some(remaining) = context.connection_budget().startup_remaining() {
@@ -794,9 +826,13 @@ impl Provider for CodexProvider {
                 CredentialSelectionError::NoEligibleCredential,
             ));
         }
-        if context.continuation_attempt() == ContinuationAttempt::RotateForClientReplay {
+        if matches!(
+            context.continuation_attempt(),
+            ContinuationAttempt::RotateForClientReplay(_)
+        ) {
             // Core 已确认允许换号；选号器迁移共享绑定后，完整历史仍须由客户端提供
             // 不将旧账号的 previous_response_id 或增量输入发送给替代账号
+            lease.release().await.map_err(map_selection_error)?;
             return Err(continuation_replay_required_error("account_rotated"));
         }
         let adapter = context.upstream_adapter_for_account(
@@ -933,7 +969,6 @@ impl CodexProvider {
         );
         let mut upstream = encode_generate_payload(&generate, upstream_model.as_str())
             .map_err(map_request_error)?;
-        gateway_protocol::anthropic::strip_foreign_reasoning_for_responses(upstream.body_mut());
         upstream.client_account_follow_only = crate::request_identity::follows_session_with_headers(
             generate.protocol_payload().body(),
             generate.protocol_payload().context(),
@@ -959,7 +994,7 @@ impl CodexProvider {
         let continuation_requested = processed.continuation_requested;
         if !context.is_diagnostic_required_account() {
             self.selector
-                .validate_translated_selection(
+                .validate_selected_affinity(
                     &mut lease,
                     processed.session_affinity.as_ref(),
                     processed.cyber_policy_session_key.as_ref(),
@@ -1024,7 +1059,8 @@ impl CodexProvider {
                         ContinuationAttempt::ReplayOwner | ContinuationAttempt::ReplayAny => {
                             PreviousResponseScope::ExternalUnknown
                         }
-                        ContinuationAttempt::None | ContinuationAttempt::RotateForClientReplay => {
+                        ContinuationAttempt::None
+                        | ContinuationAttempt::RotateForClientReplay(_) => {
                             PreviousResponseScope::ExternalUnknown
                         }
                     };
@@ -1138,7 +1174,7 @@ impl CodexProvider {
             apply_codex_request_country(
                 upstream_request.body_mut(),
                 location,
-                context.openai_request_country(),
+                &context.openai_request_settings().request_country,
             );
         }
         align_structured_location_fields(upstream_request.body_mut(), location);
@@ -1281,5 +1317,47 @@ impl CodexProvider {
         } else {
             stream
         })
+    }
+}
+
+impl CodexProvider {
+    // 原生协议严格匹配已选账号，只有 Chat 进入内置转换装配
+    async fn execute_selected_protocol_generate(
+        self: Arc<Self>,
+        operation: Operation,
+        headers: Vec<MiddlewareHeader>,
+        model: UpstreamModelId,
+        context: AttemptContext,
+        selected: SelectedGenerate,
+    ) -> Result<ProviderStream, ProviderError> {
+        if operation.capability_requirements() != selected.frozen_requirements {
+            return Err(ProviderError::invalid_request(
+                "Middleware changed generation capabilities after account selection.",
+            ));
+        }
+        match (
+            operation.protocol(),
+            selected.lease.authentication().api_protocol(),
+        ) {
+            (gateway_protocol::chat_completions::CHAT_PROTOCOL, _) => {
+                self.execute_selected_chat(operation, headers, model, context, selected)
+                    .await
+            }
+            (OPENAI_PROTOCOL, crate::credential::ApiKeyProtocol::Responses) => {
+                self.execute_selected_generate(operation, headers, model, context, selected)
+                    .await
+            }
+            (
+                gateway_protocol::anthropic::ANTHROPIC_PROTOCOL,
+                crate::credential::ApiKeyProtocol::Messages,
+            ) => {
+                self.execute_native_messages(operation, headers, model, context, selected)
+                    .await
+            }
+            _ => Err(provider_error(
+                ProviderErrorKind::Unsupported,
+                UpstreamSendState::NotSent,
+            )),
+        }
     }
 }

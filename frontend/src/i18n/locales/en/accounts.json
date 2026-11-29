@@ -1,5 +1,10 @@
 {
   "accounts": {
+    "platformIcon": {
+      "label": "Account icon",
+      "default": "Default icon",
+      "clear": "Reset to default"
+    },
     "quotaSettings": {
       "badge": "Quota paused",
       "title": "Quota bucket settings",
@@ -53,6 +58,7 @@
       "forecastWeeklyMonthlyQuota": "Forecast weekly/monthly quota",
       "queryUnsupported": "Upstream quota queries are not supported",
       "quotaDetails": "Quota details",
+      "quotaManagement": "Quota management",
       "viewDetails": "View {detailTitle} details",
       "details": "{detailTitle} details",
       "statisticalMethod": "Statistical method",
@@ -249,9 +255,9 @@
       "cleanupRemove": "Remove",
       "cleanupSelected": "Remove ({count})"
     },
-    "notes": {
-      "viewAccountNotes": "View account notes",
-      "title": "Account notes"
+    "identity": {
+      "notes": "Account notes",
+      "email": "Account email"
     },
     "overview": {
       "totalAccounts": "Total accounts",
@@ -362,8 +368,8 @@
       "batchImport": "Batch",
       "selectAccountPlatform": "Select account platform",
       "accountPlatform": "Account platform",
-      "maximumWordsOptional": "Maximum 500 words, optional",
-      "namePlaceholder": "Optional, applies only when importing one account",
+      "notesPlaceholder": "Up to 500 characters",
+      "namePlaceholder": "Leave blank to keep the original name. Applies to single-account imports.",
       "copyAccount": "Copy account",
       "accountCopied": "Account copied",
       "howToAddAccount": "How to add an account",
@@ -561,7 +567,6 @@
       "weeklyThreshold": "Weekly quota remaining ≤ {percent}%",
       "minutesInAdvance": "{leadMinutes} min in advance",
       "nextUse": "Scheduled expiry use: {nextConsumeAtDisplay}",
-      "limitReset": "Limit reset",
       "confirmLastReset": "Confirm last reset",
       "confirmResetAmount": "Confirm reset amount",
       "pendingAction": "View reset credits, an operation is awaiting confirmation",
@@ -685,7 +690,6 @@
       "startsOnNextUse": "Starts on next use",
       "link": "CPR Link",
       "observedAt": "Updated {time}",
-      "stale": "Data expired",
       "unauthorized": "Upstream access denied",
       "sharingDisabled": "Upstream sharing is disabled",
       "unsupported": "Upstream does not support CPR Link",

@@ -25,6 +25,7 @@ mod search_model_access;
 mod selection_retry;
 mod session_binding;
 mod timing;
+mod transport;
 mod turn_state;
 mod upstream_adapter;
 
@@ -40,8 +41,8 @@ use chrono::Utc;
 use futures::{SinkExt, StreamExt, future::BoxFuture};
 use gateway_core::account::{
     AccountFeedbackStats, AccountWeight, CredentialState, FastMode, OpaqueProviderData,
-    OpenAiRequestCountry, ProviderAccountId, ProviderAccountStore as _, QuotaAccessChange,
-    QuotaAccessState, QuotaEvidence, QuotaObservation, QuotaState,
+    ProviderAccountId, ProviderAccountStore as _, QuotaAccessChange, QuotaAccessState,
+    QuotaEvidence, QuotaObservation, QuotaState,
 };
 use gateway_core::engine::continuation::{
     ContinuationBinding, NativeContinuationPin, PreviousResponseId,
@@ -54,8 +55,8 @@ use gateway_core::engine::middleware::{
 use gateway_core::engine::probe::AccountProbeTarget;
 use gateway_core::engine::provider::{Provider as _, ProviderRequest};
 use gateway_core::engine::{
-    AccountAttemptContext, AttemptContext, AttemptTransport, ContinuationAttempt, ModelRequestId,
-    ProviderAccountStateOwner, RequestAttemptContext,
+    AccountAttemptContext, AttemptContext, AttemptTransport, ClientReplayTrigger,
+    ContinuationAttempt, ModelRequestId, ProviderAccountStateOwner, RequestAttemptContext,
 };
 use gateway_core::error::{
     ContinuationFailure, ContinuationRecoveryDisposition, PreDeliveryRetry, ProviderErrorKind,
@@ -74,6 +75,7 @@ use gateway_core::routing::{
     ProviderKind, ProviderModel, PublicModelId, RoutingContext, RuntimeAccount,
     RuntimeAccountDirectory, RuntimeSnapshot, UpstreamModelId,
 };
+use gateway_core::settings::OpenAiRequestCountry;
 use gateway_core::settings::SettingsValues;
 use gateway_core::upstream::UpstreamSendState;
 use provider_openai::config::DEFAULT_STREAM_MAX_RETRIES;
@@ -186,114 +188,66 @@ async fn invalid_request_profile_preserves_diagnostic_before_any_upstream_send()
 }
 
 #[tokio::test]
-async fn native_openai_translates_a_non_native_source_before_encoding() {
+async fn native_openai_rejects_foreign_harness_before_middleware_rewriting() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/codex/responses"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(CAPTURE_COMPLETED_SSE),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let translations = Arc::new(Mutex::new(0_usize));
+    let rewrites = Arc::new(Mutex::new(0_usize));
     let source = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(
             "example-source",
             Map::from_iter([("opaque".to_owned(), json!("source-only"))]),
         )
-        .unwrap()
-        .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
+        .unwrap(),
     ));
-    let mut stream = provider_with_base_url(&store, server.uri())
+    let error = provider_with_base_url(&store, server.uri())
         .execute(
             planned_request("openai", source),
             context_with_middleware(
-                "req_native_translate",
-                Arc::new(TranslationMiddleware {
-                    translations: Arc::clone(&translations),
-                    target: Map::from_iter([
-                        ("model".to_owned(), json!("ignored-by-forced-model")),
-                        ("input".to_owned(), json!("translated")),
-                        ("stream".to_owned(), json!(true)),
-                    ]),
+                "req_no_foreign_rewrite",
+                Arc::new(RequestRewriteMiddleware {
+                    rewrites: Arc::clone(&rewrites),
+                    target: json!({"model":"ignored","input":"rewritten"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
                 }),
                 FastMode::Default,
             ),
         )
         .await
-        .expect("registered translation should run before native encoding");
-    assert!(server.received_requests().await.unwrap().is_empty());
-    while let Some(event) = stream.next().await {
-        event.expect("translated request response");
-    }
-    assert_eq!(*translations.lock().unwrap(), 1);
-    let requests = server.received_requests().await.unwrap();
-    let sent = captured_request_body(&requests[0]);
-    assert_eq!(sent["input"][0]["content"][0]["text"], "translated");
-    assert_eq!(sent["model"], "gpt-5.4");
-}
-
-#[tokio::test]
-async fn native_openai_rejects_missing_translation_before_send() {
-    let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, "acct_provider_contract").await;
-    let server = MockServer::start().await;
-    let source = Operation::Generate(GenerateRequest::from_protocol_payload(
-        ProtocolPayload::json_object(
-            "example-source",
-            Map::from_iter([("opaque".to_owned(), json!("source-only"))]),
-        )
-        .unwrap()
-        .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
-    ));
-    let error = match provider_with_base_url(&store, server.uri())
-        .execute(
-            planned_request("openai", source),
-            context_with_middleware(
-                "req_native_translate_missing",
-                Arc::new(PassThroughMiddleware),
-                FastMode::Default,
-            ),
-        )
-        .await
-    {
-        Ok(_) => panic!("missing translation pair must be explicit"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), ProviderErrorKind::InvalidRequest);
+        .err()
+        .expect("middleware cannot authorize a foreign native harness");
+    assert_eq!(error.kind(), ProviderErrorKind::NoEligibleAccount);
     assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    assert_eq!(*rewrites.lock().unwrap(), 0);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn native_openai_rejects_capability_expanding_translation_before_send() {
+async fn native_openai_rejects_capability_expanding_rewrite_before_send() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;
     let server = MockServer::start().await;
     let source = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(
-            "example-source",
-            Map::from_iter([("opaque".to_owned(), json!("source-only"))]),
+            "openai",
+            Map::from_iter([("input".to_owned(), json!("source-only"))]),
         )
         .unwrap()
         .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
     ));
-    let translations = Arc::new(Mutex::new(0));
+    let rewrites = Arc::new(Mutex::new(0));
     let error = match provider_with_base_url(&store, server.uri())
         .execute(
             planned_request("openai", source),
             context_with_middleware(
                 "req_native_translate_expansion",
-                Arc::new(TranslationMiddleware {
-                    translations: Arc::clone(&translations),
+                Arc::new(RequestRewriteMiddleware {
+                    rewrites: Arc::clone(&rewrites),
                     target: json!({
                         "model":"ignored-by-forced-model",
-                        "input":"translated",
+                        "input":"rewritten",
                         "tools":[{"type":"function", "name":"new_capability"}]
                     })
                     .as_object()
@@ -305,17 +259,17 @@ async fn native_openai_rejects_capability_expanding_translation_before_send() {
         )
         .await
     {
-        Ok(_) => panic!("translation cannot expand routed capabilities"),
+        Ok(_) => panic!("rewrite cannot expand routed capabilities"),
         Err(error) => error,
     };
     assert_eq!(error.kind(), ProviderErrorKind::InvalidRequest);
     assert_eq!(error.send_state(), UpstreamSendState::NotSent);
-    assert_eq!(*translations.lock().unwrap(), 1);
+    assert_eq!(*rewrites.lock().unwrap(), 1);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn native_openai_revalidates_translated_transport_without_reselecting() {
+async fn native_openai_revalidates_rewritten_transport_without_reselecting() {
     let store = Arc::new(MemoryAccountStore::default());
     let upstream = MockServer::start().await;
     store
@@ -327,8 +281,8 @@ async fn native_openai_revalidates_translated_transport_without_reselecting() {
         .await;
     let source = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(
-            "example-source",
-            Map::from_iter([("opaque".to_owned(), json!("source-only"))]),
+            "openai",
+            Map::from_iter([("input".to_owned(), json!("source-only"))]),
         )
         .unwrap()
         .with_context(Map::from_iter([("use_websocket".to_owned(), json!(true))])),
@@ -338,8 +292,8 @@ async fn native_openai_revalidates_translated_transport_without_reselecting() {
             planned_request("openai", source),
             context_with_middleware(
                 "req_native_translate_transport",
-                Arc::new(TranslationMiddleware {
-                    translations: Arc::new(Mutex::new(0)),
+                Arc::new(RequestRewriteMiddleware {
+                    rewrites: Arc::new(Mutex::new(0)),
                     target: json!({
                         "model": "ignored-by-forced-model",
                         "input": [],
@@ -355,7 +309,7 @@ async fn native_openai_revalidates_translated_transport_without_reselecting() {
         )
         .await
     {
-        Ok(_) => panic!("selected HTTP account cannot satisfy translated WebSocket request"),
+        Ok(_) => panic!("selected HTTP account cannot satisfy rewritten WebSocket request"),
         Err(error) => error,
     };
     assert_eq!(error.kind(), ProviderErrorKind::Unsupported);
@@ -364,19 +318,19 @@ async fn native_openai_revalidates_translated_transport_without_reselecting() {
 }
 
 #[tokio::test]
-async fn native_openai_claims_translated_session_affinity_before_send() {
+async fn native_openai_claims_rewritten_session_affinity_before_send() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;
     let server = MockServer::start().await;
     let affinity = Arc::new(MemorySessionAffinity::default());
     let source = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(
-            "example-source",
-            Map::from_iter([("opaque".to_owned(), json!("source-only"))]),
+            "openai",
+            Map::from_iter([("input".to_owned(), json!("source-only"))]),
         )
         .unwrap()
         .with_context(Map::from_iter([
-            ("session_id".to_owned(), json!("translated-session")),
+            ("session_id".to_owned(), json!("rewritten-session")),
             ("use_websocket".to_owned(), json!(false)),
         ])),
     ));
@@ -385,11 +339,11 @@ async fn native_openai_claims_translated_session_affinity_before_send() {
             planned_request("openai", source),
             context_with_middleware(
                 "req_native_translate_affinity",
-                Arc::new(TranslationMiddleware {
-                    translations: Arc::new(Mutex::new(0)),
+                Arc::new(RequestRewriteMiddleware {
+                    rewrites: Arc::new(Mutex::new(0)),
                     target: json!({
                         "model": "ignored-by-forced-model",
-                        "input": "translated",
+                        "input": "rewritten",
                         "stream": true
                     })
                     .as_object()
@@ -400,7 +354,7 @@ async fn native_openai_claims_translated_session_affinity_before_send() {
             ),
         )
         .await
-        .expect("translated session should keep the selected account");
+        .expect("rewritten session should keep the selected account");
     assert_eq!(
         stream.metadata().provider_account_id().as_str(),
         "acct_provider_contract"
@@ -1617,12 +1571,12 @@ fn global_request_location() -> gateway_core::account::RequestLocation {
 }
 
 #[derive(Debug)]
-struct TranslationMiddleware {
-    translations: Arc<Mutex<usize>>,
+struct RequestRewriteMiddleware {
+    rewrites: Arc<Mutex<usize>>,
     target: Map<String, Value>,
 }
 
-impl MiddlewarePlan for TranslationMiddleware {
+impl MiddlewarePlan for RequestRewriteMiddleware {
     fn handle(
         &self,
         context: MiddlewareContext,
@@ -1631,7 +1585,7 @@ impl MiddlewarePlan for TranslationMiddleware {
     ) -> BoxFuture<'static, Result<MiddlewareResponse, MiddlewareError>> {
         assert_eq!(context.mount(), MiddlewareMount::Attempt);
         assert!(context.account_id().is_some());
-        *self.translations.lock().unwrap() += 1;
+        *self.rewrites.lock().unwrap() += 1;
         let headers = request.headers().to_vec();
         next.run(
             request
@@ -1643,20 +1597,6 @@ impl MiddlewarePlan for TranslationMiddleware {
                 )
                 .unwrap(),
         )
-    }
-}
-
-#[derive(Debug)]
-struct PassThroughMiddleware;
-
-impl MiddlewarePlan for PassThroughMiddleware {
-    fn handle(
-        &self,
-        _: MiddlewareContext,
-        request: MiddlewareRequest,
-        next: MiddlewareNext,
-    ) -> BoxFuture<'static, Result<MiddlewareResponse, MiddlewareError>> {
-        next.run(request)
     }
 }
 
@@ -1858,7 +1798,10 @@ fn context_with_request_settings(
             ClientApiKeyId::new("key_openai_contract").expect("client key id"),
         )
         .with_request_location(location)
-        .with_openai_request_country(country)
+        .with_openai_request_settings(gateway_core::settings::OpenAiRequestSettings {
+            request_country: country,
+            ..Default::default()
+        })
         .with_request_profile(profile),
         NonZeroU32::new(1).expect("attempt"),
         SystemTime::now() + Duration::from_secs(30),
@@ -2560,7 +2503,7 @@ async fn snapshot_retry_rechecks_account_availability_without_sending() {
             panic!("{change} account must not produce an upstream stream");
         };
         let expected = if change == "exhausted" {
-            ProviderErrorKind::QuotaExhausted
+            ProviderErrorKind::AccountPoolQuotaExhausted
         } else {
             ProviderErrorKind::NoEligibleAccount
         };
@@ -2783,12 +2726,16 @@ async fn exhausted_account_pool_returns_usage_limit_before_http_or_websocket_net
         else {
             panic!("exhausted pool must fail before opening an upstream stream");
         };
-        assert_eq!(error.kind(), ProviderErrorKind::QuotaExhausted);
+        assert_eq!(error.kind(), ProviderErrorKind::AccountPoolQuotaExhausted);
         assert_eq!(error.send_state(), UpstreamSendState::NotSent);
         assert_eq!(error.upstream_status(), None);
-        let detail = error.client_visible_upstream_error().expect("quota detail");
-        assert_eq!(detail.error_type(), Some("usage_limit_reached"));
-        assert_eq!(detail.code(), Some("usage_limit_reached"));
+        let gateway = gateway_core::error::GatewayError::from_provider(&error);
+        assert_eq!(gateway.kind().as_str(), "account_pool_quota_exhausted");
+        assert_eq!(
+            gateway.diagnostic().map(|diagnostic| diagnostic.as_str()),
+            Some("网关可选账号的额度均已用完")
+        );
+        assert!(error.client_visible_upstream_error().is_none());
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
@@ -2870,7 +2817,7 @@ async fn exhausted_pinned_account_keeps_quota_cause_for_native_continuation_reco
     else {
         panic!("native continuation cannot use the other account before recovery");
     };
-    assert_eq!(error.kind(), ProviderErrorKind::QuotaExhausted);
+    assert_eq!(error.kind(), ProviderErrorKind::AccountPoolQuotaExhausted);
     assert_eq!(error.send_state(), UpstreamSendState::NotSent);
 }
 
@@ -5462,12 +5409,11 @@ async fn check_request_size_fallback(advertised: bool) {
                 let mut completed = false;
                 while let Some(event) = stream.next().await {
                     let event = event.unwrap();
-                    if let Some(state) = event.session_update() {
-                        assert_eq!(state.prefers_websocket_reconnect(), index == 0);
-                    }
-                    completed |= event
+                    let terminal = event
                         .wire_event()
                         .is_some_and(|wire| wire.event_type() == Some("response.completed"));
+                    assert_eq!(event.prefers_websocket_reconnect(), terminal && index == 0);
+                    completed |= terminal;
                 }
                 assert!(completed);
             }
@@ -5742,12 +5688,12 @@ async fn oversized_websocket_http_response_continues_with_client_tool_history_re
         if let Some(wire) = event.wire_event()
             && wire.event_type() == Some("response.completed")
         {
+            assert!(event.prefers_websocket_reconnect());
             output = wire.data().pointer("/response/output").cloned();
         }
     }
     drop(first);
     let state = state.expect("HTTP response publishes replay requirement");
-    assert!(state.prefers_websocket_reconnect());
     assert_eq!(state.payload()["continuation_scope"], "replay_required");
     let tool_output =
         json!({"type": "function_call_output", "call_id": "call_large", "output": "done"});
@@ -6363,6 +6309,110 @@ async fn opaque_provider_options_do_not_change_openai_account_selection() {
 
     assert_eq!(error.kind(), ProviderErrorKind::NoEligibleAccount);
     assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+}
+
+#[tokio::test]
+async fn runtime_routing_headers_override_request_identity_and_clear_when_unset() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider = provider_with_base_url(&store, server.uri());
+    let selection = OpaqueProviderData::new(
+        json!({
+            "client":"cli", "platform":"linux", "versionMode":"fixed", "codexVersion":"1.0.0"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let profile = provider.resolve_request_profile(&selection).unwrap();
+    let mut stale_profile = profile.expose_to_provider().clone();
+    stale_profile.insert("residency".into(), json!("stale-region"));
+    for (index, profile) in [None, Some(OpaqueProviderData::new(stale_profile))]
+        .into_iter()
+        .enumerate()
+    {
+        let settings = if index == 0 {
+            gateway_core::settings::OpenAiRequestSettings {
+                account_routing_override: Some("us_cr".to_owned()),
+                ..Default::default()
+            }
+        } else {
+            gateway_core::settings::OpenAiRequestSettings {
+                residency: None,
+                account_routing_override: None,
+                ..Default::default()
+            }
+        };
+        let context = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_routing_{index}")).unwrap(),
+                ClientApiKeyId::new("key_routing").unwrap(),
+            )
+            .with_openai_request_settings(settings)
+            .with_request_profile(profile),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(
+                BTreeSet::new(),
+                Some(ProviderAccountId::new("acct_provider_contract").unwrap()),
+                None,
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            json!({"model":"gpt-5.4","input":"hello"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap()
+        .with_context(Map::from_iter([("use_websocket".into(), json!(false))]));
+        let mut stream = Arc::clone(&provider)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(GenerateRequest::from_protocol_payload(payload)),
+                ),
+                context,
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests[0].headers["x-openai-internal-codex-residency"],
+        "us"
+    );
+    assert_eq!(
+        requests[0].headers["x-openai-account-routing-override"],
+        "us_cr"
+    );
+    assert!(
+        !requests[1]
+            .headers
+            .contains_key("x-openai-internal-codex-residency")
+    );
+    assert!(
+        !requests[1]
+            .headers
+            .contains_key("x-openai-account-routing-override")
+    );
 }
 
 const KEY_INSTALLATION_SEED: &str = "3b11bc82-c666-417d-b9ff-2a34fd040385";
@@ -11124,7 +11174,7 @@ async fn provider_compiles_catalog_presentation_for_codex_models() {
         .query_client_model_catalog(
             &ClientApiKeyId::new("key_catalog").unwrap(),
             &scope,
-            "codex",
+            "openai",
             "0.154.0",
             None,
         )
@@ -12042,7 +12092,7 @@ async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentica
             .query_client_model_catalog(
                 &ClientApiKeyId::new("key_catalog").unwrap(),
                 &contract_account_scope(),
-                "codex",
+                "openai",
                 "1.0.0",
                 None,
             )
@@ -12775,6 +12825,109 @@ async fn late_quota_continuation_rejection_requires_client_replay_before_output(
 }
 
 #[tokio::test]
+async fn native_queue_recovery_checks_an_immediate_spare_in_each_affinity_mode() {
+    use gateway_core::account::AccountAffinity::{Preferred, Relaxed, Strict};
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+    for mode in [Strict, Preferred, Relaxed] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let owner = ProviderAccountId::new("acct_provider_contract").unwrap();
+        create_account(&store, owner.as_str()).await;
+        create_account(&store, "acct_affinity_switch_b").await;
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        leases.busy_accounts.lock().unwrap().insert(owner.clone());
+        let server = MockServer::start().await;
+        let (provider, _) = provider_and_quota_with_affinity_and_base_url_and_leases(
+            &store,
+            Arc::new(MemorySessionAffinity::default()),
+            server.uri(),
+            Arc::clone(&leases),
+            0,
+        );
+        let kind = ProviderKind::new("openai").unwrap();
+        let key = ClientApiKeyId::new("key_openai_contract").unwrap();
+        let pin = NativeContinuationPin::new(
+            PreviousResponseId::new("resp_previous"),
+            PreviousResponseId::new("resp_previous"),
+            key.clone(),
+            kind,
+            owner.clone(),
+        );
+        let select = |attempt, excluded, timeout| {
+            let context = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new("req_queue_recovery").unwrap(),
+                    key.clone(),
+                ),
+                NonZeroU32::MIN,
+                SystemTime::now() + Duration::from_secs(10),
+                account_policy()
+                    .with_account_affinity(mode)
+                    .with_queue(ConcurrencyQueuePolicy {
+                        max_waiting: 3,
+                        timeout,
+                    }),
+                AccountAttemptContext::new(excluded, None, None)
+                    .with_account_scope(contract_account_scope()),
+                Some(ContinuationBinding::Pinned(pin.clone())),
+                CancellationToken::new(),
+            )
+            .with_continuation_attempt(attempt);
+            Arc::clone(&provider).execute(
+                planned_request("openai", quota_continuation_operation(true)),
+                context,
+            )
+        };
+        let native = select(
+            ContinuationAttempt::Native,
+            BTreeSet::new(),
+            Duration::from_millis(30),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(native.kind(), ProviderErrorKind::ConcurrencyQueueTimeout);
+        assert_eq!(
+            native.continuation_recovery_disposition(),
+            Some(ContinuationRecoveryDisposition::ClientReplayRequired)
+        );
+        assert!(native.client_visible_upstream_error().is_none());
+
+        for busy in [true, false] {
+            *leases.busy.lock().unwrap() = busy;
+            let replacement = tokio::time::timeout(
+                Duration::from_secs(1),
+                select(
+                    ContinuationAttempt::RotateForClientReplay(
+                        ClientReplayTrigger::AccountQueueTimeout,
+                    ),
+                    BTreeSet::from([owner.clone()]),
+                    Duration::from_secs(5),
+                ),
+            )
+            .await
+            .expect("replacement must not queue")
+            .err()
+            .unwrap();
+            assert_eq!(replacement.send_state(), UpstreamSendState::NotSent);
+            assert_eq!(
+                replacement
+                    .client_visible_upstream_error()
+                    .and_then(|e| e.code()),
+                (!busy).then_some("previous_response_not_found")
+            );
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| !r.url.path().ends_with("/responses"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn client_replay_rotation_without_session_identity_does_not_select_or_send() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;
@@ -12788,7 +12941,7 @@ async fn client_replay_rotation_without_session_identity_does_not_select_or_send
                 "client-previous",
                 "upstream-previous",
                 2,
-                ContinuationAttempt::RotateForClientReplay,
+                ContinuationAttempt::RotateForClientReplay(ClientReplayTrigger::UpstreamCapacity),
             ),
         )
         .await
@@ -12930,7 +13083,9 @@ async fn continuation_full_client_replay_selects_another_account() {
                 Some(ContinuationBinding::Pinned(pin)),
                 CancellationToken::new(),
             )
-            .with_continuation_attempt(ContinuationAttempt::RotateForClientReplay);
+            .with_continuation_attempt(ContinuationAttempt::RotateForClientReplay(
+                ClientReplayTrigger::UpstreamCapacity,
+            ));
             error = Arc::clone(&provider)
                 .execute(
                     planned_request("openai", quota_continuation_operation(true)),

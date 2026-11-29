@@ -1,5 +1,10 @@
 {
   "accounts": {
+    "platformIcon": {
+      "label": "账号图标",
+      "default": "默认图标",
+      "clear": "恢复默认"
+    },
     "quotaSettings": {
       "badge": "额度暂停",
       "title": "额度桶设置",
@@ -53,6 +58,7 @@
       "forecastWeeklyMonthlyQuota": "预测周/月额度",
       "queryUnsupported": "暂不支持查询上游额度",
       "quotaDetails": "额度详情",
+      "quotaManagement": "额度管理",
       "viewDetails": "查看{detailTitle}详情",
       "details": "{detailTitle}详情",
       "statisticalMethod": "统计方式",
@@ -249,9 +255,9 @@
       "cleanupRemove": "移除",
       "cleanupSelected": "移除 {count} 项"
     },
-    "notes": {
-      "viewAccountNotes": "查看账号备注",
-      "title": "账号备注"
+    "identity": {
+      "notes": "账号备注",
+      "email": "账号邮箱"
     },
     "overview": {
       "totalAccounts": "总账号",
@@ -362,7 +368,7 @@
       "batchImport": "批量导入",
       "selectAccountPlatform": "选择账号平台",
       "accountPlatform": "账号平台",
-      "maximumWordsOptional": "最多 500 字，可不填",
+      "notesPlaceholder": "最多 500 字",
       "namePlaceholder": "留空保留原名称，仅单账号导入生效",
       "copyAccount": "复制账号",
       "accountCopied": "账号已复制",
@@ -561,7 +567,6 @@
       "weeklyThreshold": "剩余周额度 ≤ {percent}%",
       "minutesInAdvance": "提前 {leadMinutes} 分钟",
       "nextUse": "临期用卡时间 {nextConsumeAtDisplay}",
-      "limitReset": "额度重置",
       "confirmLastReset": "确认上次重置",
       "confirmResetAmount": "确认重置额度",
       "pendingAction": "查看主动重置卡，有一项操作待确认",
@@ -685,7 +690,6 @@
       "startsOnNextUse": "下次使用时开启",
       "link": "CPR 互联",
       "observedAt": "{time}更新",
-      "stale": "数据已过期",
       "unauthorized": "上游未授权",
       "sharingDisabled": "上游已关闭互联共享",
       "unsupported": "上游暂不支持互联",

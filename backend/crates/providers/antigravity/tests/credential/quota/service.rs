@@ -16,6 +16,154 @@ async fn upstream(server: &MockServer, remaining: serde_json::Value, delay: Dura
 }
 
 #[tokio::test]
+async fn window_usage_requires_every_named_member_to_resolve_in_the_observed_catalog() {
+    use gateway_admin::model::provider_credentials::QuotaLocalUsageAttribution::{
+        Models, Unavailable,
+    };
+    let server = MockServer::start().await;
+    Mock::given(path("/v1internal:loadCodeAssist"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"cloudaicompanionProject":"p"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1internal:fetchAvailableModels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":{
+            "gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)"},
+            "gemini-4-neon-low":{"displayName":"Gemini 4 Neon (Low)"},
+            "orchestrator-alias":{"displayName":"Orchestrator (Neon)"},
+            "gemini-lite":{"displayName":"Gemini Lite"},
+            "gpt-oss-medium":{"displayName":"GPT-OSS (Medium)"}
+        }})))
+        .mount(&server)
+        .await;
+    let group = |description: Option<&str>, name: &str| {
+        json!({
+            "displayName":name, "description":description,
+            "buckets":(["5h", "weekly"].map(|window| json!({
+                "bucketId":format!("{name}-{window}"), "displayName":window, "window":window
+            })))
+        })
+    };
+    Mock::given(path("/v1internal:retrieveUserQuotaSummary"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"groups":[
+            group(Some("Models within this group: Gemini 4 Neon, Orchestrator (Neon)"), "gemini"),
+            group(Some("Models within this group: GPT-OSS"), "3p"),
+            group(Some("Models within this group: Gemini Lite, Missing Model"), "partial"),
+            group(None, "unknown")
+        ]})))
+        .mount(&server)
+        .await;
+    let f = Fixture::new(&server.uri());
+    let account = f.store.primary().loaded.lock().unwrap().account.clone();
+    f.quota.refresh(account.id()).await.unwrap();
+    let view = f.quota.read(account.id()).await.unwrap();
+    for (group, attribution) in [
+        (
+            "gemini",
+            Models(
+                [
+                    "gemini-4-neon-high",
+                    "gemini-4-neon-low",
+                    "orchestrator-alias",
+                ]
+                .map(str::to_owned)
+                .into(),
+            ),
+        ),
+        ("3p", Models(["gpt-oss-medium".to_owned()].into())),
+        ("partial", Unavailable),
+        ("unknown", Unavailable),
+    ] {
+        for window in ["5h", "weekly"] {
+            let key = format!("{group}-{window}");
+            let observed = view.windows.iter().find(|w| w.key == key).unwrap();
+            assert_eq!(observed.local_usage_attribution, attribution);
+        }
+    }
+}
+
+#[tokio::test]
+async fn background_refresh_requires_new_generation_and_an_aged_snapshot() {
+    let server = MockServer::start().await;
+    upstream(&server, json!(0.5), Duration::ZERO).await;
+    let f = Fixture::new(&server.uri());
+    let account = f.store.primary();
+    let cancel = CancellationToken::new();
+    f.quota.reconcile(&cancel).await.unwrap();
+    let initial = account.quota.lock().unwrap().clone().unwrap();
+    let queries = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path() == "/v1internal:retrieveUserQuotaSummary")
+            .count()
+    };
+    assert_eq!(queries().await, 1);
+
+    *account.last_generation.lock().unwrap() = Some(SystemTime::now());
+    f.quota.reconcile(&cancel).await.unwrap();
+    assert_eq!(queries().await, 1);
+
+    let old = initial.observed_at - Duration::from_secs(900);
+    account.quota.lock().unwrap().as_mut().unwrap().observed_at = old;
+    *account.last_generation.lock().unwrap() = Some(old - Duration::from_secs(1));
+    f.quota.read(&initial.account_id).await.unwrap();
+    f.quota.reconcile(&cancel).await.unwrap();
+    assert_eq!(queries().await, 1);
+
+    *account.last_generation.lock().unwrap() = Some(SystemTime::now());
+    f.quota.reconcile(&cancel).await.unwrap();
+    f.quota.reconcile(&cancel).await.unwrap();
+    assert_eq!(queries().await, 2);
+    f.quota.refresh(&initial.account_id).await.unwrap();
+    assert_eq!(queries().await, 3);
+}
+
+#[tokio::test]
+async fn exhausted_quota_is_rechecked_when_due_even_without_generation() {
+    use gateway_core::account::QuotaEvidence;
+    let server = MockServer::start().await;
+    upstream(&server, json!(0.5), Duration::ZERO).await;
+    let f = Fixture::new(&server.uri());
+    let account = f.store.primary();
+    let cancel = CancellationToken::new();
+    f.quota.reconcile(&cancel).await.unwrap();
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(600);
+    for (observed, reset, due) in [
+        (old, Some(now + Duration::from_secs(300)), false),
+        (old, Some(now), true),
+        (now, None, false),
+        (old, None, true),
+    ] {
+        {
+            let mut loaded = account.loaded.lock().unwrap();
+            loaded.account = loaded.account.clone().with_account_facts(
+                true,
+                CredentialState::Ready,
+                QuotaState::exhausted(QuotaEvidence::UsageLimitReached, observed, reset),
+                None,
+                None,
+            );
+        }
+        f.quota.reconcile(&cancel).await.unwrap();
+        assert_eq!(
+            account
+                .loaded
+                .lock()
+                .unwrap()
+                .account
+                .quota()
+                .is_exhausted(),
+            !due
+        );
+    }
+}
+
+#[tokio::test]
 async fn quota_and_catalog_refresh_use_current_global_identity() {
     let server = MockServer::start().await;
     upstream(&server, json!(0.5), Duration::ZERO).await;
@@ -44,6 +192,63 @@ async fn quota_and_catalog_refresh_use_current_global_identity() {
     assert!(f.quota.refresh(account.id()).await.is_err());
     assert!(f.catalog.account_models(account.id(), true).await.is_err());
     assert_eq!(server.received_requests().await.unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn account_and_request_plans_use_the_desktop_description_for_every_tier() {
+    use crate::support::{context, request};
+    use gateway_core::engine::provider::Provider as _;
+
+    let server = MockServer::start().await;
+    upstream(&server, json!(1.0), Duration::ZERO).await;
+    let f = Fixture::new(&server.uri());
+    let account = f.store.primary().loaded.lock().unwrap().account.clone();
+    for (paid_id, description) in [
+        (Some("free-tier"), Some("Google's free plan")),
+        (Some("g1-pro-tier"), Some("Pro subscription")),
+        (Some("g1-ultra-tier"), Some("Ultra subscription")),
+        (Some("future-tier"), Some("A future plan")),
+        (Some("future-tier"), Some("Updated description")),
+        (Some("future-tier"), None),
+        (None, None),
+    ] {
+        let paid = paid_id.map(|id| {
+            json!({
+                "id": id, "name": "Different Google name", "description": description
+            })
+        });
+        Mock::given(path("/v1internal:loadCodeAssist"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "cloudaicompanionProject": "p",
+                "paidTier": paid,
+                "currentTier": {"id":"free-tier","description":"Current tier only"}
+            })))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        f.quota.refresh(account.id()).await.unwrap();
+        let view = f.quota.read(account.id()).await.unwrap();
+        assert_eq!(view.plan_type.as_deref(), paid_id.or(Some("free-tier")));
+        assert_eq!(view.plan_type_display.as_deref(), description);
+        let stream = f
+            .provider
+            .clone()
+            .execute(
+                request(false),
+                context(
+                    crate::profile::Selection::default()
+                        .resolve("2.34.0")
+                        .frozen(),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap();
+        let snapshot = stream.metadata().account_snapshot().unwrap();
+        assert_eq!(snapshot.plan_type_snapshot, view.plan_type);
+        assert_eq!(snapshot.plan_type_display_snapshot.as_deref(), description);
+    }
 }
 
 #[tokio::test]
@@ -85,10 +290,14 @@ async fn quota_refresh_projects_paid_plan_without_exhausting_other_models() {
         .scheduling(std::slice::from_ref(&account), "other-model")
         .await
         .unwrap();
-    assert!(gemini[account.id()].0);
-    assert!(!claude[account.id()].0);
+    assert!(gemini[account.id()].exhausted);
+    assert!(!claude[account.id()].exhausted);
     assert_eq!(
-        claude[account.id()].1.as_ref().unwrap().remaining_rank(),
+        claude[account.id()]
+            .signals
+            .as_ref()
+            .unwrap()
+            .remaining_rank(),
         Some(8000)
     );
     {
@@ -100,8 +309,8 @@ async fn quota_refresh_projects_paid_plan_without_exhausting_other_models() {
         .scheduling(std::slice::from_ref(&account), "fixture-model")
         .await
         .unwrap();
-    assert!(!expired[account.id()].0);
-    assert!(expired[account.id()].1.is_none());
+    assert!(!expired[account.id()].exhausted);
+    assert!(expired[account.id()].signals.is_none());
 }
 
 #[tokio::test]
@@ -120,7 +329,7 @@ async fn unknown_quota_preserves_only_observed_windows_without_inventing_percent
             .scheduling(std::slice::from_ref(&account), "fixture-model")
             .await
             .unwrap()[account.id()]
-        .0
+        .exhausted
     );
 }
 
@@ -191,6 +400,16 @@ async fn failed_or_stale_refresh_preserves_persisted_quota() {
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     f.quota.reconcile(&cancelled).await.unwrap();
+    f.quota.reconcile(&CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        f.quota
+            .read(account.id())
+            .await
+            .unwrap()
+            .plan_type
+            .as_deref(),
+        Some("g1-pro-tier")
+    );
 }
 
 #[tokio::test]
@@ -240,7 +459,7 @@ async fn peer_model_facts_keep_membership_quota_and_revision_separate() {
             ),
         )
         .await;
-    assert!(matches!(result, Err(e) if e.kind() == ProviderErrorKind::QuotaExhausted));
+    assert!(matches!(result, Err(e) if e.kind() == ProviderErrorKind::AccountPoolQuotaExhausted));
     f.store
         .primary()
         .quota
@@ -264,4 +483,73 @@ async fn peer_model_facts_keep_membership_quota_and_revision_separate() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn google_one_credits_require_opt_in_and_sufficient_balance() {
+    use crate::support::{context, request};
+    use futures::TryStreamExt;
+    use gateway_core::engine::provider::Provider;
+    for (balance, usable) in [("9", false), ("10", true)] {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1internal:loadCodeAssist")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cloudaicompanionProject":"p","paidTier":{"id":"g1-pro-tier","availableCredits":[
+                {"creditType":"GOOGLE_ONE_AI","creditAmount":balance,"minimumCreditAmountForUsage":"10"}]}
+        }))).mount(&server).await;
+        Mock::given(path("/v1internal:fetchAvailableModels")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models":{"fixture-model":{"displayName":"Gemini","quotaInfo":{"remainingFraction":0,"resetTime":"2099-01-01T00:00:00Z"}}}
+        }))).mount(&server).await;
+        Mock::given(path("/v1internal:retrieveUserQuotaSummary"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"groups":[]})))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1internal:generateContent")).and(wiremock::matchers::body_partial_json(json!({"enabledCreditTypes":["GOOGLE_ONE_AI"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}})))
+            .expect(u64::from(usable)).mount(&server).await;
+        let fixture = Fixture::new(&server.uri());
+        let primary = fixture.store.primary();
+        for enabled in [false, true, false] {
+            let account = {
+                let mut loaded = primary.loaded.lock().unwrap();
+                loaded.account = loaded.account.clone().with_auto_use_quota_credits(enabled);
+                loaded.account.clone()
+            };
+            fixture.quota.refresh(account.id()).await.unwrap();
+            let credits = fixture
+                .quota
+                .read(account.id())
+                .await
+                .unwrap()
+                .credits
+                .unwrap();
+            assert_eq!(credits.balance.as_deref(), Some(balance));
+            assert_eq!(credits.has_credits, usable);
+            let quota = fixture
+                .quota
+                .scheduling(std::slice::from_ref(&account), "fixture-model")
+                .await
+                .unwrap()
+                .remove(account.id())
+                .unwrap();
+            assert_eq!(quota.exhausted, !(enabled && usable));
+            let result = fixture
+                .provider
+                .clone()
+                .execute(
+                    request(false),
+                    context(
+                        crate::profile::Selection::default()
+                            .resolve("2.34.0")
+                            .frozen(),
+                        CancellationToken::new(),
+                    ),
+                )
+                .await;
+            if enabled && usable {
+                result.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
 }

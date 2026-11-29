@@ -36,8 +36,8 @@ pub type ProviderRequestProfileUpdates =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSettingsFields {
-    pub openai_oauth_guardian_review_model: bool,
-    pub openai_request_country: gateway_core::account::OpenAiRequestCountry,
+    pub openai_websocket_pool: gateway_core::settings::OpenAiWebSocketPoolSettings,
+    pub openai_request_settings: gateway_core::settings::OpenAiRequestSettings,
     pub codex_privacy_policy: gateway_core::settings::privacy::CodexPrivacyPolicy,
     pub request_location_enabled: bool,
     pub request_location: gateway_core::account::RequestLocation,
@@ -62,6 +62,7 @@ pub struct RuntimeSettingsFields {
     pub usage_retention_days: u64,
     pub ops_event_retention_days: u64,
     pub audit_retention_days: u64,
+    pub prompt_rewrite_rules: Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>,
     pub account_error_protection: gateway_core::account::AccountErrorProtection,
     pub account_warmup_enabled: bool,
     pub account_warmup_cron: String,
@@ -283,6 +284,10 @@ where
             post(preview_privacy::<S>),
         )
         .route("/api/admin/settings/update", post(update_settings::<S>))
+        .route(
+            "/api/admin/settings/prompt-rewrite/preview",
+            post(preview_prompt_rewrite::<S>),
+        )
         .route(
             "/api/admin/settings/client-downloads/codex-desktop/windows",
             get(codex_desktop_windows_downloads::<S>),
@@ -581,7 +586,12 @@ fn map_wire_error(error: WireValidationError) -> AdminError {
         "settingsUsageRetentionOverflow" => "用量记录保留天数不合法".to_owned(),
         "settingsOpsRetentionOverflow" => "运维事件保留天数不合法".to_owned(),
         "settingsAuditRetentionOverflow" => "审计记录保留天数不合法".to_owned(),
-        "openaiRequestCountry" => "自定义请求国家必须是两位大写 ASCII 字母".to_owned(),
+        "openaiRequestSettings.residency" | "openaiRequestSettings.accountRoutingOverride" => {
+            "数据驻留和账号路由必须是有效的单行请求头值".to_owned()
+        }
+        "openaiRequestSettings.requestCountry" => {
+            "自定义请求国家必须是两位大写 ASCII 字母".to_owned()
+        }
         "requestLocation" => "请求位置的国家代码、地区或城市不合法".to_owned(),
         "providerRequestProfiles" => "服务商客户端身份配置无效".to_owned(),
         "minCodexDesktopVersion" => "Codex Desktop 最低版本格式不合法".to_owned(),
@@ -705,8 +715,8 @@ impl RuntimeSettingsFields {
         self,
     ) -> Result<gateway_admin::model::settings::RuntimeSettingsValues, WireValidationError> {
         let values = gateway_admin::model::settings::RuntimeSettingsValues {
-            openai_oauth_guardian_review_model: self.openai_oauth_guardian_review_model,
-            openai_request_country: self.openai_request_country,
+            openai_websocket_pool: self.openai_websocket_pool,
+            openai_request_settings: self.openai_request_settings,
             codex_privacy_policy: self.codex_privacy_policy,
             request_location_enabled: self.request_location_enabled,
             request_location: self
@@ -739,6 +749,7 @@ impl RuntimeSettingsFields {
                 .map_err(|_| WireValidationError::new("settingsOpsRetentionOverflow"))?,
             audit_retention_days: u32::try_from(self.audit_retention_days)
                 .map_err(|_| WireValidationError::new("settingsAuditRetentionOverflow"))?,
+            prompt_rewrite_rules: self.prompt_rewrite_rules,
             account_error_protection: self.account_error_protection,
             account_warmup_enabled: self.account_warmup_enabled,
             account_warmup_cron: self.account_warmup_cron,
@@ -756,8 +767,8 @@ impl RuntimeSettingsFields {
 impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSettingsFields {
     fn from(settings: gateway_admin::model::settings::RuntimeSettingsValues) -> Self {
         crate::admin::settings::RuntimeSettingsFields {
-            openai_oauth_guardian_review_model: settings.openai_oauth_guardian_review_model,
-            openai_request_country: settings.openai_request_country,
+            openai_websocket_pool: settings.openai_websocket_pool,
+            openai_request_settings: settings.openai_request_settings,
             codex_privacy_policy: settings.codex_privacy_policy,
             request_location_enabled: settings.request_location_enabled,
             request_location: settings.request_location,
@@ -782,6 +793,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             usage_retention_days: u64::from(settings.usage_retention_days),
             ops_event_retention_days: u64::from(settings.ops_event_retention_days),
             audit_retention_days: u64::from(settings.audit_retention_days),
+            prompt_rewrite_rules: settings.prompt_rewrite_rules,
             account_error_protection: settings.account_error_protection,
             account_warmup_enabled: settings.account_warmup_enabled,
             account_warmup_cron: settings.account_warmup_cron,
@@ -796,6 +808,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
 
 fn settings_validation_error(field: &'static str) -> WireValidationError {
     WireValidationError::new(match field {
+        "prompt_rewrite_rules" => "promptRewriteRules",
         "account_error_protection" => "accountErrorProtection",
         "account_warmup_enabled" => "accountWarmupEnabled",
         "account_warmup_model" => "accountWarmupModel",
@@ -811,7 +824,15 @@ fn settings_validation_error(field: &'static str) -> WireValidationError {
         "max_waiting_per_key" => "maxWaitingPerKey",
         "min_codex_cli_version" => "minCodexCliVersion",
         "min_codex_desktop_version" => "minCodexDesktopVersion",
-        "openai_request_country" => "openaiRequestCountry",
+        "openai_websocket_pool.max_age_ms" => "openaiWebsocketPool.maxAgeMs",
+        "openai_websocket_pool.max_connecting" => "openaiWebsocketPool.maxConnecting",
+        "openai_websocket_pool.fast_path_budget_ms" => "openaiWebsocketPool.fastPathBudgetMs",
+        "openai_websocket_pool.idle_timeout_ms" => "openaiWebsocketPool.idleTimeoutMs",
+        "openai_request_settings.request_country" => "openaiRequestSettings.requestCountry",
+        "openai_request_settings.residency" => "openaiRequestSettings.residency",
+        "openai_request_settings.account_routing_override" => {
+            "openaiRequestSettings.accountRoutingOverride"
+        }
         "account_affinity" => "accountAffinity",
         "openai_guardian_reserved_concurrency" => "openaiGuardianReservedConcurrency",
         "session_affinity_ttl_hours" => "sessionAffinityTtlHours",
@@ -839,6 +860,28 @@ where
         .admin_services()
         .settings()
         .preview_privacy_policy(request)
+        .await
+        .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(result),
+    ))
+}
+
+async fn preview_prompt_rewrite<S>(
+    State(state): State<S>,
+    _auth: AdminAuth,
+    AdminJson(request): AdminJson<
+        gateway_core::settings::prompt_rewrite::PromptRewritePreviewRequest,
+    >,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    let result = state
+        .admin_services()
+        .settings()
+        .preview_prompt_rewrite(request)
         .await
         .map_err(map_service_error)?;
     Ok(AdminResponse::new(

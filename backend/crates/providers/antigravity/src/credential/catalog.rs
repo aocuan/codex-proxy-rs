@@ -2,7 +2,7 @@
 
 use crate::{
     credential::{CredentialService, oauth::error},
-    transport::{Catalog, CloudCodeClient, unsent},
+    transport::{Catalog, CloudCodeClient, Model, unsent},
 };
 use gateway_admin::{
     model::provider_credentials::{ProviderModel, ProviderModels},
@@ -13,11 +13,12 @@ use gateway_core::{
     error::{ProviderError, ProviderErrorKind as Kind},
     operation::OperationKind,
     routing::{
-        ModelCapabilities, ProviderModelCapabilities, ReasoningModelVariant, UpstreamModelId,
+        AccountModelMetadata, AgentModelListing, ModelCapabilities, ProviderModelCapabilities,
+        UpstreamModelId,
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -165,62 +166,109 @@ impl CatalogService {
     pub(crate) async fn capabilities(
         &self,
     ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
-        let mut models: BTreeMap<UpstreamModelId, BTreeSet<ProviderAccountId>> = BTreeMap::new();
-        let mut groups: BTreeMap<UpstreamModelId, BTreeMap<String, ReasoningModelVariant>> =
-            BTreeMap::new();
+        let mut members =
+            BTreeMap::<UpstreamModelId, BTreeMap<ProviderAccountId, AccountModelMetadata>>::new();
+        let mut groups = BTreeMap::new();
+        let mut search_models = BTreeMap::new();
         for (accounts, catalog) in self.catalogs().await? {
-            for (group, level, target) in super::model_groups::variants(&catalog) {
-                groups
-                    .entry(group)
-                    .or_default()
-                    .entry(level)
-                    .or_insert_with(|| ReasoningModelVariant {
-                        model: target,
-                        accounts: BTreeSet::new(),
-                    })
-                    .accounts
-                    .extend(accounts.iter().map(|a| a.account_id.clone()));
+            super::model_groups::collect(&mut groups, &catalog, &accounts);
+            if let Some(search_model) = catalog
+                .web_search_model()
+                .and_then(|id| UpstreamModelId::new(id).ok())
+            {
+                search_models.extend(
+                    accounts
+                        .iter()
+                        .map(|a| (a.account_id.clone(), search_model.clone())),
+                );
             }
-            for key in catalog.models.into_keys() {
+            let discovery_order = catalog.discovery_order();
+            for (key, model) in catalog.models {
                 let id = UpstreamModelId::new(key).map_err(|_| unsent(Kind::Protocol))?;
-                models
-                    .entry(id)
-                    .or_default()
-                    .extend(accounts.iter().map(|a| a.account_id.clone()));
+                let metadata = account_metadata(&id, model, discovery_order.as_ref());
+                members.entry(id).or_default().extend(
+                    accounts
+                        .iter()
+                        .map(|a| (a.account_id.clone(), metadata.clone())),
+                );
             }
+        }
+        let capabilities = ModelCapabilities::new(
+            [OperationKind::Generate, OperationKind::CountTokens].into(),
+            None,
+        )
+        .with_native_web_search_helper("gemini-3.1-flash-lite-preview", search_models)
+        .with_generation_protocol(gateway_protocol::genai::GENAI_PROTOCOL)
+        .with_translated_generation_protocols([gateway_protocol::chat_completions::CHAT_PROTOCOL])
+        .with_upstream_feature_validation();
+        let mut models = BTreeMap::new();
+        for (id, metadata) in members {
+            let accounts = metadata.keys().cloned().collect();
+            let model = ProviderModelCapabilities::new(
+                id.clone(),
+                capabilities.clone().with_account_metadata(metadata),
+            );
+            models.insert(id, model.with_catalog_accounts(accounts));
         }
         // 上游已有同名实体时保留原生型号，不让其他账号的分组覆盖它
-        groups.retain(|group, _| !models.contains_key(group));
-        for (group, variants) in &groups {
-            models.insert(
-                group.clone(),
-                variants
+        for (id, variants) in groups {
+            models.entry(id.clone()).or_insert_with(|| {
+                let accounts = variants
                     .values()
                     .flat_map(|v| v.accounts.iter().cloned())
-                    .collect(),
-            );
-        }
-        Ok(models
-            .into_iter()
-            .map(|(model, accounts)| {
-                let variants = groups.remove(&model).unwrap_or_default();
+                    .collect();
                 ProviderModelCapabilities::new(
-                    model,
-                    ModelCapabilities::new(
-                        [OperationKind::Generate, OperationKind::CountTokens].into(),
-                        None,
-                    )
-                    .with_generation_protocol(gateway_protocol::genai::GENAI_PROTOCOL)
-                    .with_translated_generation_protocols([
-                        gateway_protocol::openai::OPENAI_PROTOCOL,
-                        gateway_protocol::anthropic::ANTHROPIC_PROTOCOL,
-                    ])
-                    .with_upstream_feature_validation()
-                    .with_reasoning_variants(variants),
+                    id,
+                    capabilities.clone().with_reasoning_variants(variants),
                 )
                 .with_catalog_accounts(accounts)
+            });
+        }
+        Ok(models.into_values().collect())
+    }
+
+    pub(crate) async fn client_model_catalog(
+        &self,
+        scope: &gateway_core::account::scope::FrozenAccountScope,
+    ) -> Result<Vec<gateway_core::routing::ProviderModelDescriptor>, ProviderError> {
+        use gateway_core::{
+            operation::RawJsonPayload,
+            routing::{ProviderModelContent, ProviderModelDescriptor},
+        };
+        let mut selected = BTreeMap::new();
+        for (accounts, catalog) in self.catalogs().await? {
+            for (id, mut model) in catalog.models {
+                let Some(account) = accounts
+                    .iter()
+                    .filter(|account| scope.allows_model(&account.account_id, &id))
+                    .min_by_key(|account| &account.account_id)
+                else {
+                    continue;
+                };
+                // 同名模型选择一个完整的授权来源，不跨账号拼接字段
+                if selected
+                    .get(&id)
+                    .is_some_and(|(source, _)| source <= &account.account_id)
+                {
+                    continue;
+                }
+                model.0.remove("quotaInfo");
+                let body = serde_json::to_vec(&model).map_err(|_| unsent(Kind::Protocol))?;
+                selected.insert(id, (account.account_id.clone(), body));
+            }
+        }
+        selected
+            .into_iter()
+            .map(|(id, (_, body))| {
+                Ok(ProviderModelDescriptor {
+                    model: UpstreamModelId::new(id).map_err(|_| unsent(Kind::Protocol))?,
+                    content: ProviderModelContent::Native(
+                        RawJsonPayload::new(gateway_protocol::genai::GENAI_PROTOCOL, body.into())
+                            .map_err(|_| unsent(Kind::Protocol))?,
+                    ),
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub(crate) async fn account_models(
@@ -278,7 +326,7 @@ impl CatalogService {
     ) -> Result<ProviderModels, ProviderAdminError> {
         // 模型目录只拥有能力事实，易变的额度由独立快照保存
         for model in catalog.models.values_mut() {
-            model.quota = None;
+            model.0.remove("quotaInfo");
         }
         let observed = AccountCatalogObservation {
             account_id: account.id().clone(),
@@ -301,6 +349,31 @@ impl CatalogService {
     }
 }
 
+fn account_metadata(
+    id: &UpstreamModelId,
+    model: Model,
+    agent_order: Option<&BTreeMap<String, usize>>,
+) -> AccountModelMetadata {
+    let agent_listing = match agent_order {
+        None => AgentModelListing::Unspecified,
+        Some(order) => match order.get(id.as_str()) {
+            Some(&order) => AgentModelListing::Listed {
+                order,
+                display_name: if model.name().trim().is_empty() {
+                    id.as_str().to_owned()
+                } else {
+                    model.name().to_owned()
+                },
+            },
+            None => AgentModelListing::Hidden,
+        },
+    };
+    AccountModelMetadata {
+        agent_listing,
+        max_output_tokens: model.max_output_tokens(),
+    }
+}
+
 fn admin_models(
     catalog: Catalog,
     observed: SystemTime,
@@ -310,10 +383,10 @@ fn admin_models(
         .into_iter()
         .map(|(id, m)| {
             Ok(ProviderModel {
-                name: if m.name.is_empty() {
+                name: if m.name().is_empty() {
                     id.clone()
                 } else {
-                    m.name
+                    m.name().to_owned()
                 },
                 id: UpstreamModelId::new(id).map_err(|_| error(AdminKind::Invalid))?,
             })

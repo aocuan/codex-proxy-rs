@@ -44,7 +44,21 @@ async fn released(fixture: &Fixture) {
 }
 
 #[tokio::test]
-async fn native_and_messages_count_share_identity_and_never_generate_usage() {
+async fn native_and_provider_count_share_identity_and_never_generate_usage() {
+    use gateway_core::{
+        engine::{ModelRequestId, RequestAttemptContext},
+        identity::ProviderKind,
+        policy::ClientApiKeyId,
+        settings::prompt_rewrite::CompiledPromptRewrite,
+    };
+    let rules = CompiledPromptRewrite::new(
+        serde_json::from_value(json!([
+            {"name":"客户端规则","matchMode":"prefix", "pattern":"client", "replacement":"client updated"}
+        ]))
+        .unwrap(),
+    )
+    .unwrap()
+    .for_provider(&ProviderKind::new("antigravity").unwrap());
     for (protocol, body, expected) in [
         (
             "genai",
@@ -52,9 +66,9 @@ async fn native_and_messages_count_share_identity_and_never_generate_usage() {
             json!({"totalTokens":42}),
         ),
         (
-            "anthropic",
-            json!({"model":"fixture-model","messages":[{"role":"user","content":"hello"}],"system":"client identity","tools":[{"name":"read","input_schema":{"type":"object"}}]}),
-            json!({"input_tokens":42}),
+            "token-count",
+            json!({"model":"fixture-model","contents":[{"role":"user","parts":[{"text":"hello"}]}],"systemInstruction":{"parts":[{"text":"client identity"}]},"tools":[{"functionDeclarations":[{"name":"read"}]}]}),
+            json!({"totalTokens":42}),
         ),
     ] {
         let upstream = MockServer::start().await;
@@ -73,7 +87,15 @@ async fn native_and_messages_count_share_identity_and_never_generate_usage() {
             .clone()
             .execute(
                 counted(protocol, body),
-                context(profile(), CancellationToken::new()),
+                crate::support::context_with_request(
+                    RequestAttemptContext::new(
+                        ModelRequestId::new("req_count").unwrap(),
+                        ClientApiKeyId::new("key_fixture").unwrap(),
+                    )
+                    .with_request_profile(Some(profile()))
+                    .with_prompt_rewrite_rules(rules.clone()),
+                    CancellationToken::new(),
+                ),
             )
             .await
             .unwrap();
@@ -113,6 +135,10 @@ async fn native_and_messages_count_share_identity_and_never_generate_usage() {
         assert_eq!(
             sent["request"]["systemInstruction"]["parts"][0]["text"],
             "count identity"
+        );
+        assert_eq!(
+            sent["request"]["systemInstruction"]["parts"][1]["text"],
+            "client updated identity"
         );
         assert_eq!(sent["request"]["contents"][0]["parts"][0]["text"], "hello");
         assert_eq!(
@@ -206,5 +232,28 @@ async fn empty_protobuf_count_response_is_an_explicit_zero() {
     let wire = events[0].wire_event().unwrap();
     let value: Value = serde_json::from_slice(wire.raw_json_body().unwrap()).unwrap();
     assert_eq!(value, json!({"totalTokens":0}));
+    released(&fixture).await;
+}
+
+#[tokio::test]
+async fn messages_count_cannot_use_the_genai_native_counter() {
+    let upstream = MockServer::start().await;
+    let fixture = Fixture::new(&upstream.uri());
+    let error = fixture
+        .provider
+        .clone()
+        .execute(
+            counted(
+                "anthropic",
+                json!({"messages":[{"role":"user","content":"hello"}]}),
+            ),
+            context(profile(), CancellationToken::new()),
+        )
+        .await
+        .err()
+        .expect("native count protocols cannot be converted");
+    assert_eq!(error.kind(), ProviderErrorKind::Unsupported);
+    assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    assert!(upstream.received_requests().await.unwrap().is_empty());
     released(&fixture).await;
 }

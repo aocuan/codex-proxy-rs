@@ -1,6 +1,6 @@
 //! Provider 管理能力交换的中立 Command 与 Result
 
-use std::{fmt, pin::Pin};
+use std::{collections::BTreeSet, fmt, pin::Pin};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -774,11 +774,13 @@ impl fmt::Debug for RotateCredential {
 }
 
 /// 通用账号用量能否可靠归属到一个 Provider quota 窗口
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaLocalUsageAttribution {
     /// 窗口覆盖账号的全部请求，可按账号与时间范围聚合
     AccountWide,
-    /// 窗口需要 Provider / 模型级归属，通用账号聚合不可用
+    /// Provider 已确认该窗口覆盖的上游模型 ID
+    Models(BTreeSet<String>),
+    /// 缺少可用于归属本地用量的事实
     Unavailable,
 }
 
@@ -892,6 +894,8 @@ pub struct ProviderQuota {
     pub upstream: Option<super::upstream_info::ProviderUpstreamInfo>,
     /// 上游额度响应明确提供的套餐，可用于补全账号展示
     pub plan_type: Option<String>,
+    /// 与同一观测中的套餐配套的展示文本
+    pub plan_type_display: Option<String>,
     pub observed_at: Option<DateTime<Utc>>,
     pub refresh_token_expires_at: Option<DateTime<Utc>>,
     pub windows: Vec<ProviderQuotaWindow>,
@@ -1048,14 +1052,23 @@ pub struct ProviderResetCreditResult {
     pub credit: Option<ProviderResetCredit>,
 }
 
-impl ProviderQuota {
-    /// 保留账号已有的套餐子类型，仅在缺失时使用上游额度快照补全
-    pub(crate) fn fill_missing_plan_type(&self, account_plan_type: &mut Option<String>) {
-        if explicit_plan_type(account_plan_type.as_deref()).is_none() {
-            *account_plan_type = explicit_plan_type(self.plan_type.as_deref()).map(str::to_owned);
-        }
+/// 用额度观测补齐缺失的套餐 ID，只采用与账号套餐相符的描述
+pub fn resolve_observed_plan<'a>(
+    account_plan_type: &mut Option<String>,
+    observed_type: Option<&str>,
+    observed_display: Option<&'a str>,
+) -> Option<&'a str> {
+    let observed_type = explicit_plan_type(observed_type);
+    if explicit_plan_type(account_plan_type.as_deref()).is_none() {
+        *account_plan_type = observed_type.map(str::to_owned);
     }
+    observed_display.filter(|_| {
+        observed_type
+            .is_none_or(|id| Some(id.trim()) == account_plan_type.as_deref().map(str::trim))
+    })
+}
 
+impl ProviderQuota {
     /// 选择账号用量统计窗口，同时返回展示所需的周期事实
     ///
     /// 周/月额度使用边界完整、可归属到整个账号的窗口
@@ -1186,7 +1199,7 @@ impl ProviderQuota {
 fn quota_usage_priority(window: &ProviderQuotaWindow) -> (u8, u8) {
     let attribution = match window.local_usage_attribution {
         QuotaLocalUsageAttribution::AccountWide => 0,
-        QuotaLocalUsageAttribution::Unavailable => 1,
+        QuotaLocalUsageAttribution::Models(_) | QuotaLocalUsageAttribution::Unavailable => 1,
     };
     let duration = match window.group.as_str() {
         "shortTerm" if window.window_seconds.is_some_and(is_week_window) => 1,
@@ -1306,6 +1319,7 @@ impl fmt::Debug for ProviderExport {
 /// 统一账号目录的一行完整结果
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountDirectoryItem {
+    pub platform_icon: Option<String>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub account: AccountRecord,
     pub capacity: super::accounts::AccountCapacity,

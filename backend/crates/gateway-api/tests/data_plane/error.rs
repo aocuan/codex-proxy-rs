@@ -397,7 +397,7 @@ fn local_provider_capacity_exhaustion_should_map_to_service_unavailable() {
     );
     assert_eq!(
         projected.safe_message(),
-        "All eligible upstream accounts are temporarily busy."
+        "The gateway account pool is busy."
     );
 }
 
@@ -429,7 +429,7 @@ fn no_eligible_provider_account_should_preserve_safe_provider_detail() {
     );
     assert_eq!(
         gateway.safe_message(),
-        "No upstream provider is available for this request."
+        "The gateway found no eligible account for this request."
     );
 }
 
@@ -447,7 +447,7 @@ fn provider_infrastructure_failure_should_have_a_distinct_client_contract() {
     );
     assert_eq!(
         projected.safe_message(),
-        "Upstream accounts are temporarily inaccessible."
+        "Gateway account selection is temporarily unavailable."
     );
 }
 
@@ -462,7 +462,7 @@ fn no_eligible_provider_account_should_map_to_service_unavailable() {
     assert_eq!(projected.kind(), GatewayErrorKind::NoAvailableProvider);
     assert_eq!(
         projected.safe_message(),
-        "No upstream provider is available for this request."
+        "The gateway found no eligible account for this request."
     );
 }
 
@@ -525,31 +525,30 @@ fn engine_provider_credential_failures_should_not_impersonate_client_auth_failur
 }
 
 #[test]
-fn engine_provider_quota_exhaustion_should_use_the_retryable_capacity_contract() {
+fn provider_quota_exhaustion_preserves_its_kind_and_retryable_fallback() {
     let error = EngineError::Provider(ProviderError::new(
         ProviderErrorKind::QuotaExhausted,
         UpstreamSendState::Sent,
     ));
 
+    let kind = gateway_error_from_engine(&error).kind();
+    assert_eq!(kind.as_str(), "quota_exhausted");
     assert_eq!(
-        gateway_error_from_engine(&error).kind(),
-        GatewayErrorKind::RateLimited
+        gateway_error_contract(kind),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "rate_limit_exceeded"
+        ),
     );
 }
 
 #[tokio::test]
 async fn locally_exhausted_account_pool_returns_official_usage_limit_contract() {
-    let error = EngineError::Provider(
-        ProviderError::new(
-            ProviderErrorKind::QuotaExhausted,
-            UpstreamSendState::NotSent,
-        )
-        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "All eligible accounts have exhausted their quota.",
-            Some("usage_limit_reached".to_owned()),
-            Some("usage_limit_reached".to_owned()),
-        )),
-    );
+    let error = EngineError::Provider(ProviderError::new(
+        ProviderErrorKind::AccountPoolQuotaExhausted,
+        UpstreamSendState::NotSent,
+    ));
     let response = engine_error_response(&error);
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let body: serde_json::Value =
@@ -715,17 +714,10 @@ async fn session_policy_rejection_returns_bad_request_with_the_policy_code() {
 
 #[tokio::test]
 async fn continuation_recovery_should_preserve_the_official_retry_signal() {
-    let error = GatewayError::from_provider(
-        &ProviderError::new(
-            ProviderErrorKind::ContinuationRecoveryRequired,
-            UpstreamSendState::NotSent,
-        )
-        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "Previous response was not found. Retrying the full request.",
-            Some("previous_response_not_found".to_owned()),
-            Some("invalid_request_error".to_owned()),
-        )),
-    );
+    let error = GatewayError::from_provider(&ProviderError::responses_replay_required(
+        "scope_unavailable",
+        UpstreamSendState::NotSent,
+    ));
 
     let response = gateway_error_response(&error);
     let status = response.status();
@@ -892,5 +884,32 @@ fn final_connection_failures_and_local_capacity_have_distinct_http_statuses() {
             gateway_error_response(&GatewayError::new(kind, "temporarily unavailable")).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+}
+
+#[tokio::test]
+async fn local_request_details_survive_execution_without_exposing_the_diagnostic_source() {
+    for with_details in [false, true] {
+        let mut provider =
+            ProviderError::invalid_request("The parameter is not supported by this upstream.")
+                .with_source(std::io::Error::other("PRIVATE_REQUEST_CONTENT"));
+        if with_details {
+            provider = provider
+                .with_request_details("unsupported_parameter", Some("tools[0].custom.format"));
+        }
+        let error = EngineError::Provider(provider.stable_snapshot());
+        let response = engine_error_response(&error);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        if with_details {
+            assert_eq!(body["error"]["code"], "unsupported_parameter");
+            assert_eq!(body["error"]["param"], "tools[0].custom.format");
+        } else {
+            assert_eq!(body["error"]["code"], "invalid_request");
+            assert!(body["error"].get("param").is_none());
+        }
+        assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE_REQUEST_CONTENT"));
     }
 }

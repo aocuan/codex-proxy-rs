@@ -1763,6 +1763,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -1820,6 +1821,7 @@ dependencies = [
  "gateway-protocol",
  "http",
  "http-body-util",
+ "regex-automata",
  "semver",
  "serde",
  "serde_json",
@@ -1951,7 +1953,9 @@ dependencies = [
  "memchr",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
+ "url",
  "uuid",
 ]
 

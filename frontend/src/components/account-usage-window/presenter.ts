@@ -246,31 +246,28 @@ export function quotaWindowDetails(window: AccountQuotaWindow) {
   const localUsage = accountLocalUsage(window.localUsage)
   const tokenDisplay = localTokenDisplay(localUsage) || null
   const amountDisplay = window.amount?.usedDisplay ?? null
-  const hasConsumption = Boolean(tokenDisplay || amountDisplay)
-    || (!window.amount && localUsage?.totalTokens == null)
+  const showZeroTokens = !window.amount && localUsage?.totalTokens === 0
+  const consumptionTokens = showZeroTokens ? '0' : tokenDisplay
+  const consumption = [
+    amountDisplay,
+    consumptionTokens && `${consumptionTokens} ${t('common.units.tokens')}`,
+  ].filter(Boolean).join(' · ')
+  const observationDisplay = window.observedAtDisplay && window.observedAtDisplay !== '—'
+    ? t('accounts.upstream.observedAt', { time: window.observedAtDisplay })
+    : ''
+  const quotaValueDisplay = window.amount && window.usedPercent === null
+    ? window.amount.totalDisplay
+    : window.usedPercentDisplay
   return {
     stale: window.stale,
-    observationDisplay: [
-      window.stale
-        ? t('accounts.upstream.stale')
-        : null,
-      window.observedAtDisplay && window.observedAtDisplay !== '—'
-        ? t('accounts.upstream.observedAt', { time: window.observedAtDisplay })
-        : null,
-    ].filter(Boolean).join(' · '),
+    observationDisplay,
+    quotaValueDisplay,
+    ariaValueText: window.stale && observationDisplay
+      ? `${quotaValueDisplay} · ${observationDisplay}`
+      : quotaValueDisplay,
     localUsageDisplay: tokenDisplay,
     amountUsedDisplay: amountDisplay,
-    quotaValueDisplay: window.amount && window.usedPercent === null
-      ? window.amount.totalDisplay
-      : window.usedPercentDisplay,
-    consumptionDisplay: hasConsumption
-      ? [
-          amountDisplay,
-          tokenDisplay || (!window.amount && localUsage?.totalTokens == null
-            ? '—'
-            : null),
-        ].filter(Boolean).join(' · ')
-      : null,
+    consumptionDisplay: consumption || (window.amount ? null : '—'),
     resetAtDisplay: window.amount && window.resetAtDisplay === '—'
       ? t('accounts.upstream.startsOnNextUse')
       : window.resetAtDisplay,

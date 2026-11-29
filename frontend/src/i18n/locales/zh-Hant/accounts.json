@@ -1,5 +1,10 @@
 {
   "accounts": {
+    "platformIcon": {
+      "label": "帳號圖示",
+      "default": "預設圖示",
+      "clear": "恢復預設"
+    },
     "quotaSettings": {
       "badge": "額度暫停",
       "title": "額度桶設定",
@@ -53,6 +58,7 @@
       "forecastWeeklyMonthlyQuota": "預測周/月額度",
       "queryUnsupported": "暫不支持查詢上游額度",
       "quotaDetails": "額度詳情",
+      "quotaManagement": "額度管理",
       "viewDetails": "查看{detailTitle}詳情",
       "details": "{detailTitle}詳情",
       "statisticalMethod": "統計方式",
@@ -249,9 +255,9 @@
       "cleanupRemove": "移除",
       "cleanupSelected": "移除 {count} 項"
     },
-    "notes": {
-      "viewAccountNotes": "查看賬號備註",
-      "title": "賬號備註"
+    "identity": {
+      "notes": "賬號備註",
+      "email": "賬號信箱"
     },
     "overview": {
       "totalAccounts": "總賬號",
@@ -362,7 +368,7 @@
       "batchImport": "批量導入",
       "selectAccountPlatform": "選擇賬號平臺",
       "accountPlatform": "賬號平臺",
-      "maximumWordsOptional": "最多 500 字，可不填",
+      "notesPlaceholder": "最多 500 字",
       "namePlaceholder": "留空保留原名稱，僅單賬號導入生效",
       "copyAccount": "複製賬號",
       "accountCopied": "賬號已複製",
@@ -561,7 +567,6 @@
       "weeklyThreshold": "剩餘週額度 ≤ {percent}%",
       "minutesInAdvance": "提前 {leadMinutes} 分鐘",
       "nextUse": "臨期用卡時間 {nextConsumeAtDisplay}",
-      "limitReset": "額度重置",
       "confirmLastReset": "確認上次重置",
       "confirmResetAmount": "確認重置額度",
       "pendingAction": "查看主動重置卡，有一項操作待確認",
@@ -685,7 +690,6 @@
       "startsOnNextUse": "下次使用時開啟",
       "link": "CPR 互聯",
       "observedAt": "{time}更新",
-      "stale": "資料已過期",
       "unauthorized": "上游未授權",
       "sharingDisabled": "上游已關閉互聯共享",
       "unsupported": "上游暫不支援互聯",
