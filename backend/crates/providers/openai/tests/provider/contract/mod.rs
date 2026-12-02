@@ -2030,7 +2030,7 @@ async fn provider_should_override_unclassified_time_contexts_over_websocket() {
         body.pointer("/input/1/content/0/text"),
         Some(&json!(desktop.replace("Asia/Shanghai", "Pacific/Auckland")))
     );
-    assert_eq!(body.get("request_country"), Some(&json!("NZ")));
+    assert_eq!(body.get("request_country"), Some(&Value::Null));
     assert_eq!(
         body.pointer("/input/0/content/0/text"),
         Some(&json!(
@@ -2972,7 +2972,10 @@ async fn image_quota_headers_keep_the_codex_weekly_window_and_access_state() {
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()));
     quota
-        .synchronize_passive_headers(&account, &core_headers)
+        .synchronize_passive_rate_limits(
+            &account,
+            &crate::support::quota_header_observations(&core_headers, SystemTime::now()),
+        )
         .await
         .expect("initial weekly quota");
     let initial = quota.read_account(account.id()).await.unwrap().unwrap();
@@ -3037,7 +3040,10 @@ async fn image_quota_headers_keep_the_codex_weekly_window_and_access_state() {
     assert_eq!(store.account(account_id).unwrap().quota(), initial.quota());
 
     quota
-        .synchronize_passive_headers(&account, &core_headers)
+        .synchronize_passive_rate_limits(
+            &account,
+            &crate::support::quota_header_observations(&core_headers, SystemTime::now()),
+        )
         .await
         .expect("next Codex quota observation");
     let refreshed = quota.read_account(account.id()).await.unwrap().unwrap();
@@ -3878,6 +3884,7 @@ async fn capacity_selection_error_preserves_classification_and_retry_after() {
                 ProviderAccountId::new("acct_capacity_busy").unwrap(),
                 gateway_core::account::AccountRuntimeSignals {
                     in_flight: u32::MAX,
+                    recent_requests: 0,
                     last_started_at: None,
                     quota_reset_at: None,
                     quota_reset_windows: None,
@@ -6342,6 +6349,7 @@ async fn runtime_routing_headers_override_request_identity_and_clear_when_unset(
     {
         let settings = if index == 0 {
             gateway_core::settings::OpenAiRequestSettings {
+                residency: Some("us".to_owned()),
                 account_routing_override: Some("us_cr".to_owned()),
                 ..Default::default()
             }
@@ -12552,6 +12560,7 @@ async fn quota_continuation_opening_rejection_projects_replay_without_losing_ups
                 .respond_with(
                     ResponseTemplate::new(status)
                         .insert_header("retry-after", "129600")
+                        .insert_header("retry-after-ms", "129600123")
                         .insert_header("x-request-id", "req-upstream-quota")
                         .set_body_json(&original),
                 )
@@ -12583,6 +12592,15 @@ async fn quota_continuation_opening_rejection_projects_replay_without_losing_ups
             assert!(error.take_atomic_client_events().is_empty());
             let response = error.client_visible_upstream_response().unwrap();
             let client: Value = serde_json::from_slice(response.body()).unwrap();
+            for (name, expected) in [("retry-after", "129600"), ("retry-after-ms", "129600123")] {
+                let values: Vec<_> = response
+                    .headers()
+                    .iter()
+                    .filter(|header| header.name().eq_ignore_ascii_case(name))
+                    .map(|header| header.value().as_ref())
+                    .collect();
+                assert_eq!(values, [expected.as_bytes()]);
+            }
             if projects_replay {
                 assert_eq!(error.upstream_code().map(|code| code.as_str()), Some(code));
                 assert_eq!(error.kind(), ProviderErrorKind::QuotaExhausted);
@@ -12592,12 +12610,6 @@ async fn quota_continuation_opening_rejection_projects_replay_without_losing_ups
                 );
                 assert_eq!(response.status(), 400);
                 assert_eq!(client["error"]["code"], "previous_response_not_found");
-                assert!(
-                    !response
-                        .headers()
-                        .iter()
-                        .any(|header| header.name() == "retry-after")
-                );
                 assert!(
                     response
                         .headers()
@@ -12642,7 +12654,8 @@ async fn quota_continuation_stream_rejection_only_projects_before_delivery() {
                 }
                 let original = json!({"type":"response.failed","response":{"id":"resp_quota","error":{
                     "code":"usage_limit_reached", "message":"You have reached your usage limit.",
-                    "resets_at": reset_at, "limit_window_minutes": 300
+                    "resets_at": reset_at, "limit_window_minutes": 300,
+                    "headers": {"Retry-After-Ms":"9123"}
                 }}});
                 events.push(original.clone());
                 let (base_url, _http_server, websocket_server) = if use_websocket {
@@ -12740,6 +12753,18 @@ async fn quota_continuation_stream_rejection_only_projects_before_delivery() {
                     assert_eq!(
                         error.client_visible_upstream_error().unwrap().code(),
                         Some("previous_response_not_found")
+                    );
+                    let headers = error.client_visible_upstream_response().unwrap().headers();
+                    assert!(
+                        headers
+                            .iter()
+                            .any(|h| h.name().eq_ignore_ascii_case("retry-after-ms")
+                                && h.value().as_ref() == b"9123")
+                    );
+                    assert!(
+                        !headers
+                            .iter()
+                            .any(|h| h.name().eq_ignore_ascii_case("retry-after"))
                     );
                     if !use_websocket {
                         assert_eq!(
@@ -13770,10 +13795,7 @@ async fn downstream_client_markers_preserve_instruction_content() {
             let sent = capture_client_request(body.clone(), context, api_key).await;
             let mut expected = body;
             if !api_key {
-                expected.insert(
-                    "request_country".to_owned(),
-                    json!(global_request_location().country),
-                );
+                expected.insert("request_country".to_owned(), Value::Null);
             }
             assert_eq!(sent, expected);
         }

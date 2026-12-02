@@ -28,8 +28,6 @@
         "geminiModels": "Gemini 模型",
         "claudeGptModels": "Claude 和 GPT 模型"
       },
-      "usageInThisWindow": "窗口消耗：{localUsageDisplay}",
-      "quotaUsed": "额度已使用：{rate}",
       "resets": "重置时间: {resetAtDisplay}",
       "unobserved": "额度待观测",
       "dailyRequests": "日请求",
@@ -43,7 +41,6 @@
       "autoUsePointsHelp": "订阅额度耗尽后，使用可用点数继续请求",
       "quotaPoints": "额度点数",
       "point": "点",
-      "requestsInThisWindow": "窗口请求：{requestDisplay} 次",
       "requestCount": "{requestDisplay} 次",
       "statisticalRange": "统计范围",
       "rolling": "滚动 {duration}",
@@ -65,11 +62,7 @@
       "rollingWindow": "滚动窗口",
       "windowConsumption": "窗口消耗",
       "resetTime": "重置时间",
-      "localTokens": "本地累计总 Token",
-      "totalTokensFor": "{windowLabelDisplay}总 Token",
-      "usageRateHelp": "最近使用额度的当前已用比例",
       "usageRate": "使用率",
-      "moreGroups": "另有 {count} 个额度组，可展开账号查看",
       "windows": {
         "fiveHour": "5小时额度",
         "daily": "日额度",
@@ -118,6 +111,9 @@
         "proxyUnreachable": "无法连接账号代理，请在「代理管理」中测试该代理",
         "proxyTunnelFailed": "未能通过账号代理建立隧道，请检查代理设置",
         "checkProxy": "请求未能发往上游，可在「代理管理」中测试账号代理",
+        "googleCredentials": "Google 未接受此账号的登录凭据（401）",
+        "googleAccessDenied": "Google 拒绝此账号访问 Antigravity（403）",
+        "googleVerification": "请登录 Google 完成账号验证后再测试（403）",
         "upstreamUnavailable": "上游服务暂不可用",
         "timeout": "上游请求超时",
         "canceled": "测试请求已取消",
@@ -149,14 +145,11 @@
     },
     "credentials": {
       "accountName": "账号名称",
-      "baseUrlHelp": "填写 API 前缀，接口路径会自动追加",
       "apiPrefix": "API 前缀",
       "apiKeyPlaceholder": "留空保留当前密钥",
       "enterUpstreamKey": "输入上游密钥",
       "protocolLabel": "上游协议",
       "transportLabel": "传输方式",
-      "webSocketHelp": "WS 需要上游支持 Responses WebSocket",
-      "messagesTransportHelp": "Messages 上游使用 HTTP/SSE",
       "validation": {
         "urlLength": "上游 API 地址不能超过 2048 个字符",
         "urlFormat": "请输入不含认证、查询参数或片段的 HTTP 或 HTTPS 地址",
@@ -343,7 +336,6 @@
       "reasoning": "推理",
       "modelUsageRanking": "模型用量",
       "totalTokens": "总 Token",
-      "totalCharge": "总计费",
       "totalCharges": "总计费：",
       "noModelUsageYet": "暂无模型用量",
       "windows": {
@@ -378,7 +370,7 @@
       "jsonDescription": "粘贴或上传账号 JSON，匹配已有账号时更新凭据",
       "packageDescription": "粘贴或上传 CPR 账号包，一次导入多个平台账号",
       "oauthDescription": "通过浏览器授权导入 {label} 账号",
-      "apiKeyDescription": "接入 Responses 或 Messages 协议上游",
+      "apiKeyDescription": "使用 API 密钥接入 {label} 上游",
       "pasteAccessTokenLineByLineIf": "逐行粘贴 Access Token，未包含 Refresh Token 时无法自动续期",
       "refreshTokenDescription": "逐行粘贴 Refresh Token，导入时将自动换取 Access Token",
       "accountSettings": "账号设置",
@@ -476,9 +468,7 @@
         "tokenActivityStatisticsMethod": "Token 活动统计方式",
         "noTokenActivityYet": "暂无 Token 活动",
         "noDailyActivity": "本次未获取到每日 Token 活动",
-        "tokenActivityHeatmap": "Token 活动热力图，{rangeLabel}",
-        "weekOfTokens": "{dateDisplay}所在周：{value} Tokens",
-        "throughTokens": "截至{dateDisplay}：{value} Tokens"
+        "tokenActivityHeatmap": "Token 活动热力图，{rangeLabel}"
       },
       "metrics": {
         "cumulativeNumberOfTokens": "累计 Token 数",

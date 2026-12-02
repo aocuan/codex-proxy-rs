@@ -165,7 +165,7 @@ pub(super) async fn recover_or_record_failure(
     if !session.allows_account_state_mutation() {
         return error;
     }
-    if error.requires_credential_recovery() && !recovery_attempted {
+    if !session.is_api_key() && error.requires_credential_recovery() && !recovery_attempted {
         return match recovery
             .recover_unauthorized(session.account_id(), session.credential_revision())
             .await
@@ -318,15 +318,19 @@ pub(super) fn map_continuation_failure(
         && error.kind() == ProviderErrorKind::InvalidRequest
         && error.upstream_status() == Some(404)
         && error.upstream_code().is_some_and(|code| {
-            code.as_str()
-                .trim()
-                .eq_ignore_ascii_case(RESPONSE_NOT_FOUND_CODE)
+            RESPONSE_NOT_FOUND_CODES
+                .iter()
+                .any(|known| code.as_str().trim().eq_ignore_ascii_case(known))
         });
     if is_reasoning_decode_failure || is_missing_native_response {
         error
             .with_continuation_failure(ContinuationFailure::HistoryUnavailable)
             .with_continuation_recovery_disposition(
-                ContinuationRecoveryDisposition::ProviderReplayAllowed,
+                ContinuationRecoveryDisposition::ClientReplayRequired,
+            )
+            .with_continuation_unavailable_reason("history_unavailable")
+            .with_client_visible_upstream_error(
+                ClientVisibleUpstreamError::previous_response_not_found(),
             )
             .with_replay_safe()
     } else {

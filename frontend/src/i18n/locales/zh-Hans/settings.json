@@ -472,8 +472,6 @@
       },
       "storage": {
         "s3StorageConfiguration": "S3 存储配置",
-        "connectionTestPassed": "已通过连接测试",
-        "connectionTestHasNotPassed": "尚未通过连接测试",
         "testing": "测试中",
         "endpointAddress": "端点地址",
         "endpointHelp": "S3 兼容服务的 HTTPS 地址",
@@ -818,7 +816,7 @@
       "residencyPlaceholder": "us",
       "accountRoutingOverride": "账号路由",
       "accountRoutingPlaceholder": "us / us_cr",
-      "residencyHelp": "默认 us，按填写值发送数据驻留请求头，留空则删除此请求头",
+      "residencyHelp": "默认留空，按填写值发送数据驻留请求头，留空则删除此请求头",
       "accountRoutingOverrideHelp": "默认留空，可填写 us 或 us_cr，按填写值发送账号路由请求头，留空则删除此请求头",
       "description": "配置发往上游的请求参数"
     },

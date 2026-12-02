@@ -4,7 +4,8 @@ import { ZPopover, ZScrollbar } from '@codex-proxy/ui'
 import { CheckCheck, CircleHelp, Network, Server, Unplug } from '@lucide/vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { usageErrorOrigin, usageErrorSummary, usageErrorTitle } from './errors'
+import { formatDuration } from '@/utils/format'
+import { usageErrorMessage, usageErrorOrigin, usageErrorSummary, usageErrorTitle } from './errors'
 
 const props = defineProps<{ record: UsageListRecord }>()
 
@@ -16,11 +17,12 @@ const originIcons = {
 }
 
 const { t } = useI18n({ useScope: 'global' })
-const code = computed(() => props.record.errorCode || props.record.errorKind)
 const errorType = computed(() => props.record.errorKind || props.record.errorCode)
 const origin = computed(() => usageErrorOrigin(props.record))
 const outcome = computed(() => usageErrorTitle(props.record))
 const summary = computed(() => usageErrorSummary(props.record))
+
+const message = computed(() => usageErrorMessage(props.record, props.record.errorMessage, props.record.upstreamErrorMessage))
 </script>
 
 <template>
@@ -31,20 +33,19 @@ const summary = computed(() => usageErrorSummary(props.record))
         :class="origin.className"
         role="img"
         :aria-label="origin.label"
-        :title="origin.hint ? `${origin.label} · ${origin.hint}` : origin.label"
       >
         <component :is="originIcons[origin.kind]" class="size-3.5" aria-hidden="true" />
       </span>
       <span class="truncate">
         <span class="font-emphasis">{{ outcome }}</span>
-        <span v-if="record.upstreamStatusCode != null" class="ms-1.5 font-mono" :title="t('usage.error.upstreamStatusCode')">
+        <span v-if="record.upstreamStatusCode != null" class="ms-1.5 font-mono">
           {{ t('usage.error.upstreamHttpStatus', { status: record.upstreamStatusCode }) }}
         </span>
-        <span v-if="record.clientStatusCode != null && record.clientStatusCode !== record.upstreamStatusCode" class="ms-1.5 font-mono" :title="t('usage.error.clientStatusCode')">
+        <span v-if="record.clientStatusCode != null && record.clientStatusCode !== record.upstreamStatusCode" class="ms-1.5 font-mono">
           {{ t('usage.error.clientHttpStatus', { status: record.clientStatusCode }) }}
         </span>
       </span>
-      <span v-if="record.recovered" class="inline-flex shrink-0 text-z-success-text" role="img" :aria-label="t('usage.error.recovered')" :title="t('usage.error.recovered')">
+      <span v-if="record.recovered" class="inline-flex shrink-0 text-z-success-text" role="img" :aria-label="t('usage.error.recovered')">
         <CheckCheck class="size-4" :stroke-width="2.25" aria-hidden="true" />
       </span>
     </div>
@@ -66,14 +67,19 @@ const summary = computed(() => usageErrorSummary(props.record))
       </template>
       <ZScrollbar class="w-max max-w-[min(26rem,calc(100vw-2rem))]" max-height="min(18rem, 60dvh)">
         <div class="grid gap-1 px-3 py-2 text-z-sm leading-relaxed whitespace-pre-wrap select-text wrap-anywhere" translate="no">
-          <code v-if="code" class="font-mono font-emphasis">{{ code }}</code>
-          <span v-if="record.errorKind && record.errorKind !== code">
-            {{ t('usage.error.failureClassification') }} · <code>{{ record.errorKind }}</code>
+          <span v-if="record.errorKind">
+            {{ t('usage.error.failureClassification') }} · <code class="font-emphasis">{{ record.errorKind }}</code>
+          </span>
+          <span v-if="record.errorCode && record.errorCode !== record.errorKind">
+            {{ t('usage.error.errorCode') }} · <code>{{ record.errorCode }}</code>
           </span>
           <span v-if="record.websocketCloseCode != null">
             {{ t('usage.error.websocketCloseCode') }} · <code>{{ record.websocketCloseCode }}</code>
           </span>
-          <span>{{ record.errorMessage || t('usage.error.noDetails') }}</span>
+          <span v-if="record.retryAfterMs != null">
+            {{ t('usage.error.retryAfter') }} · <code>{{ formatDuration(record.retryAfterMs) }}</code>
+          </span>
+          <span>{{ t('usage.error.errorMessage') }} · {{ message }}</span>
         </div>
       </ZScrollbar>
     </ZPopover>

@@ -28,8 +28,6 @@
         "geminiModels": "Gemini models",
         "claudeGptModels": "Claude and GPT models"
       },
-      "usageInThisWindow": "Usage in this window: {localUsageDisplay}",
-      "quotaUsed": "Quota used: {rate}",
       "resets": "Resets: {resetAtDisplay}",
       "unobserved": "Awaiting quota data",
       "dailyRequests": "Daily requests",
@@ -43,7 +41,6 @@
       "autoUsePointsHelp": "Use available credits when the subscription limit is reached",
       "quotaPoints": "Credits",
       "point": "credits",
-      "requestsInThisWindow": "Requests in this window: {requestDisplay}",
       "requestCount": "Requests: {requestDisplay}",
       "statisticalRange": "Statistical range",
       "rolling": "Rolling {duration}",
@@ -65,11 +62,7 @@
       "rollingWindow": "Rolling window",
       "windowConsumption": "Window consumption",
       "resetTime": "Reset time",
-      "localTokens": "Locally accumulated tokens",
-      "totalTokensFor": "Total tokens for {windowLabelDisplay}",
-      "usageRateHelp": "Current usage percentage for the most recently used quota",
       "usageRate": "Usage rate",
-      "moreGroups": "{count} more quota groups, expand the account to view them",
       "windows": {
         "fiveHour": "5h limit",
         "daily": "Daily limit",
@@ -118,6 +111,9 @@
         "proxyUnreachable": "Could not connect to the account proxy — test it in Proxies",
         "proxyTunnelFailed": "Could not establish a tunnel through the account proxy — check its settings",
         "checkProxy": "The request could not be sent upstream — test the account proxy in Proxies",
+        "googleCredentials": "Google rejected the credentials for this account (401)",
+        "googleAccessDenied": "Google denied this account access to Antigravity (403)",
+        "googleVerification": "Sign in to Google and verify this account, then test again (403)",
         "upstreamUnavailable": "Upstream service temporarily unavailable",
         "timeout": "Upstream request timed out",
         "canceled": "Test canceled",
@@ -149,14 +145,11 @@
     },
     "credentials": {
       "accountName": "Account name",
-      "baseUrlHelp": "Enter the API base URL, endpoint paths are appended automatically",
       "apiPrefix": "API prefix",
       "apiKeyPlaceholder": "Leave blank to keep the current key",
       "enterUpstreamKey": "Enter the upstream key",
       "protocolLabel": "Upstream protocol",
       "transportLabel": "Transport",
-      "webSocketHelp": "WS requires upstream support for Responses WebSocket",
-      "messagesTransportHelp": "Messages upstreams use HTTP/SSE",
       "validation": {
         "urlLength": "Upstream API URL must not exceed 2,048 characters",
         "urlFormat": "Enter an HTTP or HTTPS URL without credentials, query parameters, or a fragment",
@@ -343,7 +336,6 @@
       "reasoning": "Reasoning",
       "modelUsageRanking": "Model usage",
       "totalTokens": "Total tokens",
-      "totalCharge": "Total cost",
       "totalCharges": "Total cost",
       "noModelUsageYet": "No model usage yet",
       "windows": {
@@ -378,7 +370,7 @@
       "jsonDescription": "Paste or upload account JSON to import accounts or update matching credentials",
       "packageDescription": "Paste or upload a CPR account package to import accounts from multiple providers",
       "oauthDescription": "Import a {label} account through browser authorization",
-      "apiKeyDescription": "Connect an upstream service using Responses or Messages",
+      "apiKeyDescription": "Connect a {label} upstream using an API key",
       "pasteAccessTokenLineByLineIf": "Paste one access token per line (automatic renewal requires a refresh token)",
       "refreshTokenDescription": "Paste one refresh token per line, access tokens are obtained automatically during import",
       "accountSettings": "Account settings",
@@ -476,9 +468,7 @@
         "tokenActivityStatisticsMethod": "Token activity statistics method",
         "noTokenActivityYet": "No token activity yet",
         "noDailyActivity": "Daily token activity was not available for this request",
-        "tokenActivityHeatmap": "Token activity heatmap, {rangeLabel}",
-        "weekOfTokens": "Week of {dateDisplay}: {value} tokens",
-        "throughTokens": "Through {dateDisplay}: {value} tokens"
+        "tokenActivityHeatmap": "Token activity heatmap, {rangeLabel}"
       },
       "metrics": {
         "cumulativeNumberOfTokens": "Total tokens",

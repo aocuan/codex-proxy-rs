@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 pub use gateway_core::engine::execution::gateway_error_from_engine;
 
-use crate::client_error::{ProtocolErrorBody, capacity_error_for_client, is_retry_after_header};
+use crate::client_error::{ProtocolErrorBody, capacity_error_for_client};
 
 pub use crate::client_error::{
     gateway_error_contract, gateway_error_response, openai_error_response,
@@ -109,6 +109,24 @@ pub fn model_not_found_response() -> (StatusCode, Json<Value>) {
     )
 }
 
+/// 将上游实际给出的等待头交给客户端错误事件
+pub(crate) fn upstream_retry_headers(error: &EngineError) -> serde_json::Map<String, Value> {
+    let mut headers = Vec::new();
+    if let EngineError::Provider(provider) = error {
+        provider.extend_client_retry_headers(&mut headers, &[]);
+    }
+    headers
+        .into_iter()
+        .filter_map(|header| {
+            let value = HeaderValue::from_bytes(header.value()).ok()?;
+            Some((
+                header.name().to_ascii_lowercase(),
+                Value::String(value.to_str().ok()?.to_owned()),
+            ))
+        })
+        .collect()
+}
+
 /// 在下游尚未提交时交付 Provider 的 HTTP 失败响应，并应用客户端容量恢复合同
 pub fn engine_error_response(error: &EngineError) -> Response {
     let capacity_unavailable = matches!(error, EngineError::Provider(error)
@@ -122,7 +140,6 @@ pub fn engine_error_response(error: &EngineError) -> Response {
         let projected = serde_json::from_slice::<Value>(upstream.body())
             .ok()
             .and_then(|body| capacity_error_for_client(&body));
-        let suppress_retry_after = capacity_unavailable || projected.is_some();
         let mut response = match projected {
             Some(body) => {
                 let mut response = Response::new(Body::from(body.to_string()));
@@ -145,9 +162,6 @@ pub fn engine_error_response(error: &EngineError) -> Response {
             response.headers_mut().insert(CONTENT_TYPE, content_type);
         }
         for header in upstream.headers() {
-            if suppress_retry_after && is_retry_after_header(header.name()) {
-                continue;
-            }
             let Ok(name) = HeaderName::from_bytes(header.name().as_bytes()) else {
                 continue;
             };
