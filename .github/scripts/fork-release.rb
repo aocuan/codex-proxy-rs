@@ -175,15 +175,19 @@ module ForkRelease
 
   def self.publish(digest)
     data = JSON.parse(File.read(METADATA))
-    ReleasePublication.publish(version: data.fetch('version'), image: IMAGE, digest: digest,
-                               repository: REPOSITORY, release_id: ENV.fetch('RELEASE_ID'))
+    version = ReleaseMetadata.version(data.fetch('version'))
+    image_tag = data.fetch('docker_version')
+    raise 'Invalid fork release image tag' unless ReleaseMetadata.prerelease?(version) && image_tag == version.tr('+', '-')
+
+    ReleasePublication.publish_artifact(image: IMAGE, digest: digest, image_tag: image_tag,
+                                        repository: REPOSITORY, release_id: ENV.fetch('RELEASE_ID'))
     current = ReleasePublication.latest_image(IMAGE, 'evaluation')
-    if can_promote?(data.fetch('version'), current)
+    if can_promote?(version, current)
       ReleasePublication.tag(IMAGE, digest, 'evaluation')
     else
       puts "Published #{data.fetch('tag')}; evaluation remains at #{current}"
     end
-    ChannelPublisher.new(REPOSITORY).publish(data.fetch('version'))
+    ChannelPublisher.new(REPOSITORY).publish(version)
   end
 end
 

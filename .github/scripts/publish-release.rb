@@ -53,14 +53,20 @@ module ReleasePublication
 
   def self.publish(version:, image:, digest:, repository:, release_id:)
     version = ReleaseMetadata.release_version(version)
+    endpoint = publish_artifact(image: image, digest: digest, image_tag: version, repository: repository,
+                                release_id: release_id)
+    promote_latest(version, image, digest, repository, endpoint) unless ReleaseMetadata.prerelease?(version)
+  end
+
+  def self.publish_artifact(image:, digest:, image_tag:, repository:, release_id:)
     raise 'Invalid image digest' unless digest.match?(/\Asha256:[a-f0-9]{64}\z/)
     raise 'Invalid GitHub release ID' unless release_id.match?(/\A\d+\z/)
     endpoint = "repos/#{repository}/releases/#{release_id}"
 
     # 附件、签名和证明就绪后才公开版本入口
-    tag(image, digest, version)
+    tag(image, digest, image_tag)
     run('gh', 'api', '--method', 'PATCH', endpoint, '-F', 'draft=false', '-f', 'make_latest=false')
-    promote_latest(version, image, digest, repository, endpoint) unless ReleaseMetadata.prerelease?(version)
+    endpoint
   end
 
   def self.recover_latest(tag:, image:, repository:, ref:)

@@ -126,6 +126,40 @@ class ForkReleaseTest < Minitest::Test
     ENV.replace(previous_env)
   end
 
+  def test_fork_publication_preserves_build_metadata_in_release_and_normalizes_image_tag
+    previous_env = ENV.to_h
+    in_workspace do
+      release = metadata
+      version = release.fetch('version')
+      image_tag = release.fetch('docker_version')
+      digest = 'sha256:' + 'c' * 64
+      ENV['RELEASE_ID'] = '42'
+      File.write(ForkRelease::METADATA, JSON.generate(release))
+      calls = []
+      publisher = ForkRelease::ChannelPublisher.new(ForkRelease::REPOSITORY)
+      publish_artifact = ->(**args) { calls << args }
+      record_channel = ->(value) { assert_equal version, value }
+      record_tag = ->(image, hash, tag) { assert_equal [ForkRelease::IMAGE, digest, 'evaluation'], [image, hash, tag] }
+      ReleasePublication.stub(:publish_artifact, publish_artifact) do
+        ReleasePublication.stub(:latest_image, nil) do
+          ReleasePublication.stub(:tag, record_tag) do
+            ForkRelease::ChannelPublisher.stub(:new, publisher) do
+              publisher.stub(:publish, record_channel) { ForkRelease.publish(digest) }
+            end
+          end
+        end
+      end
+      assert_equal [{ image: ForkRelease::IMAGE, image_tag: image_tag, digest: digest,
+                      repository: ForkRelease::REPOSITORY, release_id: '42' }], calls
+      assert_raises(RuntimeError) do
+        ReleasePublication.publish(version: version, image: ForkRelease::IMAGE, digest: digest,
+                                   repository: ForkRelease::REPOSITORY, release_id: '42')
+      end
+    end
+  ensure
+    ENV.replace(previous_env)
+  end
+
   def test_published_release_with_different_assets_is_never_overwritten
     in_workspace do
       FileUtils.mkdir_p('dist/release')
