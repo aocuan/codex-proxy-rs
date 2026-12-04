@@ -16,7 +16,10 @@ pub(crate) async fn load_admin_account_page(
     query: &AdminAccountListQuery,
     now: DateTime<Utc>,
     active_rate_limited_ids: Vec<String>,
+    active_model_revisions: Vec<(String, i64)>,
 ) -> AdminStoreResult<AdminAccountPageRows> {
+    let (model_account_ids, model_revisions): (Vec<_>, Vec<_>) =
+        active_model_revisions.into_iter().unzip();
     validate_group_filter(pool, query.group_filter.as_ref()).await?;
 
     let provider_kind = query
@@ -34,6 +37,7 @@ pub(crate) async fn load_admin_account_page(
         Some(AccountGroupFilter::Ungrouped) => (2_i16, None),
     };
     let page_size = i64::from(query.page_size.get());
+    let account_ids = query.account_ids.clone();
     let offset = i64::from(query.page - 1).saturating_mul(page_size);
     let order_by = admin_account_order(query.sort);
     let needs_usage = query.sort.is_some_and(|sort| {
@@ -56,7 +60,10 @@ pub(crate) async fn load_admin_account_page(
                     when a.credential_state <> 'ready'
                       or a.access_token_expires_at <= $2 then 'error'
                     when a.quota_access_state = 'exhausted' then 'quota_exhausted'
-                    when a.id = any($1::text[]) then 'rate_limited'
+                    when a.id = any($1::text[]) or exists (
+                      select 1 from unnest($13::text[], $14::bigint[]) as limits(account_id, revision)
+                       where limits.account_id = a.id and limits.revision = a.credential_revision
+                    ) then 'rate_limited'
                     when a.quota_paused then 'quota_paused'
                     else 'normal'
                   end as admin_status
@@ -84,7 +91,7 @@ pub(crate) async fn load_admin_account_page(
                    lower(a.name) like $4 escape '\\' or
                    lower(coalesce(a.email, '')) like $4 escape '\\')
               and ($5::text is null or status.admin_status = $5)
-              and ($13::text[] is null or a.id = any($13::text[]))
+              and ($15::text[] is null or a.id = any($15::text[]))
               and ($6::smallint = 0 or
                    ($6 = 1 and exists (
                      select 1
@@ -166,7 +173,9 @@ pub(crate) async fn load_admin_account_page(
                     .bind(usage_ids)
                     .bind(usage_tokens)
                     .bind(usage_latest)
-                    .bind(query.account_ids.clone())
+                    .bind(model_account_ids)
+                    .bind(model_revisions)
+                    .bind(account_ids)
                     .fetch_all(&mut *snapshot.tx)
                     .await
                     .map_err(|source| postgres_unavailable("load admin account page", source))?;

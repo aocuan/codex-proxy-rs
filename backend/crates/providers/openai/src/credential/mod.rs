@@ -24,6 +24,7 @@ pub(crate) use affinity::{
     derive_codex_transport_key, derive_endpoint_affinity_with_headers,
     derive_live_session_affinity, derive_messages_session_affinity,
     derive_previous_response_id_hash, derive_turn_alias, root_session_affinity,
+    session_affinity_with_headers,
 };
 pub(crate) use eligibility::CodexSelectionModel;
 pub(crate) use oauth::oauth_owner_ref;
@@ -59,13 +60,13 @@ pub use oauth::{
 pub use profile_statistics::{
     CodexCredentialProfileService, CodexProfileAvatarError, CodexProfileStatisticsError,
 };
-pub(crate) use quota::observed_quota_window;
 pub use quota::{
     CodexAccountQuotaSnapshot, CodexCredentialQuotaError, CodexCredentialQuotaService,
     CodexInitialSyncDelays, CodexQuotaFact, CodexQuotaRefreshPolicy, CodexQuotaSyncSummary,
     CodexQuotaWindow, CodexQuotaWindowKind, CodexQuotaWindowRole, CodexResetCreditsError,
     parse_codex_quota_usage,
 };
+pub(crate) use quota::{DEFAULT_RATE_LIMIT_COOLDOWN, observed_quota_window};
 pub use refresh::{
     CodexCredentialRefreshError, CodexCredentialRefreshOutcome, CodexCredentialRefreshService,
     DueCodexCredential,

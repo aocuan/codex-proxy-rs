@@ -40,7 +40,7 @@ use super::affinity::CodexSessionAffinity;
 use super::catalog::CodexCredentialCatalogService;
 use super::codec::CodexRuntimeAuthentication;
 use super::cookie::CodexCookiePolicy;
-use super::eligibility::CodexSelectionModel;
+use super::eligibility::{CodexSelectionModel, NativeProtocol};
 use super::quota::CodexCredentialQuotaService;
 use super::refresh::refresh_recovery_deadline;
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
@@ -62,8 +62,6 @@ const SESSION_AFFINITY_TIMEOUT: Duration = Duration::from_millis(500);
 const CYBER_POLICY_TIMEOUT: Duration = Duration::from_millis(100);
 const CYBER_POLICY_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_ACCOUNT_SNAPSHOT_RETRIES: u32 = 3;
-// 套餐权限可能变化，明确拒绝只作有界的账号模型排除，不冻结整个账号
-const MODEL_UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexAccountFailure {
@@ -564,6 +562,7 @@ impl CodexCredentialSelector {
                             err,
                             CredentialSelectionError::CapacityUnavailable { .. }
                                 | CredentialSelectionError::NoEligibleCredential
+                                | CredentialSelectionError::WebSocketUnavailable { .. }
                                 | CredentialSelectionError::QuotaExhausted
                         )
                     },
@@ -664,7 +663,10 @@ impl CodexCredentialSelector {
         account_ids: &[ProviderAccountId],
         native_accounts: &BTreeSet<ProviderAccountId>,
         model: CodexSelectionModel<'_>,
-    ) -> HashMap<ProviderAccountId, AccountCooldown> {
+    ) -> (
+        HashMap<ProviderAccountId, AccountCooldown>,
+        BTreeSet<ProviderAccountId>,
+    ) {
         let native = accounts
             .iter()
             .filter(|account| native_accounts.contains(account.id()));
@@ -692,11 +694,15 @@ impl CodexCredentialSelector {
                     .then(|| (id.clone(), state))
             })
             .collect();
+        let mut model_rate_limited_accounts = BTreeSet::new();
         for (account, cooldown) in native.zip(model_cooldowns) {
             if let Some(cooldown) = cooldown.ok().flatten().filter(|cooldown| {
                 cooldown.credential_revision() == account.revision()
                     && cooldown.until() > SystemTime::now()
             }) {
+                if cooldown.rate_limited_until() == Some(cooldown.until()) {
+                    model_rate_limited_accounts.insert(account.id().clone());
+                }
                 // 两种冷却取较晚期限，保留账号级冷却的恢复探测语义
                 active
                     .entry(account.id().clone())
@@ -707,7 +713,7 @@ impl CodexCredentialSelector {
                     });
             }
         }
-        active
+        (active, model_rate_limited_accounts)
     }
 
     async fn select_inner_loop(
@@ -815,6 +821,7 @@ impl CodexCredentialSelector {
                         client_key: request.attempt.client_api_key_ref().clone(),
                         scope: Arc::clone(scope),
                         model: model.to_owned(),
+                        native_protocol: request.native_protocol,
                         policy: request.attempt.account_selection_policy(),
                         requires_websocket: request.requires_websocket,
                         concurrency_pool,
@@ -939,6 +946,7 @@ impl CodexCredentialSelector {
                 _ => None,
             };
             let mut catalog_rejected = 0_usize;
+            let mut websocket_rejected = false;
             let mut native_accounts = BTreeSet::new();
             for account in accounts {
                 let adapter = if let Some(model) = adapter_model.as_ref() {
@@ -1043,12 +1051,20 @@ impl CodexCredentialSelector {
                                 (account.revision(), runtime.authentication.api_protocol()),
                             );
                     }
-                    if (request.requires_websocket
-                        && runtime.transport == super::ResponsesTransport::Http)
-                        || required_protocol.is_some_and(|protocol| {
-                            runtime.authentication.api_protocol() != protocol
-                        })
+                    if required_protocol
+                        .is_some_and(|protocol| runtime.authentication.api_protocol() != protocol)
                     {
+                        continue;
+                    }
+                    if request.requires_websocket
+                        && runtime.transport == super::ResponsesTransport::Http
+                    {
+                        // 仅记录基础状态正常的 HTTP 账号，失效或已耗尽账号不能掩盖真实额度失败
+                        websocket_rejected |= (diagnostic
+                            || account.status_projection(SystemTime::now(), None).status
+                                == AccountStatus::Normal)
+                            && !request.attempt.excluded_accounts().contains(account.id())
+                            && !request.attempt.excludes_proxy(account.outbound_proxy());
                         continue;
                     }
                 }
@@ -1082,8 +1098,8 @@ impl CodexCredentialSelector {
                 continue 'capacity;
             }
             let follow_only = follow_only && image_primary_to_keep.is_none();
-            let rate_limits = if diagnostic {
-                HashMap::new()
+            let (rate_limits, model_rate_limited_accounts) = if diagnostic {
+                Default::default()
             } else {
                 self.load_candidate_cooldowns(&accounts, &account_ids, &native_accounts, model)
                     .await
@@ -1457,6 +1473,33 @@ impl CodexCredentialSelector {
                     }
                     // 只判断本次账号范围；空池、认证失效和租约失败不能伪装成额度耗尽
                     // 策略排除与临时容量阻塞分开，保留繁忙账号的可恢复语义
+                    // 只有本轮可选账号的原生模型限流才提供等待提示
+                    let cooldown_retry = candidates
+                        .iter()
+                        .filter(|candidate| {
+                            model_rate_limited_accounts.contains(candidate.account.id())
+                        })
+                        .filter(|candidate| {
+                            !context.excluded_accounts.contains(candidate.account.id())
+                        })
+                        .filter(|candidate| {
+                            context
+                                .account_scope
+                                .as_ref()
+                                .is_none_or(|scope| scope.allows(candidate.account.id()))
+                        })
+                        .filter(|candidate| {
+                            candidate
+                                .account
+                                .status_projection(context.now, candidate.signals.cooldown)
+                                .status
+                                == AccountStatus::RateLimited
+                        })
+                        .filter_map(|candidate| candidate.signals.cooldown)
+                        .filter(|cooldown| cooldown.kind == AccountCooldownKind::RateLimit)
+                        .filter_map(|cooldown| cooldown.until.duration_since(context.now).ok())
+                        .min();
+                    shortest_retry = minimum_duration(shortest_retry, cooldown_retry);
                     let mut statuses = candidates
                         .iter()
                         .filter(|candidate| {
@@ -1475,7 +1518,7 @@ impl CodexCredentialSelector {
                         Err(CredentialSelectionError::CapacityUnavailable {
                             retry_after: shortest_retry,
                         })
-                    } else if quota_exhausted {
+                    } else if quota_exhausted && !websocket_rejected {
                         Err(CredentialSelectionError::QuotaExhausted)
                     } else if cyber_policy_scope
                         .as_ref()
@@ -1496,6 +1539,8 @@ impl CodexCredentialSelector {
                     {
                         // 仅明确的会话策略排除使用此分类，空池、传输和容量失败保持原分类
                         Err(CredentialSelectionError::SessionPolicyRestricted)
+                    } else if websocket_rejected {
+                        Err(CredentialSelectionError::WebSocketUnavailable { quota_exhausted })
                     } else {
                         Err(CredentialSelectionError::NoEligibleCredential)
                     };
@@ -1677,20 +1722,11 @@ impl CodexCredentialSelector {
         }
     }
 
-    pub(crate) async fn record_model_unsupported(
+    pub(crate) async fn record_model_cooldown(
         &self,
-        account: &ProviderAccount,
-        model: &gateway_core::routing::UpstreamModelId,
+        cooldown: ProviderScopedCooldown,
     ) -> Result<(), ProviderStoreError> {
-        let now = SystemTime::now();
-        self.cooldowns
-            .put_scoped_if_later(ProviderScopedCooldown::new(
-                account.id().clone(),
-                account.revision(),
-                ProviderCooldownScope::upstream_model(model.clone()),
-                now.checked_add(MODEL_UNSUPPORTED_COOLDOWN).unwrap_or(now),
-            ))
-            .await?;
+        self.cooldowns.put_scoped_if_later(cooldown).await?;
         Ok(())
     }
 
@@ -2465,6 +2501,10 @@ pub enum CredentialSelectionError {
     IneligibleSessionAccountTimeout(&'static str),
     #[error("no eligible Codex account")]
     NoEligibleCredential,
+    #[error(
+        "no available WebSocket account; compatible account quota exhausted: {quota_exhausted}"
+    )]
+    WebSocketUnavailable { quota_exhausted: bool },
     #[error("upstream safety policy temporarily excludes accounts for this session")]
     SessionPolicyRestricted,
     #[error("all eligible Codex accounts have exhausted their quota")]
@@ -2522,26 +2562,5 @@ fn minimum_duration(current: Option<Duration>, candidate: Option<Duration>) -> O
         (Some(current), Some(candidate)) => Some(current.min(candidate)),
         (Some(current), None) => Some(current),
         (None, candidate) => candidate,
-    }
-}
-
-// 原生资格在账号边界检查，显式插件适配拥有自己的输入协议
-#[derive(Clone, Copy)]
-enum NativeProtocol {
-    Fixed(ApiKeyProtocol),
-    Chat,
-    Unsupported,
-}
-
-impl NativeProtocol {
-    fn for_source(protocol: &str) -> Self {
-        match protocol {
-            gateway_protocol::openai::OPENAI_PROTOCOL => Self::Fixed(ApiKeyProtocol::Responses),
-            gateway_protocol::anthropic::ANTHROPIC_PROTOCOL | "token-count" => {
-                Self::Fixed(ApiKeyProtocol::Messages)
-            }
-            gateway_protocol::chat_completions::CHAT_PROTOCOL => Self::Chat,
-            _ => Self::Unsupported,
-        }
     }
 }

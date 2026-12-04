@@ -231,7 +231,7 @@ flowchart LR
   Runtime 将插件改写交回同一设置编译器；API 在认证、版本检查与正文解压前传递有效配置，不按业务接口增加设置包装。HTTP 超时由路由终端消费，`None` 清除本次超时。
   OpenAI 的 Fast 设置在 attempt 中间件前形成正文基线；OpenAI / xAI 的插件头修改覆盖账号与画像生成的同名头，不按字段名拦截。
   HTTP 正文的寿命覆盖惰性读取，WebSocket 升级后由独立连接取消信号和冻结发布代次接管，101 响应正文结束不会取消会话
-- **模型设置按请求重算**：Key 自身的画像、Fast 和限额默认值独立保留；`RequestSettings` 统一按宿主默认、当前 Key 默认、插件显式覆盖的顺序解析。
+- **模型设置按请求重算**：Key 自身的画像和限额默认值独立保留；`RequestSettings` 统一按宿主默认、当前 Key 默认、插件显式覆盖的顺序解析。Fast 分组默认值在选定账号后计算，请求设置只保留显式覆盖。
   认证、插件使用的 `ExecutionSettings` 视图和执行终端共用该规则。设置改写经过编译后由终端复用结果，截止时间仍相对请求开始时刻计算，不发布全局配置。
   子调用保留显式改写，在目标 Key 作用域重算默认值；Key 限额、Fast 和模型超时的覆盖绑定原 Key，同级调用互不改写。
   原生 Responses WebSocket 每轮从当前快照重新认证，保留握手的显式改写；已经开始的执行不随全局发布改变。具体字段与来源合同见 [SDK 中间件](../backend/crates/gateway-plugin/sdk/docs/capabilities.md#http-入口)
@@ -347,7 +347,7 @@ Provider 可为模型提供来源账号集合；Core 在公开目录查询时结
 客户端原生模型目录同样由 Provider 拥有，通过 `ExecutionService` 和现有 Registry 的只读调用传递。
 `routing::catalog` 的原生条目只包含模型 ID 与不透明协议正文，Core 负责冻结账号范围和整对象模型映射，
 不解析上游字段；API 负责协议输出，不直接依赖具体 Provider。原生目录失败不会退回通用画像，只有不提供
-该协议原生目录的 Provider才走画像转换。目录读取不创建计量请求或推理 attempt。
+该协议原生目录的 Provider 才走画像转换。目录读取不创建计量请求或推理 attempt
 
 请求位置、隐私、Fast 和生图的跨层策略见[请求策略与事实](#请求策略与事实)，Provider 目录的刷新与凭据隔离见[账号模型目录](#账号模型目录)
 
@@ -508,23 +508,7 @@ Client Key 鉴权完成后，API adapter 从有界请求头识别客户端，Cor
 生成请求按模型目录编译候选；全局模型映射是精确映射，未命中时模型名原样交给候选 Provider。
 Responses、Messages、GenAI 和 Chat 保留各自的正文与协议事实进入共用 Generate 执行链。
 HTTP、request 与 attempt 中间件处理当前入站协议，endpoint 保留客户端路由。
-原生请求只匹配声明同协议能力的候选；Chat 由 Provider 选定账号后直接转换到目标协议，`outbound` 处理实际发送的请求
-
-Core 独占路由、重试、交付事实与结算；Provider 独占上游身份、账号相关适配、隐私策略及账号隔离。
-`gateway-protocol` 的 `openai/`、`anthropic/`、`genai/` 保留原生解析；
-`chat_completions/{responses,messages,genai}/` 分别直接映射请求、完整响应和流事件，不借另一平台协议中转。
-转换器只保留本次响应身份、增量状态及工具名称映射，不持有输入历史、账号、连接或调度状态。
-API 的 `chat_completions/` 负责入口和 Chat 交付校验，复用 `generation/` 的提交、取消与终结生命周期。
-Chat 的 finish 与 usage 等待执行终态确认，终结失败不得先交付成功结果
-
-运行设置快照编译并共享提示词改写匹配器，支持字面前缀和正则，按配置顺序索引全局规则和各上游规则。路由计划冻结快照，每次尝试只取所选平台的适用规则。attempt 中间件提交后，协议层定位系统文本，Core 匹配开头；管理端预览复用同一匹配器。生成请求命中后同步更新已解析正文和原始 wire 中的目标字符串。计数由 Provider 解开封套，在已解析的计数正文上应用同一套规则
-
-原始入口协议独立于转换后的正文协议，转换时保留来源与原始能力事实，不能从客户端头、User-Agent 或目标正文推断转换资格。
-内置转换只能从 Chat 来源调用；显式插件仍按现有能力声明与中间件合同运行。
-字段合同见 [Chat Completions](api.md#chat-completions-请求)和 [Messages](api.md#messages-请求)，插件视图见 [SDK 请求中间件](../backend/crates/gateway-plugin/sdk/docs/capabilities.md#模型请求与-attempt)
-
-Responses 搜索的强制执行判定、声明选择与联网模式解析由 `gateway-protocol::openai::web_search` 统一提供。
-Core 按原始协议提取搜索能力要求，Chat 的 `web_search_options` 同样参与候选筛选；Provider 校验实际目标是否支持声明的搜索选项
+Provider 选定账号后完成适配，`outbound` 处理实际发送的请求；原生协议和 Chat 转换的职责见[生成协议与转换](#生成协议与转换)
 
 Images 与 standalone Search 是 OpenAI Provider 自有端点：两者都不参与文本模型映射，只在 Client Key
 的账号范围确实包含 Codex 账号时生成单一 OpenAI 候选。Images 的图片模型由 Provider 从正文旁路
@@ -543,6 +527,14 @@ API 暂存的下一轮请求和连接泵接收队列共用容量名额，控制�
 `GenerateRequest` 在构造或替换正文时重算事实，仅改上下文不重复扫描正文；跨协议转换保留来源请求的能力约束和生图事实。
 Core 将这些事实转为路由能力要求与生图权限判断，协议解析不决定是否允许请求
 
+Responses 搜索的强制执行判定、声明选择与联网模式解析由 `gateway-protocol::openai::web_search` 统一提供。
+Core 按原始协议提取搜索能力要求，Chat 的 `web_search_options` 同样参与候选筛选；Provider 校验实际目标是否支持声明的搜索选项
+
+运行设置快照编译并共享提示词改写匹配器，按配置顺序索引全局规则和各上游规则，路由计划冻结快照，每次尝试只取所选平台的适用规则。
+attempt 中间件提交后，协议层定位系统文本，Core 匹配开头；管理端预览复用同一匹配器。
+生成请求命中后同步更新已解析正文和原始 wire 中的目标字符串；计数由 Provider 解开封套，在已解析的计数正文上应用同一套规则。
+规则格式与匹配行为见[提示词改写](api.md#提示词改写)
+
 全局请求位置及开关由运行设置持久化，快照仅在开关开启时生成全局覆盖，并随
 `RuntimeSnapshot → RoutingPlan → AttemptContext` 冻结传递。Provider 在选定账号后优先应用代理位置，
 出站字段遵循[请求位置合同](api.md#独立代理管理--managed-proxies)。请求期间不额外查询全局设置，配置发布不改变已开始请求的全局值
@@ -555,9 +547,10 @@ Store 将策略与设置 revision 原子持久化；编译结果随快照、计�
 每条规则跨承载副本原子提交；发送前拒绝携带 `NotSent` 和禁止重试标记。被规则改写的握手头参与 WS 池身份，防止复用旧值，
 关闭策略不进入改写管线。字段与执行限制见[隐私策略 API](api.md#隐私策略)
 
-Fast 策略由 Core 合并 Client Key 的全部绑定分组并随同一快照链路冻结，禁用分组也参与合并；
-不按所选账号的分组重新解释。档位优先级与字段合同见[账号分组 API](api.md#6-账号分组)。
-OpenAI Provider 在独立编码请求上、生成上游头与观测前统一应用顶层档位覆盖，HTTP、WS 与重试共用。
+Fast 分组配置由 Core 随账号目录冻结，选号后通过同一账号范围解析器合并当前 Key 授权该账号与模型的启用分组策略。
+请求设置中的显式 Fast 覆盖优先于分组策略；未覆盖时，换号按新账号重算，仍使用请求开始时的快照，不读取新的全局配置。
+档位优先级与字段合同见[账号分组 API](api.md#6-账号分组)。
+OpenAI Provider 在选定账号后、attempt 中间件前应用顶层档位覆盖，HTTP、WS 与重试共用；上游适配器取得同一账号与模型的有效策略。
 该策略不改变选号、会话亲和或共享原始请求；每个新 WS 请求重新取得当前策略。
 WS 路由提示属于握手，连接复用时不重发；档位变化不重建连接或打断 `previous_response_id` 续写，
 各帧正文及计费仍使用本次请求的最终档位
@@ -572,10 +565,11 @@ WS 路由提示属于握手，连接复用时不重发；档位变化不重建�
 
 ## 5. Provider 与协议边界
 
-Core 只理解 `Operation`、能力要求、Provider 候选、稳定错误和 canonical event，不读取 Provider SDK
-类型。Provider 独占 credential schema、OAuth、账号选择、模型目录、额度投影和上游 transport
+Core 独占路由、重试、交付事实与结算，只理解 `Operation`、能力要求、Provider 候选、稳定错误和 canonical event，
+不读取 Provider SDK 类型。Provider 独占 credential schema、OAuth、账号选择、模型目录、额度投影、上游身份与 transport，
+负责选中账号的协议适配、隐私规则解释与执行，以及账号隔离
 
-三个内置 Provider 在各自的 `lib.rs` 返回同一个 `ProviderBundle`。组合根从这一组 Bundle 注册执行器、管理端口和后台任务。共同职责使用一致目录：
+三个内置 Provider 分别在各自的 `lib.rs` 构造 `ProviderBundle`。组合根从这一组 Bundle 注册执行器、管理端口和后台任务。共同职责使用一致目录：
 
 | 目录 | 职责 |
 | --- | --- |
@@ -586,8 +580,6 @@ Core 只理解 `Operation`、能力要求、Provider 候选、稳定错误和 ca
 | `provider/` | 推理执行和 worker 装配 |
 | `transport/` | 出站协议与上游响应采集 |
 
-Antigravity 的 `credential/catalog` 持有与凭据版本绑定的项目与模型观测，`credential/quota` 管理额度快照。凭据续期后的目录修复由 `provider/workers` 编排。管理端连接测试固定账号；OAuth 使用该账号的授权项目，API Key 直接请求配置的 GenAI 地址，停用账号仍可接受探测
-
 数据面入口位于 `gateway-api/src/data_plane`，按协议、客户端扩展和平台专属端点划分职责：
 
 - `responses`、`chat_completions`、`messages`、`genai` 拥有各自协议入口，生成与计数共用 `generation` 的执行交付、取消传播和连接生命周期
@@ -596,11 +588,38 @@ Antigravity 的 `credential/catalog` 持有与凭据版本绑定的项目与模�
 - `openai` 聚合当前绑定 OpenAI Provider 的 Images、独立 Search 与 Live 入口，通过 Core 端口调用上游能力；账号认证和上游传输仍由 Provider 拥有
 - `headers` 拥有数据面入站业务头与响应头边界，各协议直接使用公共头处理；跨协议 HTTP 规则和重试时间解析归 `gateway-protocol/http`，OpenAI/Codex 私有响应头分类归 `gateway-protocol/openai/headers`，API 出口组合两者
 
+### 生成协议与转换
+
+`gateway-protocol` 的 `openai/`、`anthropic/`、`genai/` 保留原生解析；
+`chat_completions/{responses,messages,genai}/` 分别直接映射请求、完整响应和流事件，不借另一平台协议中转。
+原生请求只匹配声明同协议能力的候选，Chat 由 Provider 选定账号后直接转换到目标协议
+
+原始入口协议独立于转换后的正文协议，转换时保留来源与原始能力事实，不能从客户端头、User-Agent 或目标正文推断转换资格。
+内置转换只能从 Chat 来源调用；显式插件仍按其能力声明与中间件合同运行
+
+Chat 的角色、公共字段结构与交付选项由 `gateway-protocol/chat_completions/request` 统一校验，目标转换器只补充可表达性与映射规则。
+选路事实只读取协议声明位置，不递归解释 schema、工具参数或扩展字段
+
+Chat 响应在 Core 的响应中间件阶段之间直接转换。转换器只保留本次响应身份、增量状态及工具名称映射，
+不持有输入历史、账号、连接或调度状态，也不增加账号级签名缓存或对话副本。
+正常 EOF 时刷新最后内容块并发出终态，尾部用量先于完成事件交付；错误和取消不合成成功终态，转换状态随单次流释放
+
+API 的 `chat_completions/` 负责入口和 Chat 交付校验，复用 `generation/` 的提交、取消与终结生命周期。
+Chat 的 finish 与 usage 等待执行终态确认，终结失败不得先交付成功结果。
+字段合同见 [Chat Completions](api.md#chat-completions-请求)和 [Messages](api.md#messages-请求)，插件视图见 [SDK 请求中间件](../backend/crates/gateway-plugin/sdk/docs/capabilities.md#模型请求与-attempt)
+
+### GenAI 目录与原生传输
+
+Antigravity 的 `credential/catalog` 持有与凭据版本绑定的项目与模型观测，`credential/quota` 管理额度快照。凭据续期后的目录修复由 `provider/workers` 编排。管理端连接测试固定账号；OAuth 使用该账号的授权项目，API Key 直接请求配置的 GenAI 地址，停用账号仍可接受探测
+
 GenAI 从 URL 解码模型和生成方法，要求候选模型在原生目录中声明对应协议。Core 在 Key 的账号范围内匹配能力，Antigravity OAuth 将选中的 GenAI 请求封装为 Cloud Code 上游请求，API Key 直接请求公开 GenAI 路径
 
-Chat 的角色、公共字段结构与交付选项由 `gateway-protocol/chat_completions/request` 统一校验，目标转换器只补充可表达性与映射规则。选路事实只读取协议声明位置，不递归解释 schema、工具参数或扩展字段。
+GenAI 模型目录复用 `ExecutionService::client_model_catalog`，由 Antigravity 提供完整的上游模型对象，Core 处理账号权限、来源选择和别名。
+API 通过原生操作能力筛选可执行条目，适配 GenAI 外层协议；AGY 列表按上游聊天和生图声明筛选、排序，详情和直接调用仍使用完整的授权目录
 
-GenAI 模型目录复用 `ExecutionService::client_model_catalog`，由 Antigravity 提供完整的上游模型对象，Core 处理账号权限、来源选择和别名。API 通过原生操作能力筛选可执行条目，适配 GenAI 外层协议；AGY 列表按上游聊天和生图声明筛选、排序，详情和直接调用仍使用完整的授权目录。Antigravity 声明生成与输入计数能力，API Key 目录按 `supportedGenerationMethods` 区分生成与计数，选号再次核对所选账号的声明。计数复用选号、中间件及资源释放流程；OAuth 调用 Cloud Code `countTokens`，API Key 调用原生模型的 `countTokens`。计数响应不产生生成用量或费用事实，失败不切换为本地估算
+Antigravity 声明生成与输入计数能力，API Key 目录按 `supportedGenerationMethods` 区分生成与计数，选号再次核对所选账号的声明。
+计数复用选号、中间件及资源释放流程；OAuth 调用 Cloud Code `countTokens`，API Key 调用原生模型的 `countTokens`。
+计数响应不产生生成用量或费用事实，失败不切换为本地估算
 
 Antigravity 目录声明原生 GenAI 和 Chat 转换能力，Responses、Messages 不借用 Chat 能力进入该平台。
 `provider/chat.rs` 装配 Chat ↔ GenAI 直接转换；`transport` 负责 Cloud Code 封装、原生 wire 与调用事实，
@@ -615,8 +634,6 @@ Antigravity 的业务头使用 API 保留的不透明多值字节，transport �
 Antigravity 的 Cloud Code 传输按下游生成模式选择普通 JSON 或 SSE。HTTP 非流式调用使用 `generateContent`，SSE 和 WebSocket 使用 `streamGenerateContent`，Chat 搜索使用普通 JSON
 
 Cloud Code 连接使用 rustls 与 HTTP/1.1，gzip 协商和流式解压由本 Provider 持有，不启用会影响其他 Provider 的 reqwest 全局压缩特性。解压后的流继续遵循控制面和推理消费方的大小限制、取消及截止时间
-
-Chat 响应在 Core 的响应中间件阶段之间直接转换。转换器在正常 EOF 时刷新最后内容块并发出终态，尾部用量先于完成事件交付；错误和取消不合成成功终态。转换状态随单次流释放，不增加账号级签名缓存或对话副本
 
 ### 连接与上游身份
 
@@ -775,6 +792,9 @@ xAI 的 OAuth 套餐目录保持严格一致；与独立 API 目录合并时，�
 该反馈不冻结整个账号，不改写管理员模型政策，也不占用 WS 传输恢复预算；重试仍遵守交付边界与原生续写固定账号约束。
 管理员诊断旁路目录资格与模型拒绝冷却，OpenAI 的受管上游适配器不继承这两项原生限制
 
+OpenAI 原生 `turn_rate_limit_exceeded` 复用账号、凭据版本与上游模型的冷却合同，等待期限从错误发生时起算。
+模型冷却只参与匹配模型的选号，普通成功反馈不清除；当前失败的重放边界不变，已有会话沿用亲和和排队策略，等待时长见[容量拒绝与重试](api.md#容量拒绝与重试)
+
 账号编辑在一个事务中更新调度事实，批量更新只应用显式提供的字段。导入与首次 OAuth 可携带统一账号设置，由 Admin 传递给 Store，
 与凭据在同一事务中提交；Provider 仍独占凭据解析。未附带设置的导入、重新授权和后台刷新保留已有分组、
 权重、并发与模型政策。模型政策变更推进配置 revision，不推进 credential revision。管理端导入和账号编辑共用设置表单，凭据输入独立于设置
@@ -809,6 +829,7 @@ Continuation 受原请求的 Client Key、账号范围、Provider 和发送/交�
 - OpenAI Provider 在发送前按上游握手声明的消息大小上限检查最终出站帧，新链可选择 HTTP；超限的 connection-local
   续接和已标记为需要重放的 HTTP／WS 增量返回 `ClientReplayRequired`，由客户端重发
   完整历史。预检拒绝先释放连接及租约，不消耗 WS 故障预算；Provider session state 只携带元数据，不保存 transcript
+- Codex OAuth 的 HTTP 全量历史由独占租用的上游 WS 比较。连接只持有上一轮的响应 ID、项数和绑定 Client Key 与请求属性的前缀摘要，随连接回收。请求属性采用 Codex 的续接字段集。历史项按 Codex `ResponseItem` 及嵌套内容的回传形状计算只读摘要，统一缺省值和别名，未知类型按原值比较。上游采样元数据和客户端内部分析字段不参与比较；客户端回传的工具结果元数据及其调用绑定必须保留，正文、工具参数、工具定义和输出标注不合并。增量只改写出站帧，本次完整请求仍可用于安全回退
 - OpenAI 在有效输出交付前收到可安全重放的明确额度拒绝时，先隔离账号，再投影 `ClientReplayRequired`；
   丢弃未交付的原错误帧，由客户端提交完整历史开启新链，不把原增量输入交给其他账号。
   真实错误分类、状态码、发送状态和上游诊断保持不变，客户端合同见 [Responses API](api.md#3-模型数据面与模型目录)
@@ -850,7 +871,7 @@ OpenAI Provider 解释官方逻辑 `session_id` 与 `thread_id`，按 Client Key
 插件显式选号由 Core 复核账号资格并取得租约，native continuation 受独立的状态 owner 与安全重放边界约束
 
 OpenAI 固定归属请求直接读取目标账号，其余请求按冻结的账号 ID 范围查询 Store
-原生会话的完整候选投影由 Provider 短时持有，按 Client Key、冻结范围、模型、调度策略、传输和容量池隔离
+原生会话的完整候选投影由 Provider 短时持有，按 Client Key、冻结范围、模型、原生协议资格、调度策略、传输和容量池隔离
 投影从读取开始保留 200ms，最多 32 项且合计 8,192 个候选，同范围读取合并，不同范围独立
 健康绑定每次重读目标账号及其冷却、运行状态和凭据，容量观测复用完整投影，最终准入由原子租约裁决
 目标失效、租约争用或凭据版本冲突触发完整刷新，策略插件和受管适配器使用完整候选评估
@@ -1096,6 +1117,9 @@ Host 监督进程和后台任务，各所有者负责传播取消及收尾；连
 
 错误保护与上游限流分别保存恢复事实并聚合冷却投影，探测恢复由 Admin 负责，详见[Worker 与账号冻结](#worker-与账号冻结)
 
+账号目录仅将实际模型限流汇总为 `rate_limited`，详情单独携带模型和期限；整账号冷却事实不混入模型冷却。
+Redis 分别保存选号冷却与模型限流的期限，原子维护限流到期索引，目录查询按当前凭据版本过滤；列表筛选、统计和详情使用相同的版本与到期规则
+
 PostgreSQL schema 由迁移目录按编号管理；冻结、升级与校验规则统一维护在[迁移文档](../backend/migrations/README.md)
 
 <a id="9-credential额度与主动重置"></a>
@@ -1106,7 +1130,8 @@ PostgreSQL schema 由迁移目录按编号管理；冻结、升级与校验规�
 
 OpenAI 在 PostgreSQL 保存账号最近一次成功的模型目录、凭据版本、观测时间及 ETag。启动时批量恢复，按不同正文解析一次，保留每个账号的独立归属。没有历史目录也能发布路由快照；能力读取与推理不等待上游查询。
 账号缺少目录或收到新 ETag 时，后台重新查询该账号。正常响应的 ETag 与该账号当前凭据和套餐的目录一致时，在内存中续期。WebSocket 握手的 ETag 由该连接首次生成请求确认一次，预热时保留。距上次成功拉取或确认满 1 小时后，由后台复查。重启后从持久化的目录观测时间起算。
-刷新期间及失败后继续使用上次成功的目录。凭据或套餐变化后重新发现模型。
+账号上游查询失败后按凭据版本和套餐独立退避，从 1 分钟倍增至最多 1 小时，到期由目录任务重试。手动刷新可立即查询，成功发布后解除该账号的退避。刷新期间继续使用上次成功的目录，凭据或套餐变化后重新发现模型。
+常规目录拉取共用 15 秒的凭据加载与上游查询预算。退避到期重试和手动刷新时，凭据加载仍限 15 秒，每页最多等待响应头 30 秒，读取正文后每收到新字节重新计时，连续 30 秒没有正文进展才超时。
 刷新并发与节奏由 [Provider 目录实现](../backend/crates/providers/openai/src/credential/catalog/mod.rs)统一维护
 
 OpenAI 从账号目录生成原生列表；先按冻结政策选择来源，再读取本地账号状态核对凭据版本。同一份正文可以复用，但不会把一个账号的模型授予同套餐的其他账号。客户端版本和 Key 身份不触发额外发现
@@ -1136,6 +1161,7 @@ OpenAI、xAI、Antigravity 的 OAuth 认证及账号后台操作由各 Provider 
   Provider 在额度观测中保存与同次模型目录核对的分组成员 ID。Admin 按模型和窗口边界汇总本地 Token，账号用量另按部署时区今天及前 6 天统计，展示为“近一周”。选号及互联分别读取同一份模型额度事实，失效观测保持未知。
   账号列表和展开的额度面板读取已保存的快照，点击“刷新额度”时立即查询上游。后台补齐启用账号缺失或凭据版本失效的快照。健康账号仅在距上次观测已满 5 分钟、且有生成请求在该次观测后成功完成时补查。整号耗尽按重置时间复查，缺少重置时间时在耗尽观测满 5 分钟后复查
   正常续期后续接同一身份的目录，保留原观测时间并校验新凭据版本与套餐；目录缺失立即尝试重新发现，失败由后台重试
+  生成、计数、目录和额度查询共用 Google 结构化错误分类。明确的账号验证要求写入 `invalid/account_unverified`，账号停用写入 `banned/account_banned`；普通权限拒绝不推断为账号封禁。后台目录和额度查询跳过这些账号，管理员完成上游验证后显式恢复账号状态。普通令牌续期保留提交时的访问状态，不能解除在途请求确认的拒绝
 - 账号导入和 OAuth complete（包括重新授权）在凭据提交、Provider 缓存失效与运行快照发布后，
   由 Admin 共用流程后台读取一次额度；不等待观测完成才返回管理请求，失败记录告警但不回滚账号事务。
   同身份重新授权在事务内保留额度观测和按桶预热进度，旧凭据版本的在途观测无法覆盖新版本。
@@ -1365,6 +1391,11 @@ API 输出模型执行与上游请求的关联信息，具体响应头规则见 
 失败终态及中间失败的上游请求 ID 优先取对应 `ProviderError`，缺失时再取该 attempt 的响应
 observation、调用 metadata；最终失败的关联头不与 opening 身份混合
 
+Responses HTTP 的 `request_trace` 按入口 ID 记录正文接收、认证、解压、解码和执行准备阶段。
+`http.body.received` 的 `receive_ms` 从入口 middleware 开始，覆盖正文读取及 extractor 开销；
+`encoded_bytes` 是解压前实际收到的正文字节数，`http.body.decompressed` 的 `decoded_bytes` 是解压后大小。
+这些计时不属于模型执行耗时，也不能单独解释为客户端纯网络上传时间
+
 正常路径的请求行仍在首次合法 ProviderStream 建立后随 attempt 合并创建。已进入 Core 执行会话、
 但在首次合法冷流建立前发生的无可用账号、准备失败、超时或取消，复用同一请求表补写失败终态与
 诊断快照；没有实际 attempt 时计数为零，账号与传输保持空值。Provider 的准备过程不得发送本次请求的
@@ -1461,11 +1492,10 @@ OpenAI 客户端画像由 Provider 每小时检查发布元数据，发布标识
 同版本的有效制品缓存每 24 小时续期，保留 30 天；续期保留原核验时间，失败不推进成功写入游标。
 版本及缓存更新失败保留当前画像，下轮继续尝试；Host 只监督调度与取消。
 
-Antigravity 每天检查官方发布资料，后台按已使用的客户端、平台和架构核对发布包版本，
-CLI 同时校验官方清单的 SHA-512；核验不执行下载程序，也不发送模型请求。
-核验事实绑定完整制品标识，使用同一缓存端口保留 30 天，每 24 小时续期并保留原核验时间。
-版本或制品变化后重新核验，失败不将旧证据套用到新制品；发布包核验不代表 TLS 或完整请求指纹一致，
-未知版本的请求构建号仍省略。
+Antigravity 启动时恢复有效制品缓存，每小时检查发布资料。后台按已使用的客户端、平台和架构核对发布包版本并提取 CL，CLI 同时校验清单的 SHA-512。
+需要完整下载的制品写入运行数据目录下 `antigravity/` 中的匿名临时文件，解析结束或取消后释放。
+版本、CL 和核验时间绑定同一制品。缓存每 24 小时续期，保留 30 天及原核验时间。Provider 在缓存写入成功后整组发布画像，失败保留当前画像。
+发布资料单独记录最新观测，供管理端展示。
 
 互联同步使用账号出口的受管 HTTP 客户端，不跟随跳转；网络等待不持有数据库事务。
 运行期排程、并发预算、连接失效和观测提交见 [CPR 互联观测](#cpr-互联观测)，失败遵守退避及上游 `Retry-After`
@@ -1595,6 +1625,7 @@ Core 与 Store 在各自的探针上声明接收请求所需的依赖。API 的�
 
 Host 对管理端重启、OS 关闭信号和内部取消使用统一策略：停止监听并拒绝新连接注册，
 不等待存量会话，随后在独立预算内取消并等待 Worker 排空队列和完成后台清理。
+额度查询、目录同步和冻结探测在关闭时取消，OAuth 刷新停止领取新账号，宿主在关闭预算内等待已开始的令牌交换和写回。逾期任务终止时记录任务标识。
 剩余连接随进程退出终止。观测队列和费用 writer 分别收尾，费用被 Store 接管不代表已写入 PostgreSQL；
 排空超时、持续写入失败或进程异常退出时，未落库的观测和费用都可能丢失。
 重启不恢复内存费用队列，也不执行隐式业务重放；费用接管与幂等写入边界见[Client Key 结算](#client-key-限额与结算)。
