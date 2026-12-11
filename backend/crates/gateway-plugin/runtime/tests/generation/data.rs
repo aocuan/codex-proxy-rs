@@ -32,6 +32,7 @@ struct Facts {
 fn account() -> AccountRecord {
     let at = "2026-01-01T00:00:00Z".parse().unwrap();
     AccountRecord {
+        health: None,
         quota_paused: false,
         quota_settings: Default::default(),
         auto_use_quota_credits: false,

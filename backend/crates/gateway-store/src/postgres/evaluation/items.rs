@@ -201,6 +201,44 @@ pub(super) async fn finish(
             .map_err(db_error)?;
         config_revision = revision;
     }
+    if result.rows_affected() == 1
+        && matches!(
+            completion.status,
+            EvaluationItemStatus::Succeeded | EvaluationItemStatus::Failed
+        )
+        && let Some(report) = completion.observation.turn_state.as_ref()
+        && let (Some(signal), Some(connection)) = (
+            report.health_signal.clone(),
+            report.connection_revision.as_deref(),
+        )
+    {
+        // 只有仍生效的正式计划能影响调度，取消、旧方案和临时诊断只保留历史
+        let probe: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+            "select i.account_id,i.started_at from evaluation_items i
+             join evaluation_runs r on r.id=i.run_id
+             join evaluation_plans p on p.id=r.profile_json#>>'{monitoring,id}'
+             where i.id=$1 and not i.stop_requested and not r.stop_requested
+               and p.revision=(r.profile_json#>>'{monitoring,revision}')::bigint
+               and p.settings_json->'enabled'='true'::jsonb
+               and jsonb_typeof(p.settings_json->'monitoring')='object' for share of p",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(db_error)?;
+        if let Some((id, at)) = probe {
+            super::super::provider_accounts::observe_health(
+                &mut transaction,
+                &id,
+                connection,
+                at,
+                signal,
+                None,
+            )
+            .await
+            .map_err(|e| crate::admin_store_error("account health", e))?;
+        }
+    }
     transaction.commit().await.map_err(db_error)?;
     Ok(EvaluationFinish {
         finished: result.rows_affected() == 1,

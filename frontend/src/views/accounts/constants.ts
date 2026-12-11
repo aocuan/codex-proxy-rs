@@ -177,6 +177,7 @@ export const accountEvaluationFilterOptions = computed(() => ([
 
 /** `error` 分类下具体原因的展示文案（对应后端 `errorReason`）。 */
 export const errorReasonLabels = computed<Record<AccountErrorReason, string>>(() => ({
+  health_check: t('accounts.health.paused'),
   account_unverified: t('accounts.fields.identityUnconfirmed'),
   access_token_expired: t('accounts.fields.accessTokenHasExpired'),
   credential_expired: t('accounts.fields.credentialsHaveExpired'),

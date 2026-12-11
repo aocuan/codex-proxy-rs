@@ -213,6 +213,19 @@ enum KnownChatgptPlan {
     EduPlus,
     #[serde(rename = "edu_pro")]
     EduPro,
+    Sci,
+    #[serde(rename = "sci_plus")]
+    SciPlus,
+}
+
+/// 未识别的套餐不构成降级或恢复证据
+pub(super) fn paid_plan(plan: Option<&str>) -> Option<bool> {
+    let normalized = plan?.trim().to_ascii_lowercase();
+    serde::Deserialize::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&normalized),
+    )
+    .ok()
+    .map(|plan: KnownChatgptPlan| !matches!(plan, KnownChatgptPlan::Free))
 }
 
 impl KnownChatgptPlan {
@@ -235,6 +248,8 @@ impl KnownChatgptPlan {
             Self::Edu => "edu",
             Self::EduPlus => "edu_plus",
             Self::EduPro => "edu_pro",
+            Self::Sci => "sci",
+            Self::SciPlus => "sci_plus",
         }
     }
 }

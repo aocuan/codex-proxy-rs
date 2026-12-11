@@ -213,37 +213,40 @@ async fn manual_quota_refresh_only_recovers_after_reset_advances_below_ten_perce
 
 #[tokio::test]
 async fn deactivated_workspace_quota_response_persists_credential_error_reason() {
-    let store = Arc::new(MemoryAccountStore::default());
-    let account_id = "acct_deactivated_workspace";
-    create_account(&store, account_id).await;
-    let account = store.account(account_id).expect("created account");
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/codex/usage"))
-        .respond_with(ResponseTemplate::new(402).set_body_json(json!({
-            "detail": {
-                "code": "deactivated_workspace",
-                "message": "workspace disabled"
-            }
-        })))
-        .mount(&server)
-        .await;
-    let service = quota_service_with_base_url(
-        &store,
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client"),
-        server.uri(),
-    );
+    for (status, body) in [
+        (
+            402,
+            json!({"detail":{"code":"deactivated_workspace","message":"workspace disabled"}}),
+        ),
+        (403, json!({"error":{"code":"account_deactivated"}})),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let account_id = "acct_deactivated_workspace";
+        create_account(&store, account_id).await;
+        let account = store.account(account_id).expect("created account");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        let service = quota_service_with_base_url(
+            &store,
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client"),
+            server.uri(),
+        );
 
-    assert!(service.refresh_account(account.id()).await.is_err());
-    let current = store
-        .account(account_id)
-        .expect("account after deactivation");
-    assert_eq!(current.credential_state(), CredentialState::Banned);
-    assert_eq!(
-        current.last_error_reason(),
-        Some(gateway_core::account::AccountErrorReason::AccountBanned)
-    );
+        assert!(service.refresh_account(account.id()).await.is_err());
+        let current = store
+            .account(account_id)
+            .expect("account after deactivation");
+        assert_eq!(current.credential_state(), CredentialState::Banned);
+        assert_eq!(
+            current.last_error_reason(),
+            Some(gateway_core::account::AccountErrorReason::AccountBanned)
+        );
+    }
 }

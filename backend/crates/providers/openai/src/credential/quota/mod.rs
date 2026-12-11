@@ -33,10 +33,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt as _;
 use gateway_core::account::{
-    AccountErrorReason, AccountQuotaSignals, CredentialRevision, CredentialState,
+    AccountErrorReason, AccountQuotaSignals, CredentialRevision, CredentialState, HealthSignal,
     OpaqueProviderData, ProviderAccount, ProviderAccountId, ProviderAccountStore,
     QuotaAccessChange, QuotaAccessState, QuotaEvidence, QuotaMergeBase, QuotaObservation,
-    QuotaObservationTouch, QuotaState, QuotaWriteOutcome,
+    QuotaObservationTouch, QuotaState, QuotaWriteOutcome, UpstreamConnection,
 };
 use gateway_core::provider_ports::{
     ProviderCooldown, ProviderCooldownPort, ProviderRuntimePolicyPort,
@@ -98,7 +98,7 @@ const WARMUP_STREAM_MAX_BYTES: usize = 256 * 1024;
 
 /// OpenAI Provider 主动额度刷新的调度策略
 ///
-/// 正常账号依赖请求响应的被动额度同步；周期 worker 仅复核已耗尽账号
+/// 正常账号由请求反馈与定时套餐核实共同维护，耗尽账号沿用窗口复核策略
 /// 该策略保留模型目录的周期刷新频率；额度到期检查使用独立的短周期，
 /// 避免到达 reset 后还要等待完整的目录刷新周期
 #[derive(Debug, Clone, Copy)]

@@ -54,6 +54,7 @@ pub(crate) fn account_status_projection(
 ) -> AccountStatusProjection {
     resolve_account_status(
         &AccountStatusFacts {
+            health: account.health.clone(),
             quota_paused: account.quota_paused,
             enabled: account.enabled,
             credential_state: account.credential_state,
@@ -108,7 +109,7 @@ pub(crate) async fn load_account_statuses<'e, E: sqlx::Executor<'e, Database = s
 ) -> crate::StoreResult<Vec<ProviderAccountStatus>> {
     use super::rows::{account_status_facts_from_row, get};
     let rows = sqlx::query(
-        "select id, enabled, quota_paused, concurrency_limit, credential_revision, quota_observed_at, credential_state, access_token_expires_at,
+        "select id, enabled, account_health, quota_paused, concurrency_limit, credential_revision, quota_observed_at, credential_state, access_token_expires_at,
                 quota_access_state, quota_evidence, quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                 last_error_reason, last_error_message
          from provider_accounts",

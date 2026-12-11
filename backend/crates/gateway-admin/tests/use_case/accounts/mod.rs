@@ -761,6 +761,7 @@ impl FakeAccountStore {
 
     fn page_item(account: AccountRecord) -> AccountPageItem {
         let facts = AccountStatusFacts {
+            health: None,
             quota_paused: false,
             enabled: account.enabled,
             credential_state: account.credential_state,
@@ -3793,6 +3794,7 @@ fn quota_local_usage(account_id: &str, total_tokens: u64) -> AccountUsage {
 pub(super) fn account_record(kind: &str) -> AccountRecord {
     let now = Utc::now();
     AccountRecord {
+        health: None,
         quota_paused: false,
         quota_settings: Default::default(),
         auto_use_quota_credits: false,

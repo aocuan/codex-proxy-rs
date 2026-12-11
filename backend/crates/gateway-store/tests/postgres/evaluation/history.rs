@@ -157,6 +157,7 @@ async fn diagnostic_history_requires_an_explicit_source_and_keeps_outcomes_separ
         );
         let mut finished = completion(EvaluationItemStatus::Succeeded);
         finished.observation.turn_state = Some(TurnStateProbeResult {
+            health_signal: None,
             diagnostic: None,
             connection_revision: None,
             outcome,

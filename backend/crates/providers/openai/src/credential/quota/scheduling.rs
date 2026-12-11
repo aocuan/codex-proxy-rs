@@ -224,12 +224,32 @@ impl CodexQuotaSchedulingProjection {
             .into_iter()
             .filter_map(|account| {
                 let snapshot = observed_snapshots.get(account.id());
-                quota_refresh_candidate(account, snapshot, now)
+                let check_plan = account.enabled()
+                    && account.credential_state() == CredentialState::Ready
+                    && access_token_is_current(&account, now)
+                    && !account.quota().is_exhausted()
+                    && !account.quota_paused()
+                    && snapshot.is_some_and(|snapshot| {
+                        account.health().map_or_else(
+                            || {
+                                now.duration_since(snapshot.observed_at()).is_ok_and(|age| {
+                                    age >= gateway_core::account::AccountHealth::PLAN_INTERVAL
+                                })
+                            },
+                            |health| SystemTime::from(health.next_check()) <= now,
+                        )
+                    });
+                if check_plan {
+                    Some((account, None, true))
+                } else {
+                    quota_refresh_candidate(account, snapshot, now)
+                        .map(|(account, reset)| (account, reset, false))
+                }
             })
             .collect::<Vec<_>>();
         let candidate_ids = candidates
             .iter()
-            .map(|(account, _)| account.id().clone())
+            .map(|(account, _, _)| account.id().clone())
             .collect::<BTreeSet<_>>();
         let refreshed_at = TokioInstant::now();
         let mut state = self
@@ -241,10 +261,26 @@ impl CodexQuotaSchedulingProjection {
             .retain(|account_id, _| candidate_ids.contains(account_id));
 
         // 已耗尽账号到达 reset 后短周期复核，其余时间保留 30 分钟兜底
-        // 正常账号仅在非零用量窗口经过宽限期后参与，未更新时复用周期节流
+        // 套餐核实独立于额度窗口，两个条件同时到期也只查询一次
         let mut reserved = Vec::new();
-        for (account, target_reset) in candidates {
-            if !periodic_quota_refresh_due(&state, &account, target_reset, now, refreshed_at) {
+        for (account, target_reset, check_plan) in candidates {
+            if check_plan {
+                // 检查失败或并发冲突不能让同一账号每轮重试
+                if state
+                    .last_periodic_refresh_at
+                    .get(account.id())
+                    .is_some_and(|last| {
+                        refreshed_at.saturating_duration_since(last.monotonic_at)
+                            < account.health().map_or(
+                                gateway_core::account::AccountHealth::PLAN_INTERVAL,
+                                gateway_core::account::AccountHealth::check_interval,
+                            )
+                    })
+                {
+                    continue;
+                }
+            } else if !periodic_quota_refresh_due(&state, &account, target_reset, now, refreshed_at)
+            {
                 continue;
             }
             state.last_periodic_refresh_at.insert(

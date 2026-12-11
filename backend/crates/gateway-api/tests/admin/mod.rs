@@ -894,6 +894,7 @@ impl AccountGroupStore for MemoryAccountGroupStore {
                 group_id: group_id(PRIMARY_GROUP_ID),
                 account_id: "acct_group_ready".to_owned(),
                 status: AccountStatusFacts {
+                    health: None,
                     quota_paused: false,
                     enabled: true,
                     credential_state: CredentialState::Ready,
@@ -910,6 +911,7 @@ impl AccountGroupStore for MemoryAccountGroupStore {
                 group_id: group_id(PRIMARY_GROUP_ID),
                 account_id: "acct_group_disabled".to_owned(),
                 status: AccountStatusFacts {
+                    health: None,
                     quota_paused: false,
                     enabled: false,
                     credential_state: CredentialState::Ready,

@@ -124,7 +124,35 @@ pub(super) fn account_view(
             }
         })
         .collect();
+    let health = account.health.as_ref().map(|health| {
+        let next_check = health.next_check();
+        let can_check = account.enabled
+            && !account.quota.is_exhausted()
+            && !account.quota_paused
+            && account.credential_state == gateway_core::account::CredentialState::Ready
+            && account
+                .access_token_expires_at
+                .is_none_or(|expiry| expiry > now);
+        AccountHealthView {
+            pause_reason: health.pause_reason(now.into()),
+            needs_verification: health.needs_verification(now.into()),
+            checked_at_display: health.checked_at().map(|at| time.datetime(&at)),
+            plan_checked_at_display: health.plan_checked_at.map(|at| time.datetime(&at)),
+            next_check_at_display: can_check.then(|| time.datetime(&next_check)),
+            connection_failures: health.failures(),
+            plan_changes: health
+                .changes
+                .iter()
+                .map(|change| AccountPlanChangeView {
+                    from: change.from.clone(),
+                    to: change.to.clone(),
+                    at_display: time.datetime(&change.at),
+                })
+                .collect(),
+        }
+    });
     AccountView {
+        health,
         schedule_duty,
         platform_icon,
         quota_settings: account.quota_settings,

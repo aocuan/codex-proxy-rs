@@ -1,5 +1,34 @@
 {
   "accounts": {
+    "health": {
+      "paused": "暂停调度",
+      "pending": "待核实",
+      "details": "账号健康",
+      "checked": "最近检查",
+      "verified": "套餐核实",
+      "lastSuccess": "最近成功请求",
+      "failures": "连续连接失败",
+      "next": "下次额度复查",
+      "changes": "近期套餐变化",
+      "recheck": "后台会自动复查，也可手动刷新额度",
+      "stillPaused": "已重置本地状态，健康检查仍未通过",
+      "reasons": {
+        "plan_downgrade": "套餐已降为 Free",
+        "stale": "套餐信息已过期",
+        "connection": "连续连接失败",
+        "proxy_connection": "代理链路连续失败",
+        "authorization": "上游拒绝授权",
+        "account_blocked": "账号或工作区受限"
+      },
+      "hints": {
+        "plan_downgrade": "确认套餐恢复付费后，系统会自动恢复调度",
+        "stale": "刷新额度或检查账号授权，核实套餐后恢复调度",
+        "connection": "检查上游连接，等待复查或立即复测",
+        "proxy_connection": "检查绑定代理的连通性，再复测账号",
+        "authorization": "检查登录状态，必要时重新授权并复测",
+        "account_blocked": "确认上游限制已解除，再重新授权或复测"
+      }
+    },
     "schedule": {
       "duty": {
         "onDuty": "排班 · 在班",

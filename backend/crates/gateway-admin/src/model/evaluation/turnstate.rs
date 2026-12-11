@@ -94,6 +94,9 @@ impl TurnStateUnavailable {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStateProbeResult {
+    /// 仅供正式监测在终结事务中使用，历史反序列化不重放
+    #[serde(skip)]
+    pub health_signal: Option<gateway_core::account::HealthSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<TurnStateDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +128,7 @@ impl TurnStateProbeResult {
             _ => TurnStateOutcome::Unknown,
         };
         Self {
+            health_signal: None,
             diagnostic: None,
             connection_revision: None,
             outcome,

@@ -71,6 +71,7 @@ impl ModelCooldown {
 }
 
 pub(super) struct MappedProviderFailure {
+    connection_failed: bool,
     pub(super) error: ProviderError,
     pub(super) websocket_transport_retryable: bool,
     pub(super) account_failure: Option<CodexAccountFailure>,
@@ -90,6 +91,7 @@ impl MappedProviderFailure {
     pub(super) fn plain(error: ProviderError) -> Self {
         Self {
             error,
+            connection_failed: false,
             websocket_transport_retryable: false,
             account_failure: None,
             error_message: None,
@@ -370,6 +372,16 @@ pub(super) async fn apply_failure(
 ) {
     if !context.allows_account_state_mutation {
         return;
+    }
+    if failure.connection_failed {
+        context
+            .quota
+            .record_health_signal(
+                account,
+                std::time::SystemTime::now(),
+                gateway_core::account::HealthSignal::ConnectionFailed,
+            )
+            .await;
     }
     synchronize_passive_quota_headers(
         context.quota,
@@ -1059,6 +1071,14 @@ pub(super) fn map_client_error(
             failure
         }
     };
+    failure.connection_failed = !local_connection_capacity
+        && match &error {
+            CodexClientError::Http(source) | CodexClientError::HttpJson(source) => {
+                source.is_connect()
+            }
+            CodexClientError::WebSocket(source) => transient_websocket_connect(source),
+            _ => false,
+        };
     if local_connection_capacity {
         failure.error = provider_error(
             ProviderErrorKind::ProviderInfrastructureUnavailable,
@@ -1660,6 +1680,7 @@ pub(super) fn map_upstream_failure(
     );
     MappedProviderFailure {
         error,
+        connection_failed: false,
         websocket_transport_retryable: false,
         account_failure: account_failure(&failure),
         error_message: failure.client_message,

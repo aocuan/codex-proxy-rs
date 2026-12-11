@@ -158,6 +158,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
         account: &ProviderAccountId,
         model: &UpstreamModelId,
         configuration: Option<&OpaqueProviderData>,
+        deadline: tokio::time::Instant,
         cancellation: gateway_core::lifecycle::CancellationToken,
     ) -> Result<gateway_admin::model::evaluation::TurnStateProbeResult, ProviderAdminError> {
         let profile = match configuration {
@@ -173,6 +174,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             &profile,
             account,
             model,
+            deadline,
             cancellation,
         )
         .await

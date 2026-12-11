@@ -52,6 +52,73 @@ impl CodexCredentialQuotaService {
         .with_request_profile(profile))
     }
 
+    pub(crate) async fn record_health_signal(
+        &self,
+        account: &ProviderAccount,
+        at: SystemTime,
+        signal: HealthSignal,
+    ) {
+        if account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH {
+            return;
+        }
+        if let Err(error) = self
+            .store
+            .record_health(&UpstreamConnection::for_account(account), at, signal, None)
+            .await
+        {
+            tracing::warn!(account_id=%account.id(), %error, "OpenAI 账号健康观测写入失败");
+        }
+    }
+
+    async fn record_query_failure(
+        &self,
+        account: &ProviderAccount,
+        at: SystemTime,
+        error: &CodexClientError,
+    ) {
+        // 已耗尽账号沿用额度复核退避，普通拒绝不改写既有账号事实
+        if account.quota().is_exhausted() || account.quota_paused() {
+            return;
+        }
+        let signal = match error {
+            CodexClientError::Http(e) | CodexClientError::HttpJson(e)
+                if e.is_connect() || e.is_timeout() =>
+            {
+                HealthSignal::QuotaConnectionFailed
+            }
+            _ => HealthSignal::QuotaUnavailable,
+        };
+        self.record_health_signal(account, at, signal).await;
+    }
+
+    pub(super) async fn write_observation(
+        &self,
+        account: &ProviderAccount,
+        observation: QuotaObservation,
+        observed_plan: Option<&str>,
+        active: bool,
+    ) -> Result<QuotaWriteOutcome, CodexCredentialQuotaError> {
+        use crate::credential::types::paid_plan;
+        // 未携带套餐的普通推理保持原有单次写入，不把缓存套餐当成新证据
+        if !active && observed_plan.is_none() {
+            return Ok(self.store.compare_and_swap_quota(observation).await?);
+        }
+        let signal = HealthSignal::Quota {
+            paid: paid_plan(observed_plan),
+            previously_paid: paid_plan(account.plan_type()) == Some(true),
+            active,
+        };
+        Ok(self
+            .store
+            .record_health(
+                &UpstreamConnection::for_account(account),
+                observation.observed_at,
+                signal,
+                Some(observation),
+            )
+            .await?)
+    }
+
     pub fn new(
         repository: CodexCredentialRepository,
         profile: CodexWireProfileState,
@@ -128,6 +195,12 @@ impl CodexCredentialQuotaService {
                 return Err(CodexCredentialQuotaError::RevisionConflict);
             }
         }
+        if account.health().is_some_and(|health| {
+            health.failures() > 0 || health.pause_reason(observed_at).is_some()
+        }) {
+            self.record_health_signal(account, observed_at, HealthSignal::Connected)
+                .await;
+        }
         self.cooldowns
             .clear_after_success(account.id(), account.revision())
             .await
@@ -196,19 +269,11 @@ impl CodexCredentialQuotaService {
         // 本轮首查后仍无快照的账号需要重排随机延迟。
         let mut pending_initial: BTreeSet<ProviderAccountId> =
             initial.iter().map(|account| account.id().clone()).collect();
-        let periodic =
+        let mut periodic =
             self.scheduling
                 .reserve_periodic_refreshes(accounts, &observed_snapshots, now);
-        let accounts = initial
-            .into_iter()
-            .chain(periodic)
-            .fold(BTreeMap::new(), |mut unique, account| {
-                unique.insert(account.id().clone(), account);
-                unique
-            })
-            .into_values()
-            .collect::<Vec<_>>();
-        if accounts.is_empty() {
+        periodic.retain(|account| !pending_initial.contains(account.id()));
+        if initial.is_empty() && periodic.is_empty() {
             return Ok(summary);
         }
         let client = match cancellation
@@ -225,15 +290,28 @@ impl CodexCredentialQuotaService {
                 return other.transpose().map(|_| summary);
             }
         };
-        for account in accounts {
-            let observed_at = SystemTime::now();
-            // 查询及其重试可以取消，已取得的额度事实继续完成本账号写入
-            let Some(usage) = cancellation
-                .run_until_cancelled(self.fetch_usage(&client, &account))
-                .await
-            else {
-                break;
-            };
+        // 周期复查有界并发，首查沿用串行与随机退避，取消后不再开启新查询
+        let query = |account: ProviderAccount| {
+            let client = &client;
+            async move {
+                let observed_at = SystemTime::now();
+                let usage = cancellation
+                    .run_until_cancelled(self.fetch_usage(client, &account))
+                    .await;
+                (observed_at, usage)
+            }
+        };
+        let periodic = futures::stream::iter(periodic)
+            .take_while(|_| std::future::ready(!cancellation.is_cancelled()))
+            .map(query)
+            .buffer_unordered(4);
+        let initial = futures::stream::iter(initial)
+            .take_while(|_| std::future::ready(!cancellation.is_cancelled()))
+            .map(query)
+            .buffer_unordered(1);
+        let mut queries = periodic.chain(initial);
+        while let Some((observed_at, usage)) = queries.next().await {
+            let Some(usage) = usage else { continue };
             match usage {
                 Ok(FetchedCodexQuota { account, value }) => {
                     // 单账号解析或落库失败只影响该账号；其余账号继续同步
@@ -260,6 +338,12 @@ impl CodexCredentialQuotaService {
                         }
                         Err(error) => {
                             summary.transient += 1;
+                            self.record_health_signal(
+                                &account,
+                                observed_at,
+                                HealthSignal::QuotaUnavailable,
+                            )
+                            .await;
                             tracing::warn!(
                                 account_id = %account.id(),
                                 error = %error,
@@ -306,6 +390,8 @@ impl CodexCredentialQuotaService {
                                 .await;
                         }
                         None => {
+                            self.record_query_failure(&account, observed_at, &error)
+                                .await;
                             summary.transient += 1;
                             tracing::warn!(
                                 account_id = %account.id(),
@@ -487,7 +573,10 @@ impl CodexCredentialQuotaService {
                         self.persist_credential_failure(&account, state, reason, observed_at)
                             .await;
                     }
-                    None => {}
+                    None => {
+                        self.record_query_failure(&account, observed_at, &error)
+                            .await
+                    }
                 }
                 return Err(CodexCredentialQuotaError::Upstream {
                     detail: error.to_string(),
@@ -583,18 +672,22 @@ impl CodexCredentialQuotaService {
             };
             let snapshot = snapshot.with_quota_state(state);
             if self
-                .store
-                .compare_and_swap_quota(QuotaObservation {
-                    merge_base,
-                    quota_pause: Some(snapshot.pause_decision(account.quota_settings())),
-                    expected_connection: None,
-                    plan_type: observed_account_plan(account.plan_type(), snapshot.plan_type()),
-                    account_id: account.id().clone(),
-                    expected_revision: account.revision(),
-                    quota: OpaqueProviderData::new(object),
-                    observed_at,
-                    state,
-                })
+                .write_observation(
+                    account,
+                    QuotaObservation {
+                        merge_base,
+                        quota_pause: Some(snapshot.pause_decision(account.quota_settings())),
+                        expected_connection: None,
+                        plan_type: observed_account_plan(account.plan_type(), snapshot.plan_type()),
+                        account_id: account.id().clone(),
+                        expected_revision: account.revision(),
+                        quota: OpaqueProviderData::new(object),
+                        observed_at,
+                        state,
+                    },
+                    snapshot.plan_type(),
+                    true,
+                )
                 .await?
                 == QuotaWriteOutcome::Conflict
             {

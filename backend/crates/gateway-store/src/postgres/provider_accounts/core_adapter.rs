@@ -405,6 +405,37 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .collect()
     }
 
+    async fn record_health(
+        &self,
+        connection: &gateway_core::account::UpstreamConnection,
+        at: std::time::SystemTime,
+        signal: gateway_core::account::HealthSignal,
+        quota: Option<QuotaObservation>,
+    ) -> Result<QuotaWriteOutcome, CoreStoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, e))?;
+        if !observe_health(
+            &mut tx,
+            connection.account_id.as_str(),
+            &connection.revision,
+            at.into(),
+            signal,
+            quota.as_ref(),
+        )
+        .await
+        .map_err(core_store_error)?
+        {
+            return Ok(QuotaWriteOutcome::Conflict);
+        }
+        tx.commit()
+            .await
+            .map_err(|e| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, e))?;
+        Ok(QuotaWriteOutcome::Updated)
+    }
+
     async fn compare_and_swap_quota(
         &self,
         observation: QuotaObservation,

@@ -1162,3 +1162,89 @@ async fn platform_icon_is_owned_by_account_and_survives_credential_changes() {
     assert_eq!(icon_for("acct_second").await.as_deref(), Some("Claude"));
     database.close().await;
 }
+
+#[tokio::test]
+async fn health_holds_filter_before_pagination_and_survive_stale_feedback() {
+    use gateway_core::account::{HealthIssue, HealthSignal, UpstreamConnection};
+    let Some(db) = TestDatabase::create("health_feedback").await else {
+        return;
+    };
+    let repo = PgProviderAccountRepository::new(db.pool.clone());
+    let store = admin_account_store(&db.pool);
+    let id = "acct_health_check";
+    repo.insert_provider_account(account(id, id)).await.unwrap();
+    let key = ProviderAccountId::new(id).unwrap();
+    let current = repo.get_account(&key).await.unwrap().unwrap();
+    let conn = UpstreamConnection::for_account(&current);
+    let start = SystemTime::now() - Duration::from_secs(100);
+    for i in 1..=3 {
+        let result = repo
+            .record_health(
+                &conn,
+                start + Duration::from_secs(i),
+                HealthSignal::ConnectionFailed,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, QuotaWriteOutcome::Updated);
+    }
+    let mut obsolete = conn.clone();
+    obsolete.revision.clear();
+    assert_eq!(
+        repo.record_health(&obsolete, SystemTime::now(), HealthSignal::Connected, None)
+            .await
+            .unwrap(),
+        QuotaWriteOutcome::Conflict
+    );
+    repo.record_health(&conn, start, HealthSignal::Connected, None)
+        .await
+        .unwrap();
+    let view = store
+        .list_accounts(
+            AccountListQuery {
+                account_ids: None,
+                page: 1,
+                page_size: PageSize::new(10).unwrap(),
+                provider_kind: None,
+                group_filter: None,
+                search: None,
+                status: Some(AccountStatus::Error),
+                sort: None,
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.summary.normal, 0);
+    assert_eq!(view.summary.error, 1);
+    assert_eq!(view.total, 1);
+    assert_eq!(
+        view.items[0].projection.error_reason,
+        Some(AccountErrorReason::HealthCheck)
+    );
+    let held = repo.get_account(&key).await.unwrap().unwrap();
+    assert_eq!(
+        held.health().unwrap().pause_reason(SystemTime::now()),
+        Some(HealthIssue::Connection)
+    );
+    assert_eq!(held.credential_state(), CredentialState::Ready);
+    repo.record_health(&conn, SystemTime::now(), HealthSignal::Connected, None)
+        .await
+        .unwrap();
+    let detail = store
+        .load_account(id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.projection.status, AccountStatus::Normal);
+    repo.set_enabled(&key, false).await.unwrap();
+    assert_eq!(
+        repo.record_health(&conn, SystemTime::now(), HealthSignal::Connected, None)
+            .await
+            .unwrap(),
+        QuotaWriteOutcome::Conflict
+    );
+    assert!(!repo.get_account(&key).await.unwrap().unwrap().enabled());
+    db.close().await;
+}

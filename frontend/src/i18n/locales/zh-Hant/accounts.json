@@ -1,5 +1,34 @@
 {
   "accounts": {
+    "health": {
+      "paused": "暫停調度",
+      "pending": "待核實",
+      "details": "帳號健康",
+      "checked": "最近檢查",
+      "verified": "方案核實",
+      "lastSuccess": "最近成功請求",
+      "failures": "連續連線失敗",
+      "next": "下次額度複查",
+      "changes": "近期方案變化",
+      "recheck": "背景將自動複查，也可手動重新整理額度",
+      "stillPaused": "已重設本機狀態，健康檢查仍未通過",
+      "reasons": {
+        "plan_downgrade": "方案已降為 Free",
+        "stale": "方案資訊已過期",
+        "connection": "連續連線失敗",
+        "proxy_connection": "代理連線連續失敗",
+        "authorization": "上游拒絕授權",
+        "account_blocked": "帳號或工作區受限"
+      },
+      "hints": {
+        "plan_downgrade": "確認方案恢復付費後，系統會自動恢復調度",
+        "stale": "重新整理額度或檢查帳號授權，核實方案後恢復調度",
+        "connection": "檢查上游連線，等待複查或立即複測",
+        "proxy_connection": "檢查綁定代理的連線，再複測帳號",
+        "authorization": "檢查登入狀態，必要時重新授權並複測",
+        "account_blocked": "確認上游限制已解除，再重新授權或複測"
+      }
+    },
     "schedule": {
       "duty": {
         "onDuty": "排班 · 在班",

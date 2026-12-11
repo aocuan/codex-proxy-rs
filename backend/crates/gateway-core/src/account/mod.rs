@@ -4,6 +4,8 @@ pub mod duty;
 mod error;
 mod error_protection;
 pub use error_protection::*;
+mod health;
+pub use health::{AccountHealth, HealthIssue, HealthSignal, PlanChange};
 mod fast_mode;
 pub use fast_mode::FastMode;
 mod location;

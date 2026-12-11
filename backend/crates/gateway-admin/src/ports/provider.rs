@@ -179,6 +179,7 @@ pub trait ProviderAdmin: Send + Sync {
         _account: &ProviderAccountId,
         _model: &UpstreamModelId,
         _configuration: Option<&gateway_core::account::OpaqueProviderData>,
+        _deadline: tokio::time::Instant,
         _cancellation: gateway_core::lifecycle::CancellationToken,
     ) -> Result<crate::model::evaluation::TurnStateProbeResult, ProviderAdminError> {
         Err(ProviderAdminError::new(ProviderAdminErrorKind::Unsupported))

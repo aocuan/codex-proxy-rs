@@ -456,6 +456,7 @@ async fn account_result_filters_share_history_conditions_and_apply_before_direct
         completion.observation.request_profile_revision =
             Some("95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738".into());
         completion.observation.turn_state = Some(TurnStateProbeResult {
+            health_signal: None,
             diagnostic: None,
             connection_revision: Some(
                 repository
@@ -629,6 +630,7 @@ impl ProviderAdmin for ProbeProvider {
         account: &ProviderAccountId,
         _: &gateway_core::routing::UpstreamModelId,
         _: Option<&gateway_core::account::OpaqueProviderData>,
+        _: tokio::time::Instant,
         cancellation: CancellationToken,
     ) -> Result<TurnStateProbeResult, ProviderAdminError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1389,6 +1391,7 @@ async fn stale_stopped_or_out_of_scope_preference_results_preserve_group_members
             super::super::transactions::completion(EvaluationItemStatus::Succeeded);
         completion.observation.request_profile_revision = Some("fixture-profile".into());
         completion.observation.turn_state = Some(TurnStateProbeResult {
+            health_signal: None,
             diagnostic: None,
             connection_revision: Some(
                 repository

@@ -339,6 +339,66 @@ impl MemoryAccountStore {
     }
 }
 
+fn write_quota(
+    stored: &mut StoredAccount,
+    mut observation: QuotaObservation,
+) -> Result<QuotaWriteOutcome, StoreError> {
+    if stored.account.revision() != observation.expected_revision
+        || observation
+            .expected_connection
+            .as_ref()
+            .is_some_and(|connection| {
+                !stored.account.enabled()
+                    || gateway_core::account::UpstreamConnection::for_account(&stored.account)
+                        != *connection
+            })
+    {
+        return Ok(QuotaWriteOutcome::Conflict);
+    }
+    let current_version = stored.quota.as_ref().map(|quota| quota.observed_at);
+    if observation.quota_pause.as_ref().is_some_and(|decision| {
+        &decision.limits != stored.account.quota_settings()
+            || current_version == Some(observation.observed_at)
+    }) || observation
+        .merge_base
+        .is_some_and(|base| base.observed_at != current_version)
+    {
+        return Ok(QuotaWriteOutcome::Conflict);
+    }
+    if stored
+        .quota
+        .as_ref()
+        .is_some_and(|quota| quota.observed_at > observation.observed_at)
+    {
+        return Ok(QuotaWriteOutcome::Conflict);
+    }
+    // 与 PostgreSQL 一致，展示快照与访问事实分别按各自观察时间隔离
+    let current = stored.account.quota();
+    let quota = if observation
+        .state
+        .observed_at()
+        .is_some_and(|observed| current.observed_at().is_none_or(|time| time <= observed))
+    {
+        observation.state
+    } else {
+        current
+    };
+    observation.state = quota;
+    let mut replacement = AccountRebuild::preserving(&stored.account).with_quota(quota);
+    if let Some(plan_type) = &observation.plan_type {
+        replacement.profile = Some((
+            stored.account.name().to_owned(),
+            stored.account.email().map(str::to_owned),
+            Some(plan_type.clone()),
+        ));
+    }
+    let paused = observation.quota_pause.as_ref().is_some_and(|v| v.paused);
+    stored.quota = Some(observation);
+    stored.account = rebuild_account(&stored.account, replacement)
+        .with_quota_settings(stored.account.quota_settings().clone(), paused);
+    Ok(QuotaWriteOutcome::Updated)
+}
+
 #[async_trait]
 impl ProviderAccountStore for MemoryAccountStore {
     async fn load_quota_warmup_state(
@@ -732,65 +792,62 @@ impl ProviderAccountStore for MemoryAccountStore {
 
     async fn compare_and_swap_quota(
         &self,
-        mut observation: QuotaObservation,
+        observation: QuotaObservation,
     ) -> Result<QuotaWriteOutcome, StoreError> {
-        let mut accounts = self.accounts.lock().expect("account store lock");
-        let stored = accounts
-            .get_mut(&observation.account_id)
-            .ok_or_else(|| store_error(StoreErrorKind::InvalidData))?;
-        if stored.account.revision() != observation.expected_revision
-            || observation
-                .expected_connection
-                .as_ref()
-                .is_some_and(|connection| {
-                    !stored.account.enabled()
-                        || gateway_core::account::UpstreamConnection::for_account(&stored.account)
-                            != *connection
-                })
+        let mut accounts = self.accounts.lock().unwrap();
+        let stored = accounts.get_mut(&observation.account_id).unwrap();
+        write_quota(stored, observation)
+    }
+
+    async fn record_health(
+        &self,
+        connection: &gateway_core::account::UpstreamConnection,
+        at: SystemTime,
+        signal: gateway_core::account::HealthSignal,
+        quota: Option<QuotaObservation>,
+    ) -> Result<QuotaWriteOutcome, StoreError> {
+        let mut accounts = self.accounts.lock().unwrap();
+        let stored = accounts.get_mut(&connection.account_id).unwrap();
+        if &gateway_core::account::UpstreamConnection::for_account(&stored.account) != connection
+            || (!stored.account.enabled() && quota.is_none())
         {
             return Ok(QuotaWriteOutcome::Conflict);
         }
-        let current_version = stored.quota.as_ref().map(|quota| quota.observed_at);
-        if observation.quota_pause.as_ref().is_some_and(|decision| {
-            &decision.limits != stored.account.quota_settings()
-                || current_version == Some(observation.observed_at)
-        }) || observation
-            .merge_base
-            .is_some_and(|base| base.observed_at != current_version)
+        let mut health = stored
+            .account
+            .health()
+            .cloned()
+            .unwrap_or_else(|| gateway_core::account::AccountHealth::new(at.into()));
+        health.observe(
+            &connection.revision,
+            at.into(),
+            signal.clone(),
+            stored.account.outbound_proxy().is_some(),
+            stored.account.plan_type(),
+            quota.as_ref().and_then(|q| q.plan_type.as_deref()),
+        );
+        if let Some(quota) = quota
+            && write_quota(stored, quota)? == QuotaWriteOutcome::Conflict
         {
             return Ok(QuotaWriteOutcome::Conflict);
         }
-        if stored
-            .quota
-            .as_ref()
-            .is_some_and(|quota| quota.observed_at > observation.observed_at)
-        {
-            return Ok(QuotaWriteOutcome::Conflict);
-        }
-        // 与 PostgreSQL 一致，展示快照与访问事实分别按各自观察时间隔离
-        let current = stored.account.quota();
-        let quota = if observation
-            .state
-            .observed_at()
-            .is_some_and(|observed| current.observed_at().is_none_or(|time| time <= observed))
-        {
-            observation.state
-        } else {
-            current
-        };
-        observation.state = quota;
-        let mut replacement = AccountRebuild::preserving(&stored.account).with_quota(quota);
-        if let Some(plan_type) = &observation.plan_type {
-            replacement.profile = Some((
-                stored.account.name().to_owned(),
+        if let gateway_core::account::HealthSignal::PlanOnly { plan, .. } = signal {
+            if stored.quota.as_ref().is_some_and(|q| q.observed_at >= at)
+                || stored
+                    .account
+                    .health()
+                    .and_then(|h| h.plan_checked_at)
+                    .is_some_and(|t| SystemTime::from(t) >= at)
+            {
+                return Ok(QuotaWriteOutcome::Conflict);
+            }
+            stored.account = stored.account.clone().with_profile(
                 stored.account.email().map(str::to_owned),
-                Some(plan_type.clone()),
-            ));
+                stored.account.upstream_account_id().map(str::to_owned),
+                Some(plan),
+            );
         }
-        let paused = observation.quota_pause.as_ref().is_some_and(|v| v.paused);
-        stored.quota = Some(observation);
-        stored.account = rebuild_account(&stored.account, replacement)
-            .with_quota_settings(stored.account.quota_settings().clone(), paused);
+        stored.account = stored.account.clone().with_health(Some(Arc::new(health)));
         Ok(QuotaWriteOutcome::Updated)
     }
 
@@ -1024,6 +1081,7 @@ fn rebuild_account(current: &ProviderAccount, rebuild: AccountRebuild) -> Provid
         rebuild.last_error_message,
     )
     .with_scheduling(current.concurrency_limit(), current.weight())
+    .with_health(current.health().cloned().map(Arc::new))
     .with_quota_settings(current.quota_settings().clone(), current.quota_paused())
     .with_auto_use_quota_credits(current.auto_use_quota_credits())
     .with_refresh_schedule(rebuild.has_refresh_token, rebuild.next_refresh_at)

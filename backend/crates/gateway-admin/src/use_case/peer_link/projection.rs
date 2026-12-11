@@ -344,6 +344,7 @@ fn status(
 ) -> AccountStatus {
     resolve_account_status(
         &AccountStatusFacts {
+            health: account.health.clone(),
             quota_paused: account.quota_paused,
             enabled: account.enabled,
             credential_state: account.credential_state,

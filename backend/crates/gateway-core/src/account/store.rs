@@ -179,6 +179,17 @@ pub trait ProviderAccountStore: Send + Sync {
         Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
     }
 
+    /// 核对连接身份并原子提交健康观测及可选额度文档
+    async fn record_health(
+        &self,
+        _connection: &super::UpstreamConnection,
+        _at: std::time::SystemTime,
+        _signal: super::HealthSignal,
+        _quota: Option<QuotaObservation>,
+    ) -> Result<QuotaWriteOutcome, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
+    }
+
     async fn compare_and_swap_quota(
         &self,
         observation: QuotaObservation,

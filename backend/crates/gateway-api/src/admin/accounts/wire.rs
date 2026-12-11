@@ -247,10 +247,33 @@ pub struct AccountSummaryView {
     pub error: u64,
 }
 
+/// 健康观测只公开调度结论与时间，不返回连接摘要和上游原文
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountHealthView {
+    pub pause_reason: Option<gateway_core::account::HealthIssue>,
+    pub needs_verification: bool,
+    pub checked_at_display: Option<String>,
+    pub plan_checked_at_display: Option<String>,
+    pub next_check_at_display: Option<String>,
+    pub connection_failures: u32,
+    pub plan_changes: Vec<AccountPlanChangeView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPlanChangeView {
+    pub from: String,
+    pub to: String,
+    pub at_display: String,
+}
+
 /// 一条安全账号视图
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<AccountHealthView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule_duty: Option<gateway_core::account::duty::ScheduleDuty>,
     pub platform_icon: Option<String>,

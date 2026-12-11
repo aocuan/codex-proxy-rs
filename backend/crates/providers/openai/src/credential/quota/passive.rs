@@ -79,7 +79,29 @@ impl CodexCredentialQuotaService {
                 .unwrap_or_default();
             let plan_type = observed_account_plan(account.plan_type(), observed_plan);
             if !has_quota_facts && existing_state.is_none() {
-                return Ok(false);
+                // 首次响应可能只有套餐头，不能伪造额度文档或刷新额度时间
+                use crate::credential::types::paid_plan;
+                let Some(paid) = paid_plan(plan_type.as_deref()) else {
+                    return Ok(false);
+                };
+                let Some(plan) = plan_type else {
+                    return Ok(false);
+                };
+                let signal = HealthSignal::PlanOnly {
+                    plan,
+                    paid,
+                    previously_paid: paid_plan(account.plan_type()) == Some(true),
+                };
+                return Ok(self
+                    .store
+                    .record_health(
+                        &UpstreamConnection::for_account(account),
+                        observed_at,
+                        signal,
+                        None,
+                    )
+                    .await?
+                    == QuotaWriteOutcome::Updated);
             }
             let prior = existing_state.unwrap_or_else(|| account.quota());
             let (mut quota, updated_default) = merge_passive_quota(
@@ -128,18 +150,22 @@ impl CodexCredentialQuotaService {
                     && (credit_access || (updated_default && fresh_credits)),
             );
             let outcome = self
-                .store
-                .compare_and_swap_quota(QuotaObservation {
-                    merge_base: Some(merge_base),
-                    quota_pause: Some(snapshot.pause_decision(account.quota_settings())),
-                    expected_connection: None,
-                    plan_type,
-                    account_id: account.id().clone(),
-                    expected_revision: account.revision(),
-                    quota: OpaqueProviderData::new(quota),
-                    observed_at,
-                    state,
-                })
+                .write_observation(
+                    account,
+                    QuotaObservation {
+                        merge_base: Some(merge_base),
+                        quota_pause: Some(snapshot.pause_decision(account.quota_settings())),
+                        expected_connection: None,
+                        plan_type,
+                        account_id: account.id().clone(),
+                        expected_revision: account.revision(),
+                        quota: OpaqueProviderData::new(quota),
+                        observed_at,
+                        state,
+                    },
+                    observed_plan,
+                    false,
+                )
                 .await?;
             if outcome == QuotaWriteOutcome::Conflict {
                 continue;

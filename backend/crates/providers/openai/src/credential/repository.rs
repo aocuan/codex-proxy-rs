@@ -378,13 +378,20 @@ fn only_quota_observation_advanced(selected: &ProviderAccount, current: &Provide
     {
         return false;
     }
-    // 只替换额度观测，其余账号事实必须与选号时完全一致
-    let normalized = current.clone().with_account_facts(
-        current.enabled(),
-        current.credential_state(),
-        before,
-        current.last_error_reason(),
-        current.last_error_message().map(str::to_owned),
-    );
+    // 仅时间或连续计数变化不应重排候选，隔离边界变化则必须重新选号
+    let now = SystemTime::now();
+    if selected.health_paused(now) != current.health_paused(now) {
+        return false;
+    }
+    let normalized = current
+        .clone()
+        .with_health(selected.health().cloned().map(Arc::new))
+        .with_account_facts(
+            current.enabled(),
+            current.credential_state(),
+            before,
+            current.last_error_reason(),
+            current.last_error_message().map(str::to_owned),
+        );
     normalized == *selected
 }

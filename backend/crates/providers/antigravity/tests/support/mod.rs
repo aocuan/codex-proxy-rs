@@ -408,6 +408,7 @@ pub(crate) fn context_with_scope(
 
 pub(crate) fn account_record() -> gateway_admin::model::accounts::AccountRecord {
     gateway_admin::model::accounts::AccountRecord {
+        health: None,
         quota_paused: false,
         quota_settings: Default::default(),
         auto_use_quota_credits: false,

@@ -8,7 +8,8 @@ export type AccountEvaluationStatus
   = 'stable' | 'changed' | 'unknown' | 'failed' | 'pending' | 'no_record' | 'not_applicable' | 'stale'
 
 export type AccountErrorReason
-  = 'account_unverified'
+  = 'health_check'
+    | 'account_unverified'
     | 'access_token_expired'
     | 'credential_expired'
     | 'credential_invalid'
@@ -149,7 +150,18 @@ export interface AccountQuotaBucketSettings {
   warmup: { model: string } | null
 }
 
+export interface AccountHealth {
+  pauseReason: 'plan_downgrade' | 'stale' | 'connection' | 'proxy_connection' | 'authorization' | 'account_blocked' | null
+  needsVerification: boolean
+  checkedAtDisplay: string | null
+  planCheckedAtDisplay: string | null
+  nextCheckAtDisplay: string | null
+  connectionFailures: number
+  planChanges: { from: string, to: string, atDisplay: string }[]
+}
+
 export interface Account {
+  health?: AccountHealth
   scheduleDuty?: 'onDuty' | 'offDuty' | 'quotaReached'
   platformIcon?: string | null
   quotaSettings: Record<string, AccountQuotaBucketSettings>

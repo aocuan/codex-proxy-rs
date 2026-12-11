@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountStatus } from '@/api'
+import type { AccountErrorReason, AccountHealth, AccountProtectionRule, AccountQuota, AccountStatus } from '@/api'
 
 import { ZPopover, ZScrollbar } from '@codex-proxy/ui'
 import { computed } from 'vue'
@@ -10,6 +10,8 @@ import { useStatusClock } from './useStatusClock'
 
 const props = withDefaults(
   defineProps<{
+    health?: AccountHealth
+    lastSuccess?: string | null
     quota?: AccountQuota
     status: AccountStatus
     errorReason?: AccountErrorReason | null
@@ -40,6 +42,8 @@ const { t } = useI18n({ useScope: 'global' })
 const now = useStatusClock()
 const presentation = computed(() =>
   resolveAccountStatusPresentation({
+    health: props.health,
+    lastSuccess: props.lastSuccess,
     quota: props.quota,
     status: props.status,
     errorReason: props.errorReason,
@@ -151,7 +155,18 @@ const presentation = computed(() =>
           </ZScrollbar>
         </div>
 
-        <div class="rounded-z bg-z-fill-quaternary px-3 py-2.5">
+        <div v-if="health?.planChanges.length" class="grid gap-1.5">
+          <span class="text-z-xs font-emphasis text-z-text-tertiary">{{ t('accounts.health.changes') }}</span>
+          <ZScrollbar max-height="100px">
+            <ul class="m-0 grid list-none gap-1 p-0">
+              <li v-for="(change, index) in health.planChanges" :key="index" class="flex flex-wrap justify-between gap-x-2 text-z-xs">
+                <span class="wrap-anywhere">{{ change.from }} → {{ change.to }}</span>
+                <span class="text-z-text-tertiary tabular-nums">{{ change.atDisplay }}</span>
+              </li>
+            </ul>
+          </ZScrollbar>
+        </div>
+        <div v-if="presentation.recoveryHint" class="rounded-z bg-z-fill-quaternary px-3 py-2.5">
           <p class="m-0 text-z-xs leading-none font-heavy text-z-text-tertiary">
             {{ t('accounts.status.recommendedAction') }}
           </p>

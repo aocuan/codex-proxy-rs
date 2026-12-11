@@ -1206,3 +1206,37 @@ fn rate_limit_observations(
         )
         .collect()
 }
+
+#[tokio::test]
+async fn first_plan_header_can_suspend_paid_text_without_fabricating_quota_access() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_paid_headers";
+    let mut verified = profile("chatgpt-paid-headers");
+    verified.plan_type = Some("pro".into());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: id.into(),
+            name: id.into(),
+            secret: secret("plan-test"),
+            verified_account: verified,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let account = store.account(id).unwrap();
+    quota_service(&store)
+        .synchronize_passive_rate_limits(
+            &account,
+            &crate::support::quota_header_observations(
+                &[("x-codex-plan-type".to_owned(), "free".to_owned())],
+                SystemTime::now(),
+            ),
+        )
+        .await
+        .unwrap();
+    let current = store.account(id).unwrap();
+    assert_eq!(current.plan_type(), Some("free"));
+    assert!(current.health_paused(SystemTime::now()));
+    assert!(!store.has_quota(id));
+    assert_eq!(current.quota(), account.quota());
+}

@@ -106,6 +106,7 @@ export type {
   AccountCurrencyCost,
   AccountErrorReason,
   AccountEvaluationStatus,
+  AccountHealth,
   AccountModelAccess,
   AccountModelUsage,
   AccountProtectionRule,

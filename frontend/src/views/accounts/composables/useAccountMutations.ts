@@ -304,7 +304,9 @@ export function useAccountMutations(options: {
           options.selectedIds.value = selectedIds
         }
         ZNotification.success({
-          message: t('accounts.actions.statusRestored'),
+          message: result.account.health?.pauseReason
+            ? t('accounts.health.stillPaused')
+            : t('accounts.actions.statusRestored'),
         })
       }
       catch {}

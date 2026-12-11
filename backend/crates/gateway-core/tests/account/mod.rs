@@ -1,6 +1,7 @@
 //! 账号领域测试入口，以及候选账号与调度输入构造辅助
 
 mod duty;
+mod health;
 mod location;
 mod model_access;
 mod proxy;

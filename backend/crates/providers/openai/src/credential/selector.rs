@@ -1221,7 +1221,9 @@ impl CodexCredentialSelector {
                     {
                         excluded.insert(candidate.account.id().clone());
                     }
-                    if candidate.account.quota_paused() {
+                    if candidate.account.quota_paused()
+                        || candidate.account.health_paused(SystemTime::now())
+                    {
                         if follow_only
                             && binding.as_ref().is_some_and(|binding| {
                                 binding.account_id() == candidate.account.id()
@@ -1573,7 +1575,9 @@ impl CodexCredentialSelector {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                if !diagnostic && account.quota_paused() {
+                if !diagnostic
+                    && (account.quota_paused() || account.health_paused(SystemTime::now()))
+                {
                     refresh_candidates = true;
                     continue 'capacity;
                 }
@@ -1892,6 +1896,7 @@ impl CodexCredentialSelector {
             return Ok(true);
         };
         if !account.enabled()
+            || account.health_paused(SystemTime::now())
             || account.provider() != &self.provider_kind
             || matches!(
                 account.credential_state(),

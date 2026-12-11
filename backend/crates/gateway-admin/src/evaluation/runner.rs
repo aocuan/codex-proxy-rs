@@ -378,9 +378,11 @@ impl EvaluationRunner {
             )?;
         let configuration = snapshot.settings().request_profiles().get(&kind);
         let child = cancellation.child_token();
-        let result = tokio::time::timeout(
-            Duration::from_secs(u64::from(claim.parameters.timeout_seconds)),
-            provider.probe_turn_state(&account, &model, configuration, child.clone()),
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(u64::from(claim.parameters.timeout_seconds));
+        let result = tokio::time::timeout_at(
+            deadline,
+            provider.probe_turn_state(&account, &model, configuration, deadline, child.clone()),
         )
         .await;
         child.cancel();
@@ -401,10 +403,12 @@ impl EvaluationRunner {
                 .as_ref()
                 != Some(&request_profile_revision)
             {
+                report.health_signal = None;
                 report.outcome = TurnStateOutcome::Unknown;
                 report.error = Some("测票期间客户端身份配置已变化，结果仅保留为历史".into());
             }
         } else {
+            report.health_signal = None;
             report.outcome = TurnStateOutcome::Unknown;
             report.error = Some("测票结束时配置暂不可用，结果仅保留为历史".into());
         }

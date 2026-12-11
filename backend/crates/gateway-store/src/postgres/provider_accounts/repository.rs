@@ -125,7 +125,7 @@ impl PgProviderAccountRepository {
         let mut query = sqlx::QueryBuilder::<Postgres>::new(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, account_health, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
@@ -223,7 +223,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         let rows = sqlx::query(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, account_health, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
@@ -797,6 +797,7 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            email = excluded.email,
            plan_type = case when $21 and provider_accounts.authentication_kind = excluded.authentication_kind
                            then coalesce(excluded.plan_type, provider_accounts.plan_type) else excluded.plan_type end,
+           account_health = case when provider_accounts.authentication_kind = excluded.authentication_kind then provider_accounts.account_health end,
            authentication_kind = excluded.authentication_kind,
            provider_credentials_json = excluded.provider_credentials_json,
            outbound_proxy_url = coalesce(excluded.outbound_proxy_url, provider_accounts.outbound_proxy_url),
@@ -919,6 +920,7 @@ pub(crate) async fn rotate_provider_account_in_transaction(
              quota_warmup_state = case when $18 then quota_warmup_state else '{}'::jsonb end,
              quota_warmup_revision = provider_accounts.quota_warmup_revision + 1,
              provider_quota_json = case when $18 then provider_quota_json else null end,
+             account_health = case when $11 then null else account_health end,
              quota_paused = case when $18 then quota_paused else false end,
              quota_observed_at = case when $18 then quota_observed_at else null end,
              quota_access_state = case when $11 then 'unknown' else quota_access_state end,
@@ -1333,7 +1335,7 @@ impl PgProviderAccountRepository {
         let rows = sqlx::query(
             "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
+                    access_token_expires_at, next_refresh_at, enabled, account_health, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
                     quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
                     quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
@@ -1399,6 +1401,7 @@ pub(super) async fn write_quota<'e, E>(
     expected_revision: Revision,
     observation: &gateway_core::account::QuotaObservation,
     quota: JsonObject,
+    health: Option<&gateway_core::account::AccountHealth>,
 ) -> StoreResult<bool>
 where
     E: sqlx::Executor<'e, Database = Postgres>,
@@ -1412,6 +1415,7 @@ where
     let result = sqlx::query(
         "update provider_accounts
              set provider_quota_json = $3, quota_observed_at = $4,
+                 account_health = coalesce($16, account_health),
                  quota_paused = $10,
                  plan_type = coalesce($9, plan_type),
                  quota_access_state = case
@@ -1464,6 +1468,7 @@ where
     .bind(merge_base.and_then(|base| base.observed_at).map(DateTime::<Utc>::from))
     .bind(state.limit_window_minutes().map(i32::from))
     .bind(state.exhaustion_deadline().map(DateTime::<Utc>::from))
+    .bind(health.map(sqlx::types::Json))
     .execute(executor)
     .await
     .map_err(|source| postgres_unavailable("compare and swap provider quota", source))?;

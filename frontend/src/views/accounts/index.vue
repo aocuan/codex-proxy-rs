@@ -473,6 +473,8 @@ const {
 
             <template #status="{ row }">
               <AccountStatusBadge
+                :health="row.health"
+                :last-success="row.usage.lastUsedAtFullDisplay"
                 :quota="row.quota"
                 :status="row.status"
                 :error-reason="row.errorReason"

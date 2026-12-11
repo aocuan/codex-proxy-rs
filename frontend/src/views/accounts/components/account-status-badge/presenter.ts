@@ -1,5 +1,5 @@
 import type { Component } from 'vue'
-import type { AccountErrorReason, AccountProtectionRule, AccountQuota, AccountStatus } from '@/api'
+import type { AccountErrorReason, AccountHealth, AccountProtectionRule, AccountQuota, AccountStatus } from '@/api'
 import { AlertTriangle, CircleCheck, Gauge, Power, Timer } from '@lucide/vue'
 import { computed } from 'vue'
 import { quotaWindowLabel } from '@/components/account-usage-window/presenter'
@@ -44,6 +44,8 @@ interface AccountStatusPresentation {
 }
 
 interface AccountStatusPresentationInput {
+  health?: AccountHealth
+  lastSuccess?: string | null
   quota?: AccountQuota
   status: AccountStatus
   errorReason: AccountErrorReason | null
@@ -146,6 +148,7 @@ const displayDefinitions = computed<Record<AccountStatusDisplayMode, AccountStat
 }))
 
 const errorRecoveryHints = computed<Record<AccountErrorReason, string>>(() => ({
+  health_check: t('accounts.health.recheck'),
   account_unverified: t('accounts.status.reauthorizeHelp'),
   access_token_expired: t('accounts.status.reauthorizeHelp'),
   credential_expired: t('accounts.status.reauthorizeHelp'),
@@ -156,7 +159,9 @@ const errorRecoveryHints = computed<Record<AccountErrorReason, string>>(() => ({
 export function resolveAccountStatusPresentation(
   input: AccountStatusPresentationInput,
 ): AccountStatusPresentation {
-  const isBackoff = input.status !== 'disabled'
+  const health = input.health
+  const paused = input.errorReason === 'health_check' && health?.pauseReason
+  const isBackoff = !paused && input.status !== 'disabled'
     && input.nextRefreshAt !== null
     && Date.parse(input.nextRefreshAt) > input.now
   const mode: AccountStatusDisplayMode = isBackoff && input.status !== 'quota_paused'
@@ -187,7 +192,7 @@ export function resolveAccountStatusPresentation(
     : []
   const isProtected = mode === 'rate_limited' && input.rateLimitReason === 'error_protection'
   const waitsForProbe = isProtected && input.recoveryProbeRequired
-  const definition = isProtected
+  const base = isProtected
     ? {
         ...displayDefinitions.value.rate_limited,
         label: t('accounts.status.errorProtection'),
@@ -202,6 +207,7 @@ export function resolveAccountStatusPresentation(
           description: '',
         }
       : displayDefinitions.value[mode]
+  const definition = healthStatus(base, mode, health, paused || null)
   const nextRefreshDisplay = isBackoff ? input.nextRefreshAtDisplay : null
   const reasonLabel = input.errorReason ? errorReasonLabels.value[input.errorReason] : null
   const title = definition.title ?? reasonLabel ?? definition.label
@@ -231,6 +237,37 @@ export function resolveAccountStatusPresentation(
       })
     }
   }
+  if (health) {
+    times.push(
+      {
+        key: 'checked',
+        label: t('accounts.health.checked'),
+        value: health.checkedAtDisplay ?? '—',
+      },
+      {
+        key: 'plan',
+        label: t('accounts.health.verified'),
+        value: health.planCheckedAtDisplay ?? '—',
+      },
+      {
+        key: 'lastSuccess',
+        label: t('accounts.health.lastSuccess'),
+        value: input.lastSuccess ?? '—',
+      },
+      {
+        key: 'failures',
+        label: t('accounts.health.failures'),
+        value: String(health.connectionFailures),
+      },
+    )
+    if (health.nextCheckAtDisplay) {
+      times.push({
+        key: 'nextCheck',
+        label: t('accounts.health.next'),
+        value: health.nextCheckAtDisplay,
+      })
+    }
+  }
   if (nextRefreshDisplay) {
     times.push({
       key: 'refresh',
@@ -238,12 +275,12 @@ export function resolveAccountStatusPresentation(
       value: nextRefreshDisplay,
     })
   }
-  const recoveryHint = mode !== 'refresh_backoff'
+  const recoveryHint = !paused && mode !== 'refresh_backoff'
     && mode !== 'rate_limited'
     && input.errorReason
     ? errorRecoveryHints.value[input.errorReason]
     : definition.recoveryHint
-  const hasDetail = input.status === 'error' || mode === 'rate_limited' || isBackoff || mode === 'quota_paused' || modelRateLimits.length > 0
+  const hasDetail = !!health || input.status === 'error' || mode === 'rate_limited' || isBackoff || mode === 'quota_paused' || modelRateLimits.length > 0
   const retry = nextRefreshDisplay
     ? t('accounts.status.nextAttempt', { nextRefreshDisplay })
     : ''
@@ -269,5 +306,66 @@ export function resolveAccountStatusPresentation(
       ? input.protectionRules
       : [],
     triggerLabel,
+  }
+}
+
+const healthReasons = computed(() => ({
+  plan_downgrade: {
+    title: t('accounts.health.reasons.plan_downgrade'),
+    recoveryHint: t('accounts.health.hints.plan_downgrade'),
+  },
+  stale: {
+    title: t('accounts.health.reasons.stale'),
+    recoveryHint: t('accounts.health.hints.stale'),
+  },
+  connection: {
+    title: t('accounts.health.reasons.connection'),
+    recoveryHint: t('accounts.health.hints.connection'),
+  },
+  proxy_connection: {
+    title: t('accounts.health.reasons.proxy_connection'),
+    recoveryHint: t('accounts.health.hints.proxy_connection'),
+  },
+  authorization: {
+    title: t('accounts.health.reasons.authorization'),
+    recoveryHint: t('accounts.health.hints.authorization'),
+  },
+  account_blocked: {
+    title: t('accounts.health.reasons.account_blocked'),
+    recoveryHint: t('accounts.health.hints.account_blocked'),
+  },
+}))
+
+function healthStatus(
+  base: AccountStatusDisplayDefinition,
+  mode: AccountStatusDisplayMode,
+  health: AccountHealth | undefined,
+  issue: AccountHealth['pauseReason'],
+): AccountStatusDisplayDefinition {
+  if (!health)
+    return base
+  if (issue) {
+    return {
+      ...base,
+      label: t('accounts.health.paused'),
+      ...healthReasons.value[issue],
+      description: '',
+    }
+  }
+  if (mode !== 'normal')
+    return base
+  const warning = health.needsVerification || health.connectionFailures > 0
+  return {
+    ...base,
+    label: warning
+      ? t('accounts.health.pending')
+      : base.label,
+    title: t('accounts.health.details'),
+    tone: warning ? 'warning' : base.tone,
+    icon: warning ? AlertTriangle : base.icon,
+    description: '',
+    recoveryHint: warning
+      ? t('accounts.health.recheck')
+      : '',
   }
 }

@@ -4,7 +4,10 @@ use gateway_core::account::{AccountErrorReason, CredentialState, QuotaEvidence};
 use reqwest::StatusCode;
 use serde_json::Value;
 
-use crate::transport::CodexClientError;
+use crate::transport::{
+    CodexClientError,
+    diagnostics::{CodexFailureCategory, classify_probe_failure},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuotaEndpointFailure {
@@ -20,34 +23,32 @@ pub(crate) enum QuotaEndpointFailure {
 pub(crate) fn classify_quota_endpoint_failure(
     error: &CodexClientError,
 ) -> Option<QuotaEndpointFailure> {
-    let CodexClientError::Upstream { status, body, .. } = error else {
+    let CodexClientError::Upstream { status, .. } = error else {
         return None;
     };
-    if *status == StatusCode::UNAUTHORIZED
-        && upstream_error_code(error).as_deref() == Some("token_revoked")
-    {
-        return Some(QuotaEndpointFailure::AccessTokenRevoked);
-    }
-    if *status != StatusCode::PAYMENT_REQUIRED {
+    if !matches!(
+        *status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED
+    ) {
         return None;
     }
-    if is_deactivated_workspace(body) {
+    let code = upstream_error_code(error);
+    if *status == StatusCode::UNAUTHORIZED && code.as_deref() == Some("token_revoked") {
+        return Some(QuotaEndpointFailure::AccessTokenRevoked);
+    }
+    // 只复用结构化机器码分类，普通鉴权失败不能作为封禁证据
+    if matches!(
+        classify_probe_failure(Some(*status), code.as_deref(), None),
+        CodexFailureCategory::Banned
+    ) {
         return Some(QuotaEndpointFailure::Credential {
             state: CredentialState::Banned,
             reason: AccountErrorReason::AccountBanned,
         });
     }
-    Some(QuotaEndpointFailure::Exhausted(
+    (*status == StatusCode::PAYMENT_REQUIRED).then_some(QuotaEndpointFailure::Exhausted(
         QuotaEvidence::PaymentRequired,
     ))
-}
-
-fn is_deactivated_workspace(body: &str) -> bool {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .is_some_and(|value| {
-            value.pointer("/detail/code").and_then(Value::as_str) == Some("deactivated_workspace")
-        })
 }
 
 /// 从上游错误体提取稳定错误码：支持 error、detail 和顶层结构

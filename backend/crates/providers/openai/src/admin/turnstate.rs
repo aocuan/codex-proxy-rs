@@ -10,7 +10,9 @@ use gateway_admin::{
     ports::provider::{ProviderAdminError, ProviderAdminErrorKind},
 };
 use gateway_core::{
-    account::{CredentialState, ProviderAccountId, ProviderAccountStore, UpstreamConnection},
+    account::{
+        CredentialState, HealthSignal, ProviderAccountId, ProviderAccountStore, UpstreamConnection,
+    },
     lifecycle::CancellationToken,
     routing::UpstreamModelId,
 };
@@ -34,6 +36,7 @@ pub(super) async fn probe(
     profile: &CodexWireProfile,
     id: &ProviderAccountId,
     model: &UpstreamModelId,
+    deadline: tokio::time::Instant,
     cancellation: CancellationToken,
 ) -> Result<TurnStateProbeResult, ProviderAdminError> {
     let loaded = accounts
@@ -41,14 +44,23 @@ pub(super) async fn probe(
         .await
         .map_err(|_| unavailable())?;
     let connection = UpstreamConnection::for_account(&loaded.account);
-    let mut result =
-        probe_connected(accounts, profile, id, model, cancellation, &connection).await?;
+    let mut result = probe_connected(
+        accounts,
+        profile,
+        id,
+        model,
+        deadline,
+        cancellation,
+        &connection,
+    )
+    .await?;
     result.connection_revision = Some(connection.revision.clone());
     let current = accounts
         .load_current_credential(id)
         .await
         .map_err(|_| unavailable())?;
     if UpstreamConnection::for_account(&current.account) != connection {
+        result.health_signal = None;
         result.outcome = gateway_admin::model::evaluation::TurnStateOutcome::Unknown;
         result.error = Some("测票期间凭据或代理发生变化，结果仅保留为历史".into());
     }
@@ -60,6 +72,7 @@ async fn probe_connected(
     profile: &CodexWireProfile,
     id: &ProviderAccountId,
     model: &UpstreamModelId,
+    deadline: tokio::time::Instant,
     cancellation: CancellationToken,
     connection: &UpstreamConnection,
 ) -> Result<TurnStateProbeResult, ProviderAdminError> {
@@ -132,11 +145,17 @@ async fn probe_connected(
         if !cookie.is_empty() {
             request = request.header("cookie", cookie);
         }
+        // 总预算包含两次请求，留出复核连接身份的时间，存储超时不归因于上游
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining <= std::time::Duration::from_millis(100) {
+            return Err(unavailable());
+        }
+        let request = request.timeout(remaining - std::time::Duration::from_millis(100));
         let start = Instant::now();
         // 取消后丢弃本次网络 Future，reqwest 正文及连接随作用域释放，不重放可能已收费的请求
         let result = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => Err("测票已取消"),
+            _ = cancellation.cancelled() => Err(ProbeError::Other("测票已取消")),
             result = exchange(request, &mut cookies) => result,
         };
         match result {
@@ -161,7 +180,10 @@ async fn probe_connected(
                             .into(),
                         ),
                     );
-                    report.diagnostic = diagnostic;
+                    if let Some((detail, signal)) = diagnostic {
+                        report.diagnostic = Some(detail);
+                        report.health_signal = signal;
+                    }
                     return Ok(report);
                 }
                 ticket = got;
@@ -169,17 +191,48 @@ async fn probe_connected(
                     break;
                 }
             }
-            Err(error) => return Ok(TurnStateProbeResult::new(steps, Some(error.into()))),
+            Err(error) => {
+                let (message, signal) = match error {
+                    ProbeError::Connection(message) => {
+                        (message, Some(HealthSignal::ConnectionFailed))
+                    }
+                    ProbeError::Other(message) => (message, None),
+                };
+                let mut report = TurnStateProbeResult::new(steps, Some(message.into()));
+                report.health_signal = signal;
+                return Ok(report);
+            }
         }
     }
-    Ok(TurnStateProbeResult::new(steps, None))
+    let mut result = TurnStateProbeResult::new(steps, None);
+    result.health_signal = Some(HealthSignal::Connected);
+    Ok(result)
+}
+
+enum ProbeError {
+    Connection(&'static str),
+    Other(&'static str),
 }
 
 async fn exchange(
     request: reqwest::RequestBuilder,
     cookies: &mut BTreeMap<String, String>,
-) -> Result<(u16, String, bool, Option<TurnStateDiagnostic>), &'static str> {
-    let response = request.send().await.map_err(|_| "测票连接失败或超时")?;
+) -> Result<
+    (
+        u16,
+        String,
+        bool,
+        Option<(TurnStateDiagnostic, Option<HealthSignal>)>,
+    ),
+    ProbeError,
+> {
+    let response = request.send().await.map_err(|error| {
+        if error.is_builder() {
+            ProbeError::Other("测票请求配置无效")
+        } else {
+            ProbeError::Connection("测票连接失败或超时")
+        }
+    })?;
     let status = response.status().as_u16();
     let mut ticket = response
         .headers()
@@ -226,16 +279,20 @@ async fn exchange(
     let mut decoder = SseEventDecoder::default();
     let mut bytes = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| "测票响应读取失败")?;
+        let chunk = chunk.map_err(|_| ProbeError::Connection("测票响应读取失败"))?;
         bytes += chunk.len();
         if bytes > MAX_BODY_BYTES {
-            return Err("测票响应超过 256 KiB");
+            return Err(ProbeError::Other("测票响应超过 256 KiB"));
         }
-        for event in decoder.push(&chunk).map_err(|_| "测票 SSE 格式无效")? {
+        for event in decoder
+            .push(&chunk)
+            .map_err(|_| ProbeError::Other("测票 SSE 格式无效"))?
+        {
             if event.data == "[DONE]" {
                 continue;
             }
-            let value: Value = serde_json::from_str(&event.data).map_err(|_| "测票事件格式无效")?;
+            let value: Value = serde_json::from_str(&event.data)
+                .map_err(|_| ProbeError::Other("测票事件格式无效"))?;
             let kind = value
                 .get("type")
                 .and_then(Value::as_str)
@@ -268,7 +325,11 @@ async fn exchange(
     Ok((status, ticket, false, None))
 }
 
-fn diagnostic(status: u16, stage: &str, value: &Value) -> TurnStateDiagnostic {
+fn diagnostic(
+    status: u16,
+    stage: &str,
+    value: &Value,
+) -> (TurnStateDiagnostic, Option<HealthSignal>) {
     // 仅保存有界机器码，不持久化可能包含账号材料的上游正文
     let code = |value: Option<&Value>| {
         value
@@ -286,32 +347,49 @@ fn diagnostic(status: u16, stage: &str, value: &Value) -> TurnStateDiagnostic {
         .get("error")
         .or_else(|| value.pointer("/response/error"))
         .unwrap_or(value);
-    let error_code = code(error.get("code"));
+    let error_code = code(error.get("code")).or_else(|| code(value.pointer("/detail/code")));
     let error_type = code(error.get("type"));
     let status_code = (stage == "request")
         .then_some(status)
         .and_then(|status| reqwest::StatusCode::from_u16(status).ok());
-    let unavailable =
-        match classify_probe_failure(status_code, error_code.as_deref(), error_type.as_deref()) {
-            CodexFailureCategory::CredentialExpired
-            | CodexFailureCategory::Banned
-            | CodexFailureCategory::IdentityVerificationRequired => {
-                Some(TurnStateUnavailable::Authorization)
-            }
-            CodexFailureCategory::QuotaExhausted | CodexFailureCategory::UsageLimitExhausted => {
-                Some(TurnStateUnavailable::Quota)
-            }
-            CodexFailureCategory::ModelUnsupported => Some(TurnStateUnavailable::Model),
-            _ => None,
-        };
-    TurnStateDiagnostic {
-        stage: stage.into(),
-        http_status: status,
-        error_code: error_code
-            .or_else(|| code(value.pointer("/response/incomplete_details/reason"))),
-        error_type,
-        unavailable,
-    }
+    let category =
+        classify_probe_failure(status_code, error_code.as_deref(), error_type.as_deref());
+    let signal = match category {
+        CodexFailureCategory::Banned | CodexFailureCategory::IdentityVerificationRequired => {
+            Some(HealthSignal::AccountBlocked)
+        }
+        CodexFailureCategory::CredentialExpired
+            if status_code == Some(reqwest::StatusCode::UNAUTHORIZED)
+                && error_code.as_deref() == Some("token_revoked") =>
+        {
+            Some(HealthSignal::AccessTokenRevoked)
+        }
+        CodexFailureCategory::CredentialExpired => Some(HealthSignal::AuthorizationRejected),
+        _ => None,
+    };
+    let unavailable = match category {
+        CodexFailureCategory::CredentialExpired
+        | CodexFailureCategory::Banned
+        | CodexFailureCategory::IdentityVerificationRequired => {
+            Some(TurnStateUnavailable::Authorization)
+        }
+        CodexFailureCategory::QuotaExhausted | CodexFailureCategory::UsageLimitExhausted => {
+            Some(TurnStateUnavailable::Quota)
+        }
+        CodexFailureCategory::ModelUnsupported => Some(TurnStateUnavailable::Model),
+        _ => None,
+    };
+    (
+        TurnStateDiagnostic {
+            stage: stage.into(),
+            http_status: status,
+            error_code: error_code
+                .or_else(|| code(value.pointer("/response/incomplete_details/reason"))),
+            error_type,
+            unavailable,
+        },
+        signal,
+    )
 }
 
 fn route(cookies: &BTreeMap<String, String>) -> Vec<(String, String)> {

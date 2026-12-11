@@ -57,6 +57,8 @@ mod admin_adapter;
 mod admin_queries;
 mod authorization;
 mod core_adapter;
+mod health;
+pub(crate) use health::observe_health;
 mod mapping;
 mod model_catalogs;
 mod quota;

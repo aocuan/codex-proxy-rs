@@ -1,5 +1,34 @@
 {
   "accounts": {
+    "health": {
+      "paused": "Paused",
+      "pending": "Check pending",
+      "details": "Account health",
+      "checked": "Last check",
+      "verified": "Plan verified",
+      "lastSuccess": "Last successful request",
+      "failures": "Consecutive connection failures",
+      "next": "Next quota check",
+      "changes": "Recent plan changes",
+      "recheck": "The gateway will check again automatically. You can also refresh the quota now.",
+      "stillPaused": "Local state reset. The health check is still pending.",
+      "reasons": {
+        "plan_downgrade": "Plan downgraded to Free",
+        "stale": "Plan verification expired",
+        "connection": "Repeated connection failures",
+        "proxy_connection": "Repeated proxy connection failures",
+        "authorization": "Authorization rejected",
+        "account_blocked": "Account or workspace restricted"
+      },
+      "hints": {
+        "plan_downgrade": "Scheduling resumes once a paid plan is confirmed.",
+        "stale": "Refresh the quota or check authorization to verify the plan.",
+        "connection": "Check connectivity and wait for a retry or run a probe.",
+        "proxy_connection": "Check the assigned proxy and run another probe.",
+        "authorization": "Check the sign-in status. Reauthorize if needed and run another probe.",
+        "account_blocked": "Confirm access has been restored, then reauthorize or run a probe."
+      }
+    },
     "schedule": {
       "duty": {
         "onDuty": "Schedule · On duty",

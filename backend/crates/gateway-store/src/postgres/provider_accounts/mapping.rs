@@ -10,6 +10,7 @@ pub(crate) fn admin_account_record(
     summary: ProviderAccountSummary,
 ) -> AdminStoreResult<AccountRecord> {
     Ok(AccountRecord {
+        health: summary.health,
         quota_paused: summary.quota_paused,
         quota_settings: summary.quota_settings,
         auto_use_quota_credits: summary.auto_use_quota_credits,

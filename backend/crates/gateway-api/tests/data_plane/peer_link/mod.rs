@@ -81,6 +81,7 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
     *fixture.client_key.lock().unwrap() = Some(key);
     let provider = ProviderKind::new("openai").unwrap();
     let facts = AccountStatusFacts {
+        health: None,
         quota_paused: false,
         enabled: true,
         credential_state: CredentialState::Ready,
@@ -100,6 +101,7 @@ async fn fixture(sharing: ClientPeerSharing, plaintext: &str) -> (AdminTestFixtu
         },
         projection: resolve_account_status(&facts, now.into()),
         account: AccountRecord {
+            health: None,
             quota_paused: false,
             quota_settings: Default::default(),
             auto_use_quota_credits: false,

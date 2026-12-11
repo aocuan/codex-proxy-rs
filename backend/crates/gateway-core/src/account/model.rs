@@ -646,6 +646,7 @@ impl AccountStatus {
 /// `error` 状态下的稳定原因码
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccountErrorReason {
+    HealthCheck,
     AccountUnverified,
     AccessTokenExpired,
     CredentialExpired,
@@ -657,6 +658,7 @@ impl AccountErrorReason {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::HealthCheck => "health_check",
             Self::AccountUnverified => "account_unverified",
             Self::AccessTokenExpired => "access_token_expired",
             Self::CredentialExpired => "credential_expired",
@@ -668,6 +670,7 @@ impl AccountErrorReason {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "health_check" => Some(Self::HealthCheck),
             "account_unverified" => Some(Self::AccountUnverified),
             "access_token_expired" => Some(Self::AccessTokenExpired),
             "credential_expired" => Some(Self::CredentialExpired),
@@ -761,6 +764,7 @@ impl From<SystemTime> for AccountCooldown {
 /// 唯一状态解析器的完整输入事实
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountStatusFacts {
+    pub health: Option<std::sync::Arc<super::AccountHealth>>,
     pub quota_paused: bool,
     pub enabled: bool,
     pub credential_state: CredentialState,
@@ -801,6 +805,18 @@ pub fn resolve_account_status(
             status: AccountStatus::Error,
             error_reason: Some(facts.last_error_reason.unwrap_or(default_reason)),
             error_message: facts.last_error_message.clone(),
+            cooldown: None,
+        };
+    }
+    if facts
+        .health
+        .as_ref()
+        .is_some_and(|health| health.pause_reason(now).is_some())
+    {
+        return AccountStatusProjection {
+            status: AccountStatus::Error,
+            error_reason: Some(AccountErrorReason::HealthCheck),
+            error_message: None,
             cooldown: None,
         };
     }
@@ -866,6 +882,7 @@ impl AccountHistorySnapshot {
 /// 账号持久事实；代理认证信息只通过显式 secret accessor 读取
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderAccount {
+    health: Option<std::sync::Arc<super::AccountHealth>>,
     id: ProviderAccountId,
     provider: ProviderKind,
     name: String,
@@ -921,6 +938,7 @@ impl ProviderAccount {
             concurrency_limit: None,
             weight: AccountWeight::DEFAULT,
             quota_settings: super::AccountQuotaSettings::disabled(),
+            health: None,
             quota_paused: false,
             auto_use_quota_credits: false,
             model_access: super::AccountModelAccess::all(),
@@ -934,6 +952,23 @@ impl ProviderAccount {
             outbound_proxy: None,
             request_location: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_health(mut self, health: Option<std::sync::Arc<super::AccountHealth>>) -> Self {
+        self.health = health;
+        self
+    }
+
+    #[must_use]
+    pub fn health(&self) -> Option<&super::AccountHealth> {
+        self.health.as_deref()
+    }
+
+    #[must_use]
+    pub fn health_paused(&self, now: SystemTime) -> bool {
+        self.health()
+            .is_some_and(|health| health.pause_reason(now).is_some())
     }
 
     #[must_use]
@@ -1185,6 +1220,7 @@ impl ProviderAccount {
     ) -> AccountStatusProjection {
         resolve_account_status(
             &AccountStatusFacts {
+                health: self.health.clone(),
                 quota_paused: self.quota_paused,
                 enabled: self.enabled,
                 credential_state: self.credential_state,

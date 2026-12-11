@@ -95,6 +95,7 @@ pub(in crate::postgres::provider_accounts) async fn write(
             revision,
             &observation,
             quota,
+            None,
         )
         .await
         .map_err(crate::core_store_error)?;
@@ -107,6 +108,7 @@ pub(in crate::postgres::provider_accounts) async fn write(
             revision,
             &observation,
             quota,
+            None,
         )
         .await
         .map_err(crate::core_store_error)?

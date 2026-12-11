@@ -239,6 +239,7 @@ async fn expired_membership_is_audited_once_and_new_results_fence_stale_cleanup(
             observed_at - chrono::Duration::seconds(1)
         };
         finished.observation.turn_state = Some(TurnStateProbeResult {
+            health_signal: None,
             diagnostic: None,
             connection_revision: Some(
                 states
@@ -337,5 +338,95 @@ async fn expired_membership_is_audited_once_and_new_results_fence_stale_cleanup(
     );
     let retained:bool=sqlx::query_scalar("select exists(select 1 from account_group_accounts where account_group_id=$1 and provider_account_id='acct_a')").bind(&group).fetch_one(&db.pool).await.unwrap();
     assert!(retained);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn only_committed_formal_probe_failures_suspend_routing_and_success_restores_it() {
+    use gateway_core::account::{
+        HealthIssue, HealthSignal, ProviderAccountId, ProviderAccountStore,
+    };
+    use gateway_store::postgres::PgProviderAccountRepository;
+    let Some(db) = TestDatabase::create("formal_probe_health").await else {
+        return;
+    };
+    accounts(&db).await;
+    let store = PgProviderAccountRepository::new(db.pool.clone());
+    let repository = PgEvaluationRepository::new(db.pool.clone());
+    let formal = repository
+        .save_plan(
+            SaveEvaluationPlan {
+                id: "eval_plan_health".into(),
+                expected_revision: None,
+                settings: settings(),
+                next_run_at: Some(Utc::now()),
+            },
+            &context(),
+        )
+        .await
+        .unwrap();
+    let id = ProviderAccountId::new("acct_a").unwrap();
+    let connection = repository
+        .account_states()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|state| state.id == id.as_str())
+        .unwrap()
+        .connection_revision;
+    for (is_formal, signal, count) in [
+        (false, HealthSignal::ConnectionFailed, 0),
+        (true, HealthSignal::ConnectionFailed, 1),
+        (true, HealthSignal::ConnectionFailed, 2),
+        (true, HealthSignal::ConnectionFailed, 3),
+        (false, HealthSignal::Connected, 3),
+        (true, HealthSignal::Connected, 0),
+    ] {
+        let mut seed = EvaluationRunSeed::new(probe(&["acct_a"]), "test", Utc::now());
+        seed.profile.monitoring = is_formal.then(|| formal.monitoring_reference());
+        repository
+            .enqueue_manual(uuid::Uuid::new_v4(), seed, &context())
+            .await
+            .unwrap();
+        let claim = repository.claim_next(Utc::now()).await.unwrap().unwrap();
+        let success = signal == HealthSignal::Connected;
+        let mut finished = completion(if success {
+            EvaluationItemStatus::Succeeded
+        } else {
+            EvaluationItemStatus::Failed
+        });
+        if success {
+            repository
+                .save_output(
+                    &claim.item.id,
+                    EvaluationOutput {
+                        response_text: "observed".into(),
+                        artifact_html: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let mut probe =
+            TurnStateProbeResult::new(Vec::new(), (!success).then(|| "模拟连接失败".into()));
+        probe.connection_revision = Some(connection.clone());
+        probe.health_signal = Some(signal);
+        finished.observation.turn_state = Some(probe);
+        assert!(
+            repository
+                .finish_item(&claim.item.id, finished)
+                .await
+                .unwrap()
+                .finished
+        );
+        let row = store.get_account(&id).await.unwrap().unwrap();
+        assert_eq!(row.health().map_or(0, |h| h.failures()), count);
+        assert_eq!(
+            row.health()
+                .and_then(|h| h.pause_reason(std::time::SystemTime::now())),
+            (count == 3).then_some(HealthIssue::Connection)
+        );
+        assert!(row.enabled());
+    }
     db.close().await;
 }

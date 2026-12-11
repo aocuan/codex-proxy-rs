@@ -554,6 +554,7 @@ mod provider {
     fn account(provider: &str) -> AccountPageItem {
         let now = Utc::now();
         let facts = AccountStatusFacts {
+            health: None,
             quota_paused: false,
             enabled: true,
             credential_state: CredentialState::Ready,
@@ -572,6 +573,7 @@ mod provider {
                 total_slots: None,
             },
             account: AccountRecord {
+                health: None,
                 quota_paused: false,
                 quota_settings: Default::default(),
                 auto_use_quota_credits: false,

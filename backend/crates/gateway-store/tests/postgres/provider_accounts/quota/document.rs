@@ -492,3 +492,65 @@ async fn concurrent_quota_merges_require_the_current_document_even_without_pause
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn quota_and_downgrade_commit_together_and_old_paid_results_cannot_resume_routing() {
+    use gateway_core::account::{HealthIssue, HealthSignal};
+    let Some(db) = TestDatabase::create("health_quota_change").await else {
+        return;
+    };
+    let repo = PgProviderAccountRepository::new(db.pool.clone());
+    let id = ProviderAccountId::new("acct_paid").unwrap();
+    repo.insert_provider_account(account(id.as_str(), "user_paid"))
+        .await
+        .unwrap();
+    let current = repo.get_account(&id).await.unwrap().unwrap();
+    let conn = UpstreamConnection::for_account(&current);
+    let now = SystemTime::now();
+    for (plan, age, expected) in [
+        ("free", 15, QuotaWriteOutcome::Updated),
+        ("plus", 20, QuotaWriteOutcome::Conflict),
+        ("pro", 0, QuotaWriteOutcome::Updated),
+    ] {
+        let observed_at = now - Duration::from_secs(age);
+        let quota = QuotaObservation {
+            account_id: id.clone(),
+            expected_connection: None,
+            expected_revision: current.revision(),
+            quota_pause: None,
+            merge_base: None,
+            state: QuotaState::allowed(observed_at),
+            plan_type: Some(plan.into()),
+            observed_at,
+            quota: OpaqueProviderData::new(json!({"plan_type":plan}).as_object().unwrap().clone()),
+        };
+        assert_eq!(
+            repo.record_health(
+                &conn,
+                observed_at,
+                HealthSignal::Quota {
+                    active: true,
+                    paid: Some(plan != "free"),
+                    previously_paid: true
+                },
+                Some(quota)
+            )
+            .await
+            .unwrap(),
+            expected
+        );
+        let account = repo.get_account(&id).await.unwrap().unwrap();
+        assert_eq!(
+            account.plan_type(),
+            Some(if age > 0 { "free" } else { "pro" })
+        );
+        let health = account.health().unwrap();
+        assert_eq!(
+            health.pause_reason(now),
+            (age > 0).then_some(HealthIssue::PlanDowngrade)
+        );
+        assert_eq!(health.changes.len(), if age > 0 { 1 } else { 2 });
+        assert!(account.enabled());
+    }
+    db.close().await;
+}

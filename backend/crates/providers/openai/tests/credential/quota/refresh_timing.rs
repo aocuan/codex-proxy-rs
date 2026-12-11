@@ -434,3 +434,48 @@ async fn allowed_expired_window_refresh_is_throttled_when_observation_is_unchang
     service.synchronize().await.expect("throttled repeat check");
     assert_eq!(server.received_requests().await.expect("requests").len(), 1);
 }
+
+#[tokio::test]
+async fn idle_account_is_rechecked_at_fifteen_minutes_and_recovers_after_paid_verification() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_idle_paid";
+    create_account(&store, id).await;
+    let key = store.account(id).unwrap().id().clone();
+    let server = MockServer::start().await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+    let usage = |plan: &str| json!({"plan_type":plan,"rate_limit":{"allowed":true,"primary_window":{"used_percent":0}}});
+    mount_usage(&server, usage("plus")).await;
+    service.refresh_account(&key).await.unwrap();
+    let due = SystemTime::from(store.account(id).unwrap().health().unwrap().next_check());
+    mount_usage(&server, usage("free")).await;
+    assert_eq!(
+        service
+            .synchronize_at(due - Duration::from_secs(1))
+            .await
+            .unwrap()
+            .updated,
+        0
+    );
+    assert_eq!(service.synchronize_at(due).await.unwrap().updated, 1);
+    let account = store.account(id).unwrap();
+    assert!(account.enabled());
+    assert_eq!(account.credential_state(), CredentialState::Ready);
+    assert_eq!(
+        account.health().unwrap().pause_reason(due),
+        Some(gateway_core::account::HealthIssue::PlanDowngrade)
+    );
+    assert_eq!(
+        account.status_projection(due, None).status,
+        AccountStatus::Error
+    );
+    mount_usage(&server, usage("pro")).await;
+    service.refresh_account(&key).await.unwrap();
+    assert_eq!(
+        store
+            .account(id)
+            .unwrap()
+            .status_projection(SystemTime::now(), None)
+            .status,
+        AccountStatus::Normal
+    );
+}
