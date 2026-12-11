@@ -1,6 +1,7 @@
 //! 验证账号授权回执的并发幂等、事务回滚与过期清理
 
 use chrono::SubsecRound;
+use gateway_admin::model::provider_credentials::CredentialChange;
 use gateway_admin::model::provider_credentials::{
     AuthorizationReceiptKey, PreparedCredentialRotationFacts,
 };
@@ -178,7 +179,10 @@ async fn concurrent_authorization_retries_share_one_account_write_and_one_receip
     );
     let (first, second) = (first.unwrap(), second.unwrap());
     assert_eq!(first.result, second.result);
-    assert_ne!(first.newly_committed, second.newly_committed);
+    assert!(matches!(
+        (first.change, second.change),
+        (Some(CredentialChange::Created), None) | (None, Some(CredentialChange::Created))
+    ));
     assert_eq!(first.result.credential_revision.unwrap().get(), 1);
     let counts: (i64, i64, i64) = sqlx::query_as("select (select count(*) from provider_accounts), (select count(*) from admin_audit_events where action='authorize'), (select count(*) from provider_authorization_receipts)")
         .fetch_one(&database.pool).await.unwrap();
@@ -249,7 +253,8 @@ async fn a_receipt_failure_rolls_back_accounts_audit_and_config_revision() {
             .commit_authorization(command, &context)
             .await
             .unwrap()
-            .newly_committed
+            .change
+            .is_some()
     );
     database.close().await;
 }
@@ -309,6 +314,7 @@ fn reauthorization(
                 email: Some("new@example.com".into()),
                 plan_type: Some("plus".into()),
                 preserve_profile: false,
+                preserve_catalog_etag: None,
                 preserve_credential_state: false,
                 preserve_access_token_expiry: false,
                 provider_material: ProviderDocument::new(OpaqueProviderData::new(
@@ -363,6 +369,7 @@ async fn reauthorization_keeps_disabled_account_quota_only_for_the_same_identity
             observed_at,
             state: QuotaState::allowed(observed_at),
             expected_connection: None,
+            merge_base: None,
             quota_pause: None,
             plan_type: None,
         };
@@ -404,6 +411,53 @@ async fn reauthorization_keeps_disabled_account_quota_only_for_the_same_identity
             assert_eq!(account.quota(), QuotaState::unknown());
         }
     }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn reauthorization_carries_a_verified_catalog_to_the_new_revision() {
+    let Some(database) = TestDatabase::create("reauthorize_catalog").await else {
+        return;
+    };
+    let store = admin_account_store(&database.pool);
+    let repo = PgProviderAccountRepository::new(database.pool.clone());
+    let (seed, context) = command(credential("acct_reauthorize", "verified-user"));
+    let id = store
+        .commit_authorization(seed, &context)
+        .await
+        .unwrap()
+        .result
+        .account_id;
+    let original = repo.get_account(&id).await.unwrap().unwrap();
+    let catalog = gateway_core::account::AccountCatalogObservation {
+        account_id: id.clone(),
+        revision: original.revision(),
+        plan: original.plan_type().map(str::to_owned),
+        etag: Some("registration".into()),
+        observed_at: SystemTime::UNIX_EPOCH,
+    };
+    assert!(
+        repo.save_account_catalog(&catalog, b"models")
+            .await
+            .unwrap()
+    );
+    let mut authorization = reauthorization(&id, &context, "verified-flow", None);
+    let AuthorizationCredentialCommit::Reauthorize(facts) = &mut authorization.credential else {
+        unreachable!()
+    };
+    facts.preserve_catalog_etag = catalog.etag.clone();
+    facts.preserve_profile = true;
+    store
+        .commit_authorization(authorization, &context)
+        .await
+        .unwrap();
+    let catalogs = repo
+        .load_account_catalogs(original.provider())
+        .await
+        .unwrap();
+    assert_eq!(catalogs[0].accounts[0].revision.get(), 2);
+    assert_eq!(catalogs[0].accounts[0].observed_at, catalog.observed_at);
+    assert_eq!(catalogs[0].document.as_ref(), b"models");
     database.close().await;
 }
 
@@ -471,7 +525,7 @@ async fn reauthorization_replay_keeps_the_committed_revision_and_later_profile_e
         .commit_authorization(command.clone(), &context)
         .await
         .unwrap();
-    assert!(!replayed.newly_committed);
+    assert!(replayed.change.is_none());
     assert_eq!(replayed.result, committed.result);
     let account: (String, i64) =
         sqlx::query_as("select name, credential_revision from provider_accounts where id=$1")

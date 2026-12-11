@@ -1663,6 +1663,15 @@ pub(super) fn context_with_middleware(
     plan: Arc<dyn MiddlewarePlan>,
     fast_mode: FastMode,
 ) -> AttemptContext {
+    context_with_middleware_and_profile(request_id, plan, fast_mode, None)
+}
+
+fn context_with_middleware_and_profile(
+    request_id: &str,
+    plan: Arc<dyn MiddlewarePlan>,
+    fast_mode: FastMode,
+    profile: Option<OpaqueProviderData>,
+) -> AttemptContext {
     let plan = FrozenMiddlewarePlan::new(
         plan,
         ExtensionSetReference::new(
@@ -1675,6 +1684,7 @@ pub(super) fn context_with_middleware(
             ModelRequestId::new(request_id).expect("request id"),
             ClientApiKeyId::new("key_openai_contract").expect("client key id"),
         )
+        .with_request_profile(profile)
         .with_middleware(
             Some(plan),
             Arc::from([]),
@@ -3918,6 +3928,7 @@ async fn capacity_selection_error_preserves_classification_and_retry_after() {
                     recent_requests: 0,
                     last_started_at: None,
                     quota_reset_at: None,
+                    daily_used_percent: None,
                     quota_reset_windows: None,
                     quota_remaining_rank: None,
                     cooldown: None,
@@ -6577,7 +6588,7 @@ async fn installation_seed_scopes_http_identity_and_cache_by_key_and_account() {
             let id = body["client_metadata"]["x-codex-installation-id"]
                 .as_str()
                 .unwrap();
-            assert!(!request.headers.contains_key("x-codex-installation-id"));
+            assert_eq!(request.headers["x-codex-installation-id"], id);
             assert!(uuid::Uuid::parse_str(id).is_ok());
             assert_ne!(id, KEY_INSTALLATION_SEED);
             assert_ne!(id, other_seed);
@@ -6609,7 +6620,7 @@ async fn installation_seed_scopes_http_identity_and_cache_by_key_and_account() {
 }
 
 #[tokio::test]
-async fn http_account_scoping_keeps_installation_in_metadata() {
+async fn http_account_scoping_matches_installation_header_and_metadata() {
     for owner in ["acct_scope_same", "acct_scope_old"] {
         let raw = r#"{"installation_id":"client-installation","future":true}"#;
         let request = capture_scoped_http_request(
@@ -6650,7 +6661,10 @@ async fn http_account_scoping_keeps_installation_in_metadata() {
         assert_ne!(installation_id, "client-installation");
         assert!(uuid::Uuid::parse_str(installation_id).is_ok());
         assert_eq!(body["installation_id"], installation_id);
-        assert!(captured_header_values(&request, "x-codex-installation-id").is_empty());
+        assert_eq!(
+            captured_header_values(&request, "x-codex-installation-id"),
+            [installation_id.as_bytes()]
+        );
         let headers = captured_header_values(&request, "x-codex-turn-metadata");
         assert_eq!(headers.len(), 1);
         for encoded in [
@@ -6668,7 +6682,7 @@ async fn http_account_scoping_keeps_installation_in_metadata() {
 }
 
 #[tokio::test]
-async fn websocket_account_scoping_keeps_installation_in_metadata() {
+async fn websocket_account_scoping_matches_installation_header_and_metadata() {
     for owner in ["acct_scope_same", "acct_scope_old"] {
         let raw = r#"{"installation_id":"client-installation","future":true}"#;
         let store = Arc::new(MemoryAccountStore::default());
@@ -6758,7 +6772,7 @@ async fn websocket_account_scoping_keeps_installation_in_metadata() {
         assert_ne!(installation_id, KEY_INSTALLATION_SEED);
         assert!(uuid::Uuid::parse_str(installation_id).is_ok());
         assert_eq!(body["installation_id"], installation_id);
-        assert!(!header.contains_key("x-codex-installation-id"));
+        assert_eq!(header["x-codex-installation-id"], installation_id);
         for encoded in [
             header["x-codex-turn-metadata"]
                 .to_str()
@@ -6830,7 +6844,10 @@ async fn same_account_scope_preserves_future_protocol_shapes() {
         body.pointer("/client_metadata/x-codex-installation-id")
     );
     assert!(body.pointer("/client_metadata/installation_id").is_none());
-    assert!(!request.headers.contains_key("x-codex-installation-id"));
+    assert_eq!(
+        request.headers["x-codex-installation-id"],
+        body["installation_id"].as_str().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -7774,6 +7791,7 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -9033,6 +9051,7 @@ async fn official_usage_limit_failure_persists_fact_without_fabricating_usage() 
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -10775,6 +10794,7 @@ async fn quota_limited_account_diagnostic_uses_upstream() {
     let observed_at = SystemTime::now();
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,

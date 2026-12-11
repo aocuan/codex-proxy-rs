@@ -39,6 +39,7 @@ pub(super) fn prepared_create(
         credential,
     } = prepared;
     Ok(PreparedCredentialCreate {
+        preserve_catalog_etag: None,
         model_access,
         outbound_proxy: account.outbound_proxy().cloned(),
         account_id: account.id().clone(),
@@ -69,6 +70,7 @@ pub(super) fn prepared_rotation(
         expected_revision,
         profile: credential_profile,
         preserve_profile,
+        preserve_catalog_etag,
         preserve_access_token_expiry,
         credential,
         has_refresh_token,
@@ -91,6 +93,7 @@ pub(super) fn prepared_rotation(
             email: profile.email,
             plan_type: profile.plan_type,
             preserve_profile,
+            preserve_catalog_etag,
             preserve_credential_state: false,
             preserve_access_token_expiry,
             provider_material: ProviderDocument::new(OpaqueProviderData::new(

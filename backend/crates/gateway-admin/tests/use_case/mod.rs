@@ -55,11 +55,11 @@ use gateway_admin::{
         },
         provider_credentials::{
             AuthorizationCommit, AuthorizationStarted, CompleteAuthorization, CredentialDetails,
-            CredentialImportCommit, CredentialImportResult, CredentialMutationResult,
-            CredentialRotationCommit, PrepareCredentialImport, PrepareCredentialRefresh,
-            PrepareCredentialRotation, PreparedAuthorizationCommit, PreparedCredentialImport,
-            PreparedCredentialRotation, ProviderExport, ProviderExportCredentialInput,
-            ProviderModels, ProviderQuota,
+            CredentialExportScope, CredentialImportCommit, CredentialImportResult,
+            CredentialMutationResult, CredentialRotationCommit, PrepareCredentialImport,
+            PrepareCredentialRefresh, PrepareCredentialRotation, PreparedAuthorizationCommit,
+            PreparedCredentialImport, PreparedCredentialRotation, ProviderExport,
+            ProviderExportCredentialInput, ProviderModels, ProviderQuota,
         },
         settings::{AdminApiKey, AdminApiKeyMutation, ReplaceRuntimeSettings, RuntimeSettings},
         system::{SystemOperationAccepted, SystemUpdateDetail, SystemUpdateStatus, SystemVersion},
@@ -285,6 +285,7 @@ impl AdminHarness {
                     self.accounts,
                     self.account_runtime,
                     self.account_groups,
+                    Arc::new(UnavailableStore),
                     self.proxies,
                 ),
                 self.auth,
@@ -584,10 +585,17 @@ impl AccountStore for UnavailableStore {
         Err(unavailable("credential"))
     }
 
+    async fn credential_export_scopes(
+        &self,
+        _: &[ProviderAccountId],
+    ) -> AdminStoreResult<BTreeMap<String, CredentialExportScope>> {
+        Err(unavailable("credential export"))
+    }
+
     async fn load_credentials_for_export(
         &self,
         _: &ProviderKind,
-        _: &[ProviderAccountId],
+        _: &[(ProviderAccountId, String)],
     ) -> AdminStoreResult<Vec<ProviderExportCredentialInput>> {
         Err(unavailable("credential export"))
     }
@@ -1018,6 +1026,7 @@ impl SettingsStore for UnavailableStore {
 
 struct UnavailableProvider {
     pricing_bands: &'static [&'static str],
+    pricing_policy: gateway_admin::ports::pricing::PricingSourcePolicy,
     pricing_references: std::collections::BTreeMap<String, (String, String)>,
     peer_enabled: bool,
     kind: ProviderKind,
@@ -1031,7 +1040,7 @@ impl gateway_admin::ports::pricing::PricingSource for UnavailablePricingSource {
     async fn fetch(
         &self,
         _: &gateway_admin::ports::pricing::PricingSourceScope,
-    ) -> Result<gateway_admin::model::pricing::PricingSyncPreview, gateway_admin::model::AdminError>
+    ) -> Result<gateway_admin::ports::pricing::ExternalPrices, gateway_admin::model::AdminError>
     {
         Err(gateway_admin::model::AdminError::internal(
             "pricing source unavailable",
@@ -1044,6 +1053,7 @@ impl UnavailableProvider {
         Self {
             kind: ProviderKind::new(kind).expect("provider kind"),
             peer_enabled: false,
+            pricing_policy: Default::default(),
             pricing_references: Default::default(),
             pricing_bands: &["standard"],
             dashboard_profile: None,
@@ -1065,7 +1075,7 @@ impl ProviderAdmin for UnavailableProvider {
     fn pricing_source(&self) -> gateway_admin::ports::pricing::PricingCatalogSource {
         use gateway_admin::ports::pricing::PricingCatalogSource;
         if self.pricing_references.is_empty() {
-            return PricingCatalogSource::Direct;
+            return PricingCatalogSource::Direct(self.pricing_policy);
         }
         PricingCatalogSource::References(
             self.pricing_references
@@ -1076,6 +1086,7 @@ impl ProviderAdmin for UnavailableProvider {
                         gateway_admin::ports::pricing::PricingSourceModel {
                             provider: provider.clone(),
                             model: source.clone(),
+                            policy: self.pricing_policy,
                         },
                     )
                 })
@@ -1194,6 +1205,7 @@ impl ProviderAdmin for UnavailableProvider {
 pub(super) fn dashboard_profile_provider() -> Arc<dyn ProviderAdmin> {
     Arc::new(UnavailableProvider {
         pricing_bands: &["standard"],
+        pricing_policy: Default::default(),
         pricing_references: Default::default(),
         peer_enabled: false,
         kind: ProviderKind::new("openai").expect("provider kind"),
@@ -1240,6 +1252,7 @@ pub(super) fn calculated_billing_provider() -> Arc<dyn ProviderAdmin> {
     };
     Arc::new(UnavailableProvider {
         pricing_bands: &["standard"],
+        pricing_policy: Default::default(),
         pricing_references: Default::default(),
         peer_enabled: false,
         kind: ProviderKind::new("openai").expect("provider kind"),
@@ -1385,5 +1398,22 @@ impl gateway_admin::ports::reset_credit_automation::ResetCreditAutomationStore
         _: Option<&gateway_admin::model::MutationContext>,
     ) -> AdminStoreResult<u64> {
         Err(unavailable("reset-credit automation"))
+    }
+}
+
+#[async_trait::async_trait]
+impl gateway_admin::ports::account_schedules::AccountScheduleStore for UnavailableStore {
+    async fn query(
+        &self,
+        _: &gateway_admin::model::account_schedules::ScheduleQuery,
+    ) -> AdminStoreResult<gateway_admin::model::account_schedules::ScheduleList> {
+        unreachable!()
+    }
+    async fn save(
+        &self,
+        _: gateway_admin::model::account_schedules::ScheduleChange,
+        _: &gateway_admin::model::MutationContext,
+    ) -> AdminStoreResult<gateway_admin::model::Revision> {
+        unreachable!()
     }
 }

@@ -648,6 +648,7 @@ async fn account_quota_refresh_time_uses_server_clock_and_deployment_timezone() 
             ),
         ] {
             *fixture.provider_quota.lock().unwrap() = Some(ProviderQuota {
+                daily_used_percent: None,
                 paused_windows: Vec::new(),
                 upstream: None,
                 plan_type: None,
@@ -755,6 +756,11 @@ async fn account_usage_preserves_periods_cache_counts_and_missing_values() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     let now = Utc::now();
+    let reset_at = now + chrono::TimeDelta::days(6);
+    let reset_display = gateway_core::time::DeploymentTimeZone::default()
+        .local(reset_at)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let facts = AccountStatusFacts {
         quota_paused: false,
         enabled: true,
@@ -842,7 +848,7 @@ async fn account_usage_preserves_periods_cache_counts_and_missing_values() {
                     local_usage_attribution: QuotaLocalUsageAttribution::Unavailable,
                     window_seconds: Some(604_800),
                     used_percent: Some(25.0),
-                    reset_at: Some(now + chrono::TimeDelta::days(6)),
+                    reset_at: Some(reset_at),
                     limit_reached: false,
                     local_usage: None,
                     provider_data: None,
@@ -880,6 +886,9 @@ async fn account_usage_preserves_periods_cache_counts_and_missing_values() {
             let window = &value["data"]["items"][0]["quota"]["windows"][0];
             assert!(window["localUsage"].is_null());
             assert_eq!(window["usedPercent"], 25.0);
+            let raw = window["resetAt"].as_str().unwrap();
+            assert_eq!(chrono::DateTime::parse_from_rfc3339(raw).unwrap(), reset_at);
+            assert_eq!(window["resetAtDisplay"], reset_display);
         }
         assert_eq!(usage["cachedInputTokens"], serde_json::json!(read));
         assert_eq!(usage["cacheWriteInputTokens"], serde_json::json!(write));

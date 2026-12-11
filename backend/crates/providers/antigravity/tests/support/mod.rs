@@ -55,6 +55,7 @@ pub(crate) struct MemoryPorts {
             ),
         >,
     >,
+    pub(crate) background_refresh: std::sync::atomic::AtomicBool,
     pub(crate) reject_next_claim: std::sync::atomic::AtomicBool,
     pub(crate) claims: AtomicUsize,
     pub(crate) scheduling_reads: AtomicUsize,
@@ -150,6 +151,24 @@ pub(crate) struct Fixture {
     pub(crate) quota: Arc<crate::credential::quota::QuotaService>,
 }
 
+impl MemoryPorts {
+    pub(crate) fn ports(self: &Arc<Self>) -> ProviderStorePorts {
+        ProviderStorePorts::new(
+            self.clone(),
+            self.clone(),
+            self.clone(),
+            self.clone(),
+            self.clone(),
+            profile::cache(),
+            self.clone(),
+            self.clone(),
+            self.clone(),
+            self.clone(),
+            self.clone(),
+        )
+    }
+}
+
 impl Fixture {
     pub(crate) fn new(origin: &str) -> Self {
         Self::with_accounts(origin, &["fixture"])
@@ -223,6 +242,7 @@ impl Fixture {
             .collect();
         let store = Arc::new(MemoryPorts {
             bindings: Mutex::new(BTreeMap::new()),
+            background_refresh: true.into(),
             reject_next_claim: Default::default(),
             claims: AtomicUsize::new(0),
             scheduling_reads: AtomicUsize::new(0),
@@ -234,22 +254,9 @@ impl Fixture {
             cooldowns: Mutex::new(Vec::new()),
             expired: Default::default(),
         });
-        let ports = ProviderStorePorts::new(
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            store.clone(),
-        );
-        let release = Arc::new(
-            ReleaseService::new(crate::support::profile::cache(), std::env::temp_dir()).unwrap(),
-        );
+        let ports = store.ports();
+        let release =
+            Arc::new(ReleaseService::new(ports.artifact_profiles(), std::env::temp_dir()).unwrap());
         let credentials = Arc::new(CredentialService::new(
             kind.clone(),
             &ports,
@@ -308,6 +315,10 @@ fn primary_scope() -> Arc<FrozenAccountScope> {
 }
 
 pub(crate) fn request(stream: bool) -> ProviderRequest {
+    model_request(stream, "fixture-model")
+}
+
+pub(crate) fn model_request(stream: bool, model_id: &str) -> ProviderRequest {
     let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(
             GENAI_PROTOCOL,
@@ -322,7 +333,7 @@ pub(crate) fn request(stream: bool) -> ProviderRequest {
     let kind = ProviderKind::new("antigravity").unwrap();
     let model = ProviderModel::new(
         kind.clone(),
-        UpstreamModelId::new("fixture-model").unwrap(),
+        UpstreamModelId::new(model_id).unwrap(),
         ModelCapabilities::new(BTreeSet::from([operation.kind()]), None)
             .with_upstream_feature_validation(),
     );
@@ -336,7 +347,7 @@ pub(crate) fn request(stream: bool) -> ProviderRequest {
     .unwrap();
     let plan = snapshot
         .plan(
-            &PublicModelId::new("fixture-model").unwrap(),
+            &PublicModelId::new(model_id).unwrap(),
             &operation,
             primary_scope(),
             &RoutingContext::default(),

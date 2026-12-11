@@ -67,6 +67,7 @@ pub(super) fn account_view(
     time: crate::time::TimePresenter,
 ) -> AccountView {
     let AccountDirectoryItem {
+        schedule_duty,
         model_cooldowns,
         platform_icon,
         account,
@@ -124,6 +125,7 @@ pub(super) fn account_view(
         })
         .collect();
     AccountView {
+        schedule_duty,
         platform_icon,
         quota_settings: account.quota_settings,
         auto_use_quota_credits: account.auto_use_quota_credits,
@@ -357,6 +359,7 @@ pub(crate) fn quota_window_view(
         local_usage: local_usage
             .as_ref()
             .map(|value| quota_local_usage(value, time)),
+        reset_at: reset_at.map(|value| time.rfc3339(&value)),
         reset_at_display: reset_at.map_or_else(|| "—".to_owned(), |value| time.datetime(&value)),
     }
 }

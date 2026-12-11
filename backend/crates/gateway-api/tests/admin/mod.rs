@@ -48,11 +48,11 @@ use gateway_admin::{
         },
         provider_credentials::{
             AuthorizationCommit, AuthorizationStarted, CompleteAuthorization, CredentialDetails,
-            CredentialImportCommit, CredentialImportResult, CredentialMutationResult,
-            CredentialRotationCommit, PrepareCredentialImport, PrepareCredentialRefresh,
-            PrepareCredentialRotation, PreparedAuthorizationCommit, PreparedCredentialImport,
-            PreparedCredentialRotation, ProviderExport, ProviderExportCredentialInput,
-            ProviderModels, ProviderQuota,
+            CredentialExportScope, CredentialImportCommit, CredentialImportResult,
+            CredentialMutationResult, CredentialRotationCommit, PrepareCredentialImport,
+            PrepareCredentialRefresh, PrepareCredentialRotation, PreparedAuthorizationCommit,
+            PreparedCredentialImport, PreparedCredentialRotation, ProviderExport,
+            ProviderExportCredentialInput, ProviderModels, ProviderQuota,
         },
         settings::{
             AdminApiKey, AdminApiKeyMutation, ModelMappings, ReplaceRuntimeSettings,
@@ -189,6 +189,7 @@ impl AdminTestFixture {
                 unused.clone(),
                 unused.clone(),
                 account_groups.clone(),
+                unused.clone(),
                 Arc::new(proxies::MemoryProxies::default()),
             ),
             auth.clone(),
@@ -538,13 +539,20 @@ impl gateway_admin::ports::pricing::PricingSource for StaticPricingSource {
     async fn fetch(
         &self,
         _: &gateway_admin::ports::pricing::PricingSourceScope,
-    ) -> Result<gateway_admin::model::pricing::PricingSyncPreview, gateway_admin::model::AdminError>
+    ) -> Result<gateway_admin::ports::pricing::ExternalPrices, gateway_admin::model::AdminError>
     {
-        Ok(gateway_admin::model::pricing::PricingSyncPreview {
-            prices: serde_json::from_value(serde_json::json!({"openai":{"gpt-5.4":{
-                "multiplierBps":10000,"bands":{"standard":{"input":"2.5","output":"15","cacheRead":"0.25","cacheWrite":"0"}}
-            }}})).expect("prices"), skipped: vec![],
-        })
+        let price = gateway_admin::ports::pricing::ExternalModelPrice {
+            standard: serde_json::from_value(serde_json::json!({
+                "input":"2.5","output":"15","cacheRead":"0.25","cacheWrite":"0"
+            }))
+            .expect("rates"),
+            long_context: None,
+            has_audio_input_price: false,
+        };
+        Ok(std::collections::BTreeMap::from([(
+            "openai".into(),
+            std::collections::BTreeMap::from([("gpt-5.4".into(), Some(price))]),
+        )]))
     }
 }
 
@@ -657,13 +665,17 @@ impl SettingsStore for MemorySettingsStore {
                 request_profiles.remove(&provider);
             }
         }
+        let mut values = command.values;
+        let mut provider_settings = std::mem::take(&mut settings.values.provider_settings);
+        provider_settings.append(&mut values.provider_settings);
+        values.provider_settings = provider_settings;
         let updated = RuntimeSettings {
             request_profiles,
             config_revision: next_revision(settings.config_revision),
             model_mappings: command.model_mappings,
             rotation_strategy: command.rotation_strategy,
             updated_at: Utc::now(),
-            values: command.values,
+            values,
         };
         *settings = updated.clone();
         Ok(updated)
@@ -1373,10 +1385,17 @@ impl AccountStore for UnusedStore {
         Err(unavailable("plugin credential"))
     }
 
+    async fn credential_export_scopes(
+        &self,
+        _: &[ProviderAccountId],
+    ) -> AdminStoreResult<BTreeMap<String, CredentialExportScope>> {
+        Err(unavailable("credential export"))
+    }
+
     async fn load_credentials_for_export(
         &self,
         _: &ProviderKind,
-        _: &[ProviderAccountId],
+        _: &[(ProviderAccountId, String)],
     ) -> AdminStoreResult<Vec<ProviderExportCredentialInput>> {
         Err(unavailable("credential export"))
     }
@@ -1767,6 +1786,23 @@ impl UnusedProvider {
 
 #[async_trait]
 impl ProviderAdmin for UnusedProvider {
+    fn plan_type_display(&self, plan_type: &str) -> Option<String> {
+        if self.kind.as_str() == "antigravity" {
+            return None;
+        }
+        Some(
+            match plan_type {
+                "free" => "Free",
+                "plus" => "Plus",
+                "pro" => "Pro",
+                "edu_pro" => "EduPro",
+                "supergrok_plus" => "SupergrokPlus",
+                other => other,
+            }
+            .to_owned(),
+        )
+    }
+
     fn account_usage_lookback(
         &self,
     ) -> gateway_admin::model::provider_credentials::AccountUsageLookback {
@@ -2015,6 +2051,7 @@ fn test_runtime_settings() -> RuntimeSettings {
         rotation_strategy: RotationStrategy::Smart,
         updated_at: Utc::now(),
         values: gateway_admin::model::settings::RuntimeSettingsValues {
+            provider_settings: Default::default(),
             openai_websocket_pool: Default::default(),
             openai_request_settings: Default::default(),
             codex_privacy_policy: Default::default(),
@@ -2129,5 +2166,22 @@ impl gateway_admin::ports::reset_credit_automation::ResetCreditAutomationStore f
         _: Option<&gateway_admin::model::MutationContext>,
     ) -> AdminStoreResult<u64> {
         Err(unavailable("reset-credit automation"))
+    }
+}
+
+#[async_trait::async_trait]
+impl gateway_admin::ports::account_schedules::AccountScheduleStore for UnusedStore {
+    async fn query(
+        &self,
+        _: &gateway_admin::model::account_schedules::ScheduleQuery,
+    ) -> AdminStoreResult<gateway_admin::model::account_schedules::ScheduleList> {
+        unreachable!()
+    }
+    async fn save(
+        &self,
+        _: gateway_admin::model::account_schedules::ScheduleChange,
+        _: &gateway_admin::model::MutationContext,
+    ) -> AdminStoreResult<gateway_admin::model::Revision> {
+        unreachable!()
     }
 }

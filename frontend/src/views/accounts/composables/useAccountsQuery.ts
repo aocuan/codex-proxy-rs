@@ -128,10 +128,14 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     computed(() => Math.max(1, Number(refreshInterval.value)) * 1000),
     { immediate: false },
   )
-  watch([visibility, refreshInterval], ([visible, interval]) => {
+  watch([visibility, refreshInterval], ([visible, interval], [previousVisibility]) => {
     poll.pause()
-    if (visible === 'visible' && interval !== '0')
+    if (visible === 'visible' && interval !== '0') {
+      // 排班状态随列表轮询，页面重新可见时立即校准
+      if (previousVisibility === 'hidden' && query.items.value.some(account => account.scheduleDuty))
+        void refreshAccounts(true)
       poll.resume()
+    }
   }, { immediate: true })
 
   watch(searchQuery, (_value, _previous, onCleanup) => {
