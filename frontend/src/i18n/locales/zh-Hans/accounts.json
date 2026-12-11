@@ -836,6 +836,8 @@
       "importFilesMustBeJsonObjects": "导入文件必须是 JSON 对象"
     },
     "evaluationActions": {
+      "recheck": "立即复测",
+      "preference": "账号优选",
       "ticketHistory": "测票历史",
       "refreshList": "刷新账号列表",
       "refreshEvery": "{seconds} 秒刷新",

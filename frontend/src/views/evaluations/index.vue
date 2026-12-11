@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { EvaluationItem, EvaluationPlan, EvaluationRun } from '@/api'
 import { ZButton, ZCard, ZConfirmDialog, ZPageHeader, ZSegmented, ZTable, ZTag } from '@codex-proxy/ui'
-import { CalendarClock, Columns2, Plus, RefreshCw, Settings2 } from '@lucide/vue'
+import { CalendarClock, Columns2, ListChecks, Plus, RefreshCw, Settings2 } from '@lucide/vue'
 import { onMounted, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { retryEvaluationJudgment } from '@/api'
@@ -125,6 +125,9 @@ async function confirmDelete() {
           <ZSegmented v-model="tab" :options="[{ label: '测评历史', value: 'history' }, { label: '定时计划', value: 'plans' }]" aria-label="测评视图" />
           <div class="ml-auto flex flex-wrap justify-end gap-2">
             <ZButton @click="showPreference = true">
+              <template #icon>
+                <ListChecks class="size-4" aria-hidden="true" />
+              </template>
               账号优选
             </ZButton>
             <ZButton v-if="entries.length" :loading="loadingComparison" @click="showComparison = true">

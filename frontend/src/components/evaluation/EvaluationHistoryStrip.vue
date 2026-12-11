@@ -68,8 +68,15 @@ function activate(item: EvaluationHistoryItem, event: Event) {
 <template>
   <div v-if="latest || !error" class="min-w-0" :aria-busy="loading">
     <div class="flex min-h-4 items-center justify-end gap-1 text-z-xs">
-      <span v-if="latest" class="mr-auto min-w-0 truncate text-z-text-tertiary" :title="condition">{{ condition }}</span>
-      <span v-if="monitoring" class="shrink-0 whitespace-nowrap" :class="monitorClass" :title="monitoring.freshness === 'environment_changed' ? '账号环境或正式方案已变化，需要重新检测' : undefined">{{ monitorAttempt ? '上次' : '' }}{{ monitorLabel }}</span>
+      <ZPopover v-if="latest" class="mr-auto min-w-0" trigger="hover" placement="top" role="tooltip">
+        <template #reference>
+          <span class="block min-w-0 truncate text-z-text-tertiary">{{ condition }}</span>
+        </template>
+        <div class="max-w-72 px-3 py-2 text-z-xs wrap-anywhere">
+          {{ condition }}
+        </div>
+      </ZPopover>
+      <span v-if="monitoring" class="shrink-0 whitespace-nowrap" :class="monitorClass">{{ monitorAttempt ? '上次' : '' }}{{ monitorLabel }}</span>
       <span v-else-if="current" :class="historyResult(current).text">
         {{ pending && current.id !== pending.id ? '上次 ' : '' }}{{ historyResult(current).label }}
       </span>
@@ -96,7 +103,7 @@ function activate(item: EvaluationHistoryItem, event: Event) {
       </template>
       <div v-if="active" class="max-w-72 p-3 text-z-xs">
         <div class="font-emphasis">
-          第 {{ points.findIndex(point => point.id === active?.id) + 1 }} 次 · {{ active.name }}{{ historyResult(active).label }}
+          第 {{ points.findIndex(point => point.id === active?.id) + 1 }} 次 · {{ active.name }} · {{ historyResult(active).label }}
         </div>
         <div class="mt-1 text-z-text-secondary">
           {{ active.model }} · {{ active.reasoningEffort ?? '跟随账号配置' }}
@@ -115,11 +122,18 @@ function activate(item: EvaluationHistoryItem, event: Event) {
         </div>
       </div>
     </ZPopover>
-    <div v-if="monitoring?.signalAtDisplay" class="flex justify-end text-z-xs text-z-text-tertiary" :title="monitoring.expiresAtDisplay ? `有效至 ${monitoring.expiresAtDisplay}` : undefined">
-      {{ monitoring.signalAtDisplay }}
+    <div v-if="monitoring?.signalAtDisplay" class="flex justify-end text-z-xs text-z-text-tertiary">
+      <ZPopover trigger="hover" placement="top" role="tooltip" :disabled="!monitoring.expiresAtDisplay">
+        <template #reference>
+          <span>{{ monitoring.signalAtDisplay }}</span>
+        </template>
+        <div class="px-3 py-2 text-z-xs">
+          有效至 {{ monitoring.expiresAtDisplay }}
+        </div>
+      </ZPopover>
     </div>
     <div v-else-if="current && !historyPending(current)" class="flex min-w-0 justify-end gap-1 text-z-xs text-z-text-tertiary">
-      <span class="truncate" :title="current.testedAtDisplay">{{ current.testedAtDisplay }}</span>
+      <span class="truncate">{{ current.testedAtDisplay }}</span>
       <span v-if="current.durationMs !== null" class="shrink-0">· {{ durationText(current.durationMs) }}</span>
     </div>
     <ZButton v-if="error" variant="text" size="small" class="p-0!" @click="emit('retry')">

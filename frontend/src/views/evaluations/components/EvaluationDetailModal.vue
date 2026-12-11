@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import type { EvaluationDetail, EvaluationItem, EvaluationRun } from '@/api'
 import { ZButton, ZDialog, ZEmpty, ZTable, ZTag } from '@codex-proxy/ui'
+import { RefreshCw, Square } from '@lucide/vue'
+import EvaluationAccountName from '@/components/evaluation/EvaluationAccountName.vue'
 import { turnStateLabels } from '@/components/evaluation/presenter'
 import { durationText, itemColumns, kindLabels, runStatus, statusLabels, verdictLabels } from '../presenter'
 
@@ -42,9 +44,15 @@ const preferenceLabels = {
         <span class="text-z-sm text-z-text-secondary">{{ detail.run.createdAtDisplay }}</span>
         <div class="ml-auto flex gap-2">
           <ZButton size="small" @click="emit('refresh')">
+            <template #icon>
+              <RefreshCw class="size-3.5" aria-hidden="true" />
+            </template>
             刷新
           </ZButton>
           <ZButton v-if="detail.run.activeItems" size="small" type="danger" :loading="stopping" :disabled="detail.run.stopRequested" @click="emit('stop', detail.run)">
+            <template #icon>
+              <Square class="size-3.5" aria-hidden="true" />
+            </template>
             停止测评
           </ZButton>
         </div>
@@ -54,8 +62,8 @@ const preferenceLabels = {
       </p>
       <ZTable :columns="itemColumns" :data="detail.items" row-key="id" empty-text="任务记录已清理">
         <template #account="{ row }">
-          <div class="truncate" :title="row.accountId">
-            {{ accountName(row.accountId) }}
+          <div class="truncate">
+            <EvaluationAccountName :account-id="row.accountId" :name="accountName(row.accountId)" />
           </div>
           <span class="text-z-xs text-z-text-tertiary">第 {{ row.repetition }} 次</span>
         </template>
@@ -63,14 +71,14 @@ const preferenceLabels = {
           <ZTag :type="row.status === 'failed' ? 'danger' : row.status === 'running' ? 'info' : 'default'">
             {{ statusLabels[row.status] }}
           </ZTag>
-          <span v-if="row.message" class="mt-1 block truncate text-z-xs text-z-text-tertiary" :title="row.message">{{ row.message }}</span>
+          <span v-if="row.message" class="mt-1 block text-z-xs wrap-anywhere text-z-text-tertiary">{{ row.message }}</span>
         </template>
         <template #verdict="{ row }">
           <ZTag :type="row.verdict === 'correct' ? 'success' : row.verdict === 'wrong' ? 'danger' : 'default'">
             {{ row.observation.turnState ? turnStateLabels[row.observation.turnState.outcome] : row.judgment?.status === 'queued' ? '等待判题' : row.judgment?.status === 'running' ? '正在判题' : verdictLabels[row.verdict] }}
           </ZTag>
           <span v-if="row.judgment" class="mt-1 block text-z-xs text-z-text-tertiary">AI 评审</span>
-          <span v-if="row.observation.accountPreference" class="mt-1 block text-z-xs text-z-text-secondary" :title="row.observation.accountPreference.reason ?? undefined">{{ groupName(row.observation.accountPreference.groupId) }} · {{ preferenceLabels[row.observation.accountPreference.status] }}<template v-if="row.observation.accountPreference.fallbackGroupId && row.observation.accountPreference.status === 'removed'"> → {{ groupName(row.observation.accountPreference.fallbackGroupId) }}</template>{{ row.observation.accountPreference.reason ? `（${row.observation.accountPreference.reason}）` : '' }}</span>
+          <span v-if="row.observation.accountPreference" class="mt-1 block text-z-xs wrap-anywhere text-z-text-secondary">{{ groupName(row.observation.accountPreference.groupId) }} · {{ preferenceLabels[row.observation.accountPreference.status] }}<template v-if="row.observation.accountPreference.fallbackGroupId && row.observation.accountPreference.status === 'removed'"> → {{ groupName(row.observation.accountPreference.fallbackGroupId) }}</template>{{ row.observation.accountPreference.reason ? `（${row.observation.accountPreference.reason}）` : '' }}</span>
         </template>
         <template #duration="{ row }">
           {{ durationText(row.durationMs) }}
@@ -102,7 +110,7 @@ const preferenceLabels = {
             推理强度 {{ detail.run.parameters.reasoningEffort ?? '跟随账号配置' }} · 超时 {{ detail.run.parameters.timeoutSeconds }} 秒
           </span>
         </div>
-        <pre class="mt-3 mb-0 max-h-64 overflow-auto rounded-cp bg-z-fill-quaternary p-3 font-sans whitespace-pre-wrap wrap-anywhere">{{ detail.run.profile.prompt }}</pre>
+        <pre class="mt-3 mb-0 max-h-64 overflow-auto rounded-z bg-z-fill-quaternary p-3 font-sans whitespace-pre-wrap wrap-anywhere">{{ detail.run.profile.prompt }}</pre>
       </section>
     </template>
   </ZDialog>

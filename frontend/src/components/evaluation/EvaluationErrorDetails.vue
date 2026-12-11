@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { OperationsError } from '@/api'
 import { ZButton } from '@codex-proxy/ui'
+import { Copy, RefreshCw } from '@lucide/vue'
 import { computed, shallowRef, watch } from 'vue'
 import { getOperationsErrors } from '@/api'
 import { useCopyText } from '@/composables/useCopyText'
@@ -78,13 +79,16 @@ watch([
 </script>
 
 <template>
-  <section class="mb-5 rounded-cp bg-z-fill-quaternary p-4" :aria-label="title">
+  <section class="mb-5 rounded-z bg-z-fill-quaternary p-4" :aria-label="title">
     <div class="flex flex-wrap items-center gap-2">
       <h3 class="m-0 text-z-sm font-emphasis">
         {{ title }}
       </h3>
       <span v-if="metadata" class="text-z-xs text-z-text-secondary wrap-anywhere">{{ metadata }}</span>
       <ZButton class="ml-auto" size="small" variant="text" :disabled="loading" @click="copyText(errorText, { successText: '错误信息已复制' })">
+        <template #icon>
+          <Copy class="size-3.5" aria-hidden="true" />
+        </template>
         复制错误
       </ZButton>
     </div>
@@ -102,6 +106,9 @@ watch([
         原始报错读取失败：{{ error }}
       </p>
       <ZButton size="small" variant="text" @click="load">
+        <template #icon>
+          <RefreshCw class="size-3.5" aria-hidden="true" />
+        </template>
         重试
       </ZButton>
     </template>
@@ -109,6 +116,9 @@ watch([
     <div v-else-if="requestId" class="mt-3 flex flex-wrap items-center gap-2 text-z-xs text-z-text-secondary">
       <span>未找到原始报错，可能尚未写入、未记录或已清理</span>
       <ZButton size="small" variant="text" @click="load">
+        <template #icon>
+          <RefreshCw class="size-3.5" aria-hidden="true" />
+        </template>
         重新读取
       </ZButton>
     </div>

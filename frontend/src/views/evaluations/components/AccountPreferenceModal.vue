@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { EvaluationConfig, EvaluationSettings } from '@/api'
 import { ZButton, ZCheckbox, ZDialog, ZForm, ZFormItem, ZInput, ZInputNumber, ZSelect } from '@codex-proxy/ui'
+import { ChevronDown, ChevronUp } from '@lucide/vue'
 import { computed, shallowRef, watch } from 'vue'
 import { createAccountGroup, getEvaluationConfig, getEvaluationPlans, getEvaluationSettings } from '@/api'
 import { useAsyncAction } from '@/composables/useAsyncAction'
@@ -205,6 +206,9 @@ watch(open, (value) => {
       <div class="flex flex-wrap items-center justify-between gap-2 text-z-sm text-z-text-secondary">
         <span>{{ parameters.model || '待设置模型' }} · 每 {{ intervalMinutes }} 分钟</span>
         <ZButton size="small" variant="text" :aria-expanded="advanced" @click="advanced = !advanced">
+          <template #icon>
+            <component :is="advanced ? ChevronUp : ChevronDown" class="size-3.5" aria-hidden="true" />
+          </template>
           {{ advanced ? '收起高级设置' : '高级设置' }}
         </ZButton>
       </div>

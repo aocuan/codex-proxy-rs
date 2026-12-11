@@ -3,7 +3,7 @@ import type { Account } from '@/api'
 
 import { ZIconButton, ZMenuItem } from '@codex-proxy/ui'
 
-import { Download, KeyRound, Pencil, Power, RefreshCw, RotateCcw, Trash2, Wifi } from '@lucide/vue'
+import { Activity, Download, KeyRound, Pencil, Power, RefreshCw, RotateCcw, Trash2, Wifi } from '@lucide/vue'
 
 import { useI18n } from 'vue-i18n'
 import RowActionMenu from '@/components/RowActionMenu.vue'
@@ -56,7 +56,10 @@ const { t } = useI18n({ useScope: 'global' })
 
     <RowActionMenu :label="t('accounts.actions.moreActions')" menu-class="w-40 p-1.5">
       <ZMenuItem v-if="account.capabilities.turnStateProbe" :disabled="!monitoringAllowed || rechecking" :loading="rechecking" @click.stop="emit('recheck', account.id)">
-        立即复测
+        <template #icon>
+          <Activity class="size-3.5 text-z-text-quaternary" aria-hidden="true" />
+        </template>
+        {{ t('accounts.evaluationActions.recheck') }}
       </ZMenuItem>
       <ZMenuItem
         :loading="testing"

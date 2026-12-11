@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Account } from '@/api'
 import { useTableColumns, ZButton, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZMenuItem, ZPageHeader, ZPagination, ZPopover, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
-import { CalendarClock, Check, ChevronDown, RefreshCw } from '@lucide/vue'
+import { Activity, CalendarClock, Check, ChevronDown, FlaskConical, ListChecks, RefreshCw } from '@lucide/vue'
 import { useMediaQuery } from '@vueuse/core'
 
 import { computed, ref, shallowRef } from 'vue'
@@ -331,9 +331,15 @@ const {
         >
           <template #actions>
             <ZButton v-if="selectedIds.size" :loading="recheckAction.loading.value" :disabled="selectedIds.size > 20 || !monitoring?.plan?.settings.enabled" @click="recheck([...selectedIds])">
-              立即复测
+              <template #icon>
+                <Activity class="size-4" aria-hidden="true" />
+              </template>
+              {{ t('accounts.evaluationActions.recheck') }}
             </ZButton>
             <ZButton v-if="selectedIds.size" :disabled="selectedIds.size > 20" @click="router.push({ path: '/evaluations', query: { accounts: [...selectedIds].join(',') } })">
+              <template #icon>
+                <FlaskConical class="size-4" aria-hidden="true" />
+              </template>
               {{ selectedIds.size > 20 ? t('accounts.evaluationActions.evaluateMax') : t('accounts.evaluationActions.evaluateSelected') }}
             </ZButton>
             <div class="flex shrink-0 items-center gap-1">
@@ -402,12 +408,18 @@ const {
           <span v-if="evaluationVisible && monitoring?.plan">正式监测：{{ monitoring.plan.settings.name }} · {{ monitoring.plan.settings.parameters.model }}{{ monitoring.plan.settings.enabled ? '' : ' · 已暂停' }}</span>
           <span v-else-if="evaluationVisible">尚未选择正式监测方案</span>
           <ZButton size="small" variant="text" @click="showPreference = true">
-            账号优选
+            <template #icon>
+              <ListChecks class="size-3.5" aria-hidden="true" />
+            </template>
+            {{ t('accounts.evaluationActions.preference') }}
           </ZButton>
         </div>
         <div v-if="evaluationsError" class="mt-2 flex items-center gap-2 text-z-xs text-z-error-text" role="alert">
           <span>数据刷新失败，显示上次快照</span>
           <ZButton size="small" variant="text" :disabled="refreshing" @click="refreshAccounts()">
+            <template #icon>
+              <RefreshCw class="size-3.5" aria-hidden="true" />
+            </template>
             重试刷新
           </ZButton>
         </div>

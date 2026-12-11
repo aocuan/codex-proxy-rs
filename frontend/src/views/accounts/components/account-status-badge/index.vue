@@ -155,17 +155,24 @@ const presentation = computed(() =>
           </ZScrollbar>
         </div>
 
-        <div v-if="health?.planChanges.length" class="grid gap-1.5">
-          <span class="text-z-xs font-emphasis text-z-text-tertiary">{{ t('accounts.health.changes') }}</span>
-          <ZScrollbar max-height="100px">
-            <ul class="m-0 grid list-none gap-1 p-0">
-              <li v-for="(change, index) in health.planChanges" :key="index" class="flex flex-wrap justify-between gap-x-2 text-z-xs">
-                <span class="wrap-anywhere">{{ change.from }} → {{ change.to }}</span>
-                <span class="text-z-text-tertiary tabular-nums">{{ change.atDisplay }}</span>
-              </li>
-            </ul>
+        <section v-if="health?.planChanges.length" class="rounded-z bg-z-fill-quaternary px-3 py-2.5">
+          <h4 class="m-0 text-z-xs leading-none font-heavy text-z-text-tertiary">
+            {{ t('accounts.health.changes') }}
+          </h4>
+          <ZScrollbar class="mt-1.5" max-height="112px">
+            <dl class="m-0 grid gap-1.5">
+              <div v-for="(change, index) in health.planChanges" :key="index" class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                <dt class="min-w-0 font-emphasis wrap-anywhere text-z-text">
+                  {{ change.from }} → {{ change.to }}
+                </dt>
+                <dd class="m-0 font-mono text-z-xs tabular-nums text-z-text-secondary">
+                  {{ change.atDisplay }}
+                </dd>
+              </div>
+            </dl>
           </ZScrollbar>
-        </div>
+        </section>
+
         <div v-if="presentation.recoveryHint" class="rounded-z bg-z-fill-quaternary px-3 py-2.5">
           <p class="m-0 text-z-xs leading-none font-heavy text-z-text-tertiary">
             {{ t('accounts.status.recommendedAction') }}

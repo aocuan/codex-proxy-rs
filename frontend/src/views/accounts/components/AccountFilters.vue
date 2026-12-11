@@ -91,7 +91,7 @@ const groupOptions = computed(() => [
         v-model="evaluationStatus"
         :options="accountEvaluationFilterOptions"
         :aria-label="t('accounts.filters.evaluationStatusLabel')"
-        :title="t('accounts.filters.evaluationStatusHelp')"
+        :aria-description="t('accounts.filters.evaluationStatusHelp')"
         class="col-span-2 w-full min-w-0 sm:col-span-1 xl:w-48 xl:shrink-0"
       />
 
@@ -115,7 +115,7 @@ const groupOptions = computed(() => [
           <div class="w-44 p-1.5">
             <ZMenuItem @click="(close(), emit('editSelected'))">
               <template #icon>
-                <Pencil class="size-3.5 text-z-link" />
+                <Pencil class="size-3.5 text-z-text-quaternary" />
               </template>
               {{ t('accounts.batchEdit.title') }}
             </ZMenuItem>
@@ -126,7 +126,7 @@ const groupOptions = computed(() => [
               @click="(close(), emit('exportSelected'))"
             >
               <template #icon>
-                <Download class="size-3.5" />
+                <Download class="size-3.5 text-z-text-quaternary" />
               </template>
               {{ t('accounts.filters.exportSelected', { count: selectedCount }) }}
             </ZMenuItem>

@@ -3,6 +3,7 @@ import type { useEvaluationCatalog } from '../composables/useEvaluationCatalog'
 import type { useEvaluationEditor } from '../composables/useEvaluationEditor'
 import type { EvaluationConfig, EvaluationDefinition, EvaluationSettings } from '@/api'
 import { ZButton, ZCheckbox, ZDialog, ZForm, ZFormItem, ZInput, ZInputNumber, ZNotification, ZSelect } from '@codex-proxy/ui'
+import { Activity, CalendarClock, ListChecks, Pencil, Play, Settings2, SlidersHorizontal } from '@lucide/vue'
 import { isEqual } from 'es-toolkit'
 import { computed, ref, shallowRef, toRaw, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -175,12 +176,7 @@ watch(ticketProbe, (probe) => {
         <ZSelect v-model="accountSelection.groupIds" :options="groups" multiple filterable :loading="loadingGroups" :disabled="saving" placeholder="选择账号分组" />
       </ZFormItem>
       <ZFormItem v-if="!automatic" label="被测账号" required>
-        <ZSelect v-model="parameters.accountIds" :options="accountOptions" :disabled="saving" multiple remote filterable :loading="loadingAccounts || checkingAccess" collapse-tags :max-collapse-tags="3" placeholder="选择要检测的账号" @query-change="catalog.searchAccounts">
-          <template #option="{ option }">
-            <span class="min-w-0 flex-1 truncate" :title="option.label">{{ option.label }}</span>
-            <span class="max-w-1/2 shrink-0 truncate text-z-xs font-normal" :class="option.disabled ? 'text-z-text-disabled' : 'text-z-text-secondary'" :title="option.description">{{ option.description }}</span>
-          </template>
-        </ZSelect>
+        <ZSelect v-model="parameters.accountIds" :options="accountOptions" :disabled="saving" multiple remote filterable :loading="loadingAccounts || checkingAccess" collapse-tags :max-collapse-tags="3" placeholder="选择要检测的账号" @query-change="catalog.searchAccounts" />
         <p v-if="ticketProbe" class="mt-2 mb-0 text-z-sm text-z-text-secondary">
           {{ t('accounts.evaluationActions.oauthOnly') }}
         </p>
@@ -195,6 +191,9 @@ watch(ticketProbe, (probe) => {
         <div class="flex items-center gap-2">
           <ZSelect v-model="preset" class="min-w-0 flex-1" :disabled="saving" :options="presetOptions" aria-label="选择测评预设" />
           <ZButton v-if="!ticketProbe" :disabled="saving || !parameters.definition" @click="editDefinition()">
+            <template #icon>
+              <Pencil class="size-4" aria-hidden="true" />
+            </template>
             编辑题目
           </ZButton>
         </div>
@@ -218,6 +217,9 @@ watch(ticketProbe, (probe) => {
       <div v-if="isPlan && ticketProbe" class="flex flex-wrap items-center gap-2 text-z-sm text-z-text-secondary">
         <span>此处创建诊断计划，账号状态与自动分组由账号优选统一管理</span>
         <ZButton size="small" variant="text" @click="open = false; emit('preference')">
+          <template #icon>
+            <ListChecks class="size-3.5" aria-hidden="true" />
+          </template>
           设置账号优选
         </ZButton>
       </div>
@@ -230,9 +232,15 @@ watch(ticketProbe, (probe) => {
         </span>
         <div class="flex gap-2">
           <ZButton size="small" :disabled="saving" @click="panel = 'execution'">
+            <template #icon>
+              <SlidersHorizontal class="size-3.5" aria-hidden="true" />
+            </template>
             运行设置
           </ZButton>
           <ZButton v-if="!ticketProbe && !parameters.clientKeyId" size="small" :disabled="saving" @click="configure">
+            <template #icon>
+              <Settings2 class="size-3.5" aria-hidden="true" />
+            </template>
             配置默认值
           </ZButton>
         </div>
@@ -282,6 +290,9 @@ watch(ticketProbe, (probe) => {
           取消
         </ZButton>
         <ZButton type="primary" :loading="saving" :disabled="!config || (!ticketProbe && !parameters.clientKeyId) || (!automatic && (!isPlan || enabled) && !selectionValid)" @click="editor.save">
+          <template #icon>
+            <component :is="isPlan ? CalendarClock : ticketProbe ? Activity : Play" class="size-4" aria-hidden="true" />
+          </template>
           {{ isPlan ? '保存计划' : ticketProbe ? '开始诊断' : '开始测评' }}
         </ZButton>
       </template>

@@ -836,6 +836,8 @@
       "importFilesMustBeJsonObjects": "Import files must be JSON objects"
     },
     "evaluationActions": {
+      "recheck": "Retest now",
+      "preference": "Account selection",
       "ticketHistory": "Ticket probe history",
       "refreshList": "Refresh account list",
       "refreshEvery": "Refresh every {seconds}s",

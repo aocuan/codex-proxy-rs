@@ -18,7 +18,7 @@ const status = computed(() => {
 </script>
 
 <template>
-  <section class="mb-5 rounded-cp bg-z-fill-quaternary p-4" aria-label="AI 判题结果">
+  <section class="mb-5 rounded-z bg-z-fill-quaternary p-4" aria-label="AI 判题结果">
     <div class="flex flex-wrap items-center gap-2">
       <span class="font-emphasis">AI 评审</span>
       <ZTag :type="judgment.verdict === 'correct' ? 'success' : judgment.verdict === 'wrong' ? 'danger' : 'default'">

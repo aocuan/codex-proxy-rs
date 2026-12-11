@@ -30,9 +30,12 @@ const sameConditions = computed(() => {
       <section v-for="entry in entries" :key="entry.item.id" class="min-w-0 rounded-z-card bg-z-fill-quaternary p-4">
         <div class="mb-3 flex items-start justify-between gap-3">
           <div class="min-w-0">
-            <h3 class="m-0 truncate text-z-base font-emphasis" :title="entry.item.accountId">
+            <h3 class="m-0 text-z-base font-emphasis wrap-anywhere">
               {{ accountName(entry.item.accountId) }}
             </h3>
+            <div v-if="accountName(entry.item.accountId) !== entry.item.accountId" class="mt-1 font-mono text-z-xs wrap-anywhere text-z-text-tertiary">
+              {{ entry.item.accountId }}
+            </div>
             <p class="mt-1 mb-0 text-z-xs text-z-text-secondary">
               {{ entry.run.parameters.model }} · {{ entry.run.parameters.reasoningEffort ?? '跟随账号配置' }} · {{ entry.run.createdAtDisplay }}
             </p>

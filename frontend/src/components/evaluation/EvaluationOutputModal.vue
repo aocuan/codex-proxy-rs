@@ -5,6 +5,7 @@ import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import { computed, shallowRef, watch } from 'vue'
 import { getEvaluationDetail, getEvaluationOutput } from '@/api'
 import { useRequestState } from '@/composables/useRequestState'
+import EvaluationAccountName from './EvaluationAccountName.vue'
 import EvaluationErrorDetails from './EvaluationErrorDetails.vue'
 import EvaluationJudgmentSummary from './EvaluationJudgmentSummary.vue'
 import EvaluationPreview from './EvaluationPreview.vue'
@@ -108,8 +109,8 @@ useIntervalFn(() => {
         <div>
           <dt class="text-z-text-tertiary">
             账号
-          </dt><dd class="m-0 break-all" :title="item.accountId">
-            {{ accountName(item.accountId) }}
+          </dt><dd class="m-0 break-all">
+            <EvaluationAccountName :account-id="item.accountId" :name="accountName(item.accountId)" />
           </dd>
         </div>
         <div>
@@ -194,7 +195,7 @@ useIntervalFn(() => {
       <p v-if="observation.turnState.diagnostic" class="m-0 text-z-error-text">
         {{ observation.turnState.diagnostic.stage === 'request' ? '请求被拒绝' : '响应中断' }} · HTTP {{ observation.turnState.diagnostic.httpStatus }}<span v-if="observation.turnState.diagnostic.errorCode"> · {{ observation.turnState.diagnostic.errorCode }}</span>
       </p>
-      <div v-for="(step, index) in observation.turnState.steps" :key="index" class="rounded-cp bg-z-fill-quaternary p-3">
+      <div v-for="(step, index) in observation.turnState.steps" :key="index" class="rounded-z bg-z-fill-quaternary p-3">
         第 {{ index + 1 }} 次 · HTTP {{ step.status }} · {{ durationText(step.durationMs) }} · 票据 {{ step.ticketLength }} 字符
         <span v-if="step.ticketFingerprint" class="ml-2 font-mono text-z-xs">{{ step.ticketFingerprint.slice(0, 8) }}</span>
         <span v-if="step.routeChanged" class="ml-2 text-z-warning-text">路由已变化</span>
@@ -213,7 +214,7 @@ useIntervalFn(() => {
     <template v-else-if="output && (output.responseText || output.artifactHtml || item?.status !== 'failed')">
       <ZSegmented v-model="tab" :options="tabs" aria-label="回答显示方式" class="mb-4" />
       <EvaluationPreview v-if="open && tab === 'preview' && output.artifactHtml" :html="output.artifactHtml" />
-      <pre v-else class="m-0 max-h-[50dvh] overflow-auto rounded-cp bg-z-fill-quaternary p-4 font-mono text-z-sm whitespace-pre-wrap wrap-anywhere">{{ output.responseText || '没有文本输出' }}</pre>
+      <pre v-else class="m-0 max-h-[50dvh] overflow-auto rounded-z bg-z-fill-quaternary p-4 font-mono text-z-sm whitespace-pre-wrap wrap-anywhere">{{ output.responseText || '没有文本输出' }}</pre>
     </template>
     <ZEmpty v-else-if="item?.status !== 'failed'" title="没有保存的回答" description="可查看上方执行状态和原因" />
   </ZDialog>
