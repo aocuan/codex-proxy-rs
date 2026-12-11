@@ -75,6 +75,7 @@ impl CodexCredentialQuotaService {
         account: &ProviderAccount,
         at: SystemTime,
         error: &CodexClientError,
+        periodic: bool,
     ) {
         // 已耗尽账号沿用额度复核退避，普通拒绝不改写既有账号事实
         if account.quota().is_exhausted() || account.quota_paused() {
@@ -86,7 +87,9 @@ impl CodexCredentialQuotaService {
             {
                 HealthSignal::QuotaConnectionFailed
             }
-            _ => HealthSignal::QuotaUnavailable,
+            // 普通手动查询被拒不改变账号状态，也不能推迟后台的自动复查
+            _ if periodic => HealthSignal::QuotaUnavailable,
+            _ => return,
         };
         self.record_health_signal(account, at, signal).await;
     }
@@ -390,7 +393,7 @@ impl CodexCredentialQuotaService {
                                 .await;
                         }
                         None => {
-                            self.record_query_failure(&account, observed_at, &error)
+                            self.record_query_failure(&account, observed_at, &error, true)
                                 .await;
                             summary.transient += 1;
                             tracing::warn!(
@@ -574,7 +577,7 @@ impl CodexCredentialQuotaService {
                             .await;
                     }
                     None => {
-                        self.record_query_failure(&account, observed_at, &error)
+                        self.record_query_failure(&account, observed_at, &error, false)
                             .await
                     }
                 }
