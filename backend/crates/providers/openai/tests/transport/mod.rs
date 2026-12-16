@@ -64,6 +64,7 @@ mod protocol;
 mod proxy_capacity;
 mod request;
 mod reset_credits;
+mod siwc;
 mod subscription;
 mod tls;
 mod usage;
@@ -162,6 +163,7 @@ pub(crate) fn request_context<'a>(
         parent_thread_id: None,
         cookie_header: None,
         installation_id: None,
+        client_api_key_id: None,
         session_id: None,
         thread_id: None,
         client_request_id: None,

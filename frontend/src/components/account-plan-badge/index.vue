@@ -11,6 +11,7 @@ const props = withDefaults(
     authenticationKind?: string
     upstream?: AccountUpstream | null
     upstreamPeer?: boolean | null
+    upstreamHint?: boolean
     planTypeDisplay: string
     count?: number
     size?: 'xs' | 'sm' | 'md'
@@ -56,9 +57,13 @@ const planPalettes = new Map([
   ['academic researchers plus', palettes.cyan],
 ])
 
-const displayText = computed(() => props.authenticationKind === 'api_key'
-  ? 'API'
-  : props.planTypeDisplay)
+const displayText = computed(() => {
+  if (props.authenticationKind === 'api_key')
+    return 'API'
+  if (props.authenticationKind === 'siwc' && !props.planType?.trim())
+    return 'Agent'
+  return props.planTypeDisplay
+})
 
 const sizes = {
   xs: { text: 'text-[10px] font-bold', singleLine: 'h-4.5 px-1.5' },
@@ -75,7 +80,8 @@ const appearanceClasses = computed(() => {
 </script>
 
 <template>
-  <AccountUpstreamBadge v-if="upstreamPeer || upstream?.discovered" :size="size" />
+  <AccountUpstreamBadge v-if="upstreamPeer || upstream?.discovered" :size="size" :show-hint="upstreamHint" />
+  <span v-else-if="!displayText" class="text-z-text-quaternary">—</span>
   <span
     v-else-if="wrap"
     class="line-clamp-3 max-w-full text-center text-balance wrap-anywhere whitespace-normal"

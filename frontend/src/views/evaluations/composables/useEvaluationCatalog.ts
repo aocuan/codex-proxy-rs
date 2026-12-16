@@ -5,7 +5,7 @@ import { computed, shallowRef } from 'vue'
 import { getAccountGroupOptions, getAccounts, getApiKeys } from '@/api'
 import { useRequestState } from '@/composables/useRequestState'
 import { formatProviderLabel } from '@/providers/catalog'
-import { accountIdentityLabel } from '@/views/accounts/utils/accountIdentity'
+import { accountIdentityLabel } from '@/utils/accountIdentity'
 
 interface EvaluationAccountOption extends SelectOption {
   turnStateProbe: boolean

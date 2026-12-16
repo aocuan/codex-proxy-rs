@@ -54,7 +54,7 @@ fn signal(in_flight: u32) -> AccountRuntimeSignals {
         recent_requests: 0,
         last_started_at: None,
         quota_reset_at: None,
-        daily_used_percent: None,
+        shift_usage: None,
         quota_reset_windows: None,
         quota_remaining_rank: None,
         cooldown: None,
@@ -64,34 +64,63 @@ fn signal(in_flight: u32) -> AccountRuntimeSignals {
 }
 
 #[tokio::test]
-async fn healthy_binding_reuses_complete_capacity_and_refreshes_selected_account() {
+async fn shared_group_keeps_siwc_affinity_until_the_account_leaves_scope() {
     let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, "acct_first", "test-first");
+    let siwc = store.seed_siwc("acct_first").await;
     create_account(&store, "acct_second", "test-second");
-    let leases = Arc::new(TestLeaseCoordinator::default());
-    let first = ProviderAccountId::new("acct_first").unwrap();
-    leases
-        .signals
-        .lock()
-        .unwrap()
-        .insert(ProviderAccountId::new("acct_second").unwrap(), signal(1));
-    let selector = selector(&store, leases.clone());
-    let attempt = attempt(BTreeSet::new());
-    let key = ProviderSessionAffinityKey::try_new("projection-capacity").unwrap();
-    drop(select(&selector, &attempt, &key, "gpt-5.4").await.unwrap());
+    let oauth = store.account("acct_second").unwrap();
+    let scope = crate::credential::grouped_scope(&[&siwc, &oauth]).requiring_groups();
+    let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
+    let key = ProviderSessionAffinityKey::try_new("siwc-group").unwrap();
+    for (scope, expected) in [
+        (scope.excluding_account(oauth.id().clone()), siwc.id()),
+        (scope.clone(), siwc.id()),
+        (scope.excluding_account(siwc.id().clone()), oauth.id()),
+    ] {
+        let attempt = projection_attempt("key_codex_contract", Arc::new(scope), account_policy());
+        let lease = select(&selector, &attempt, &key, "gpt-5.4").await.unwrap();
+        assert_eq!(lease.account_id(), expected);
+    }
+}
 
-    store.fail_provider_listing();
-    leases
-        .signals
-        .lock()
-        .unwrap()
-        .insert(first.clone(), signal(1));
-    let selected = select(&selector, &attempt, &key, "gpt-5.4").await.unwrap();
-    let capacity = selected.capacity_snapshot().unwrap();
-    assert_eq!(selected.account_id(), &first);
-    assert_eq!((capacity.used_slots(), capacity.total_slots()), (3, 4));
-    assert_eq!(store.provider_list_reads(), 1);
-    assert_eq!(store.account_reads(), 1);
+#[tokio::test]
+async fn healthy_binding_reuses_complete_capacity_and_refreshes_selected_account() {
+    for strategy in [
+        RotationStrategy::Smart,
+        RotationStrategy::QuotaResetPriority,
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_first", "test-first");
+        create_account(&store, "acct_second", "test-second");
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        let first = ProviderAccountId::new("acct_first").unwrap();
+        leases
+            .signals
+            .lock()
+            .unwrap()
+            .insert(ProviderAccountId::new("acct_second").unwrap(), signal(1));
+        let selector = selector(&store, leases.clone());
+        let attempt = attempt_with_rotation(strategy);
+        let key = ProviderSessionAffinityKey::try_new("projection-capacity").unwrap();
+        drop(select(&selector, &attempt, &key, "gpt-5.4").await.unwrap());
+
+        store.fail_provider_listing();
+        leases
+            .signals
+            .lock()
+            .unwrap()
+            .insert(first.clone(), signal(1));
+        let selected = select(&selector, &attempt, &key, "gpt-5.4").await.unwrap();
+        let capacity = selected.capacity_snapshot().unwrap();
+        assert_eq!(selected.account_id(), &first);
+        assert_eq!((capacity.used_slots(), capacity.total_slots()), (3, 4));
+        assert_eq!(store.provider_list_reads(), 1);
+        assert_eq!(store.account_reads(), 1);
+        assert_eq!(
+            store.planned_reset_reads.load(Ordering::SeqCst),
+            usize::from(strategy == RotationStrategy::QuotaResetPriority)
+        );
+    }
 }
 
 #[tokio::test]

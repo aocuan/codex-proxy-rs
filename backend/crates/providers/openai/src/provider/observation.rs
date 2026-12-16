@@ -35,6 +35,7 @@ pub(super) struct OpenAiResponseObservationState {
     requested_service_tier: Option<String>,
     upstream_service_tier: Option<String>,
     rate_limit_headers: Vec<(String, String)>,
+    quota_credits_used: bool,
     timings: ProviderResponseTimings,
     terminal: Option<OpenAiResponseTerminal>,
 }
@@ -83,6 +84,7 @@ impl OpenAiResponseObservationState {
         response: &CodexBackendStreamingResponse,
         request: &CodexResponsesRequest,
     ) -> Self {
+        let rate_limit_headers = selected_observation_headers(&response.rate_limit_headers);
         Self {
             transport: response.transport,
             diagnostics: response.diagnostics.clone(),
@@ -93,7 +95,8 @@ impl OpenAiResponseObservationState {
             stream: request.stream(),
             requested_service_tier: normalize_service_tier(request.service_tier()),
             upstream_service_tier: None,
-            rate_limit_headers: selected_observation_headers(&response.rate_limit_headers),
+            quota_credits_used: headers_used_quota_credits(&rate_limit_headers),
+            rate_limit_headers,
             timings: openai_response_timings(
                 &response.transport_metrics,
                 &response.response_metadata,
@@ -217,6 +220,9 @@ impl OpenAiResponseObservationState {
                 changed = true;
             }
         }
+        if changed {
+            self.quota_credits_used = headers_used_quota_credits(&self.rate_limit_headers);
+        }
         changed
     }
 
@@ -273,6 +279,9 @@ impl OpenAiResponseObservationState {
             Value::Bool(self.response_metadata.reasoning_included),
         );
         metadata.insert("stream".to_owned(), Value::Bool(self.stream));
+        if self.quota_credits_used {
+            metadata.insert("quotaCreditsUsed".to_owned(), Value::Bool(true));
+        }
         metadata.insert(
             "rateLimitHeaders".to_owned(),
             json!(self.rate_limit_headers),
@@ -482,6 +491,13 @@ pub(super) const fn json_value_kind(value: Option<&Value>) -> &'static str {
     }
 }
 
+fn headers_used_quota_credits(headers: &[(String, String)]) -> bool {
+    !headers.is_empty()
+        && parse_rate_limit_headers(headers)
+            .as_ref()
+            .is_some_and(crate::credential::response_used_quota_credits)
+}
+
 pub(super) fn selected_observation_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
@@ -608,10 +624,13 @@ pub(super) fn nonnegative_millis(value: Option<i64>) -> Option<u64> {
     value.and_then(|value| u64::try_from(value).ok())
 }
 
-pub(super) fn compile_model_capabilities(model: &CodexCatalogModel) -> ProviderModelCapabilities {
+pub(super) fn compile_model_capabilities(
+    model: &CodexCatalogModel,
+    tiers: BTreeSet<gateway_protocol::request::Daybreak>,
+) -> ProviderModelCapabilities {
     // 模型进入目录即可发布 Generate 能力，`supported_in_api` 仅作提示
     // 普通请求和诊断请求均以上游响应为准
-    let capabilities = ModelCapabilities::new(
+    let mut capabilities = ModelCapabilities::new(
         BTreeSet::from([OperationKind::Generate, OperationKind::CountTokens]),
         None,
     )
@@ -621,6 +640,12 @@ pub(super) fn compile_model_capabilities(model: &CodexCatalogModel) -> ProviderM
     ])
     .with_translated_generation_protocols([gateway_protocol::chat_completions::CHAT_PROTOCOL])
     .with_upstream_feature_validation();
+    for tier in tiers {
+        capabilities = capabilities.with_feature(
+            gateway_core::operation::Feature::Daybreak(tier),
+            gateway_core::routing::SupportLevel::Native,
+        );
+    }
     ProviderModelCapabilities::new(model.request_model().clone(), capabilities)
         .with_presentation(codex_model_presentation(model))
 }
@@ -724,7 +749,7 @@ pub(super) const fn accepts_backend_transport(
 
 pub(super) fn codex_request_context<'a>(
     request: &'a CodexResponsesRequest,
-    request_id: &'a str,
+    context: &'a AttemptContext,
     account: &'a ProviderAccount,
     installation_id: &'a str,
     authorization: &'a SecretString,
@@ -736,7 +761,8 @@ pub(super) fn codex_request_context<'a>(
         trace: None,
         authorization: authorization.expose_secret(),
         account_id: account.upstream_account_id(),
-        request_id,
+        request_id: context.request_id().as_str(),
+        client_api_key_id: Some(context.client_api_key_ref()),
         turn_state: request.turn_state.as_deref(),
         turn_metadata: request.turn_metadata.as_deref(),
         version: request.version.as_deref(),

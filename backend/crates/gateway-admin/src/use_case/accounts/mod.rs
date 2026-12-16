@@ -6,6 +6,7 @@ use crate::ports::provider::AccountFactsChange;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::SystemTime,
 };
 
 use async_trait::async_trait;
@@ -14,6 +15,8 @@ use futures::StreamExt as _;
 use gateway_core::{
     account::ProviderAccountId,
     engine::probe::{AccountProbe, AccountProbeRequest, AccountProbeTarget},
+    error::GatewayErrorKind,
+    provider_ports::{ModelQuotaProbe, ProviderCooldownScope, ProviderScopedCooldown},
     routing::{ProviderKind, UpstreamModelId},
     runtime::SnapshotControl,
 };
@@ -49,11 +52,14 @@ use crate::{
 };
 
 use super::{
-    commit_credential_refresh, map_provider_error, map_store_error, publish_committed,
-    validate_prepared_rotation,
+    commit_credential_refresh, map_provider_error, map_store_error,
+    peer_link::upstream::account_capabilities, publish_committed, validate_prepared_rotation,
 };
 
 const CONNECTION_TEST_INPUT: &str = "Reply with exactly OK.";
+
+// 即使所选窗口内还没有请求，也需要把统计周期传给账号目录
+type SelectedUsage = (Option<AccountUsage>, AccountUsagePeriod);
 
 /// 统一账号页消费的服务
 #[async_trait]
@@ -184,6 +190,11 @@ pub trait AccountsService: Send + Sync {
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<ProviderModelCatalogDocument, AdminError>;
+
+    async fn probe_model_quota(
+        &self,
+        expected: &ProviderScopedCooldown,
+    ) -> Result<Option<ModelQuotaProbe>, AdminError>;
 
     async fn test_connection(
         &self,
@@ -402,32 +413,33 @@ impl DefaultAccountsService {
         Ok(())
     }
 
-    async fn load_api_key_usage(
+    async fn load_cumulative_or_peer_usage(
         &self,
         accounts: &[AccountPageItem],
         quotas: &[ProviderQuota],
-    ) -> Result<BTreeMap<String, AccountUsage>, AdminError> {
+    ) -> Result<BTreeMap<String, SelectedUsage>, AdminError> {
         let now = Utc::now();
         let mut usage = BTreeMap::new();
-        // 互联账号复用已聚合的最长 Key 窗口，普通 API Key 保留累计口径
+        // 互联账号复用上游最长 Key 窗口，普通 API Key 和 SIWC 从账号创建时累计
         let windows = accounts
             .iter()
             .zip(quotas)
-            .filter(|(item, _)| item.account.authentication_kind == "api_key")
+            .filter(|(item, _)| {
+                matches!(
+                    item.account.authentication_kind.as_str(),
+                    "api_key" | "siwc"
+                )
+            })
             .filter_map(|(item, quota)| {
                 if quota
                     .upstream
                     .as_ref()
                     .is_some_and(|upstream| upstream.discovered)
                 {
-                    if let Some(local_usage) = quota
-                        .upstream_usage_window()
-                        .and_then(|window| window.local_usage.as_ref())
-                    {
-                        usage.insert(item.account.id.clone(), local_usage.clone());
-                    }
+                    usage.insert(item.account.id.clone(), quota.upstream_usage());
                     return None;
                 }
+                usage.insert(item.account.id.clone(), (None, AccountUsagePeriod::General));
                 Some(AccountUsageWindowQuery {
                     models: None,
                     account_id: item.account.id.clone(),
@@ -442,14 +454,16 @@ impl DefaultAccountsService {
         if windows.is_empty() {
             return Ok(usage);
         }
-        usage.extend(
-            self.accounts
-                .load_account_usage_by_windows(&windows)
-                .await
-                .map_err(|error| map_store_error(error, "API Key account usage"))?
-                .into_iter()
-                .map(|result| (result.account_id, result.usage)),
-        );
+        for result in self
+            .accounts
+            .load_account_usage_by_windows(&windows)
+            .await
+            .map_err(|error| map_store_error(error, "cumulative account usage"))?
+        {
+            if let Some((value, _)) = usage.get_mut(&result.account_id) {
+                *value = Some(result.usage);
+            }
+        }
         Ok(usage)
     }
 
@@ -460,6 +474,17 @@ impl DefaultAccountsService {
     ) -> Result<AccountDirectoryItem, AdminError> {
         let (stored, provider) = self.provider_for_account(account_id).await?;
         let account = &stored.account;
+        if refresh_quota
+            && !account_capabilities(
+                self.upstream_info.as_deref(),
+                provider.as_ref(),
+                account_id,
+                account,
+            )
+            .quota_refresh
+        {
+            return Err(AdminError::invalid("该账号不支持刷新额度"));
+        }
         let now = Utc::now();
         let lookback = provider.account_usage_lookback();
         let rolling_range = lookback
@@ -505,18 +530,17 @@ impl DefaultAccountsService {
             std::slice::from_mut(&mut quota),
         )
         .await?;
-        let api_key_usage = self
-            .load_api_key_usage(std::slice::from_ref(&stored), std::slice::from_ref(&quota))
+        let selected_usage = self
+            .load_cumulative_or_peer_usage(
+                std::slice::from_ref(&stored),
+                std::slice::from_ref(&quota),
+            )
             .await?
             .remove(&stored.account.id);
-        let (usage, usage_period) = resolve_account_usage(
-            &stored.account.authentication_kind,
-            &quota,
-            rolling_usage,
-            api_key_usage,
-            lookback,
-        );
+        let (usage, usage_period) =
+            resolve_account_usage(&quota, rolling_usage, selected_usage, lookback);
         Ok(AccountDirectoryItem {
+            daybreak: provider.cached_daybreak_tiers(&stored.account),
             schedule_duty: self
                 .published
                 .snapshot_for_diagnostics()
@@ -524,7 +548,7 @@ impl DefaultAccountsService {
                     snapshot.account_schedule_duty(
                         account_id,
                         std::time::SystemTime::now(),
-                        quota.daily_used_percent,
+                        quota.shift_usage,
                     )
                 }),
             model_cooldowns: stored.model_cooldowns,
@@ -535,8 +559,12 @@ impl DefaultAccountsService {
                 stored.capacity,
                 &quota,
             ),
-            capabilities: provider
-                .account_capabilities(account_id, &stored.account.authentication_kind),
+            capabilities: account_capabilities(
+                self.upstream_info.as_deref(),
+                provider.as_ref(),
+                account_id,
+                &stored.account,
+            ),
             plan_type_display: self.providers.resolve_account_plan(
                 stored.account.provider_kind.as_str(),
                 &mut stored.account.plan_type,
@@ -638,7 +666,9 @@ impl AccountsService for DefaultAccountsService {
         let mut quotas = self.read_quotas(&page.items, &rolling_usage).await;
         self.attach_quota_local_usage(&page.items, &mut quotas)
             .await?;
-        let mut api_key_usage = self.load_api_key_usage(&page.items, &quotas).await?;
+        let mut selected_usage = self
+            .load_cumulative_or_peer_usage(&page.items, &quotas)
+            .await?;
         let published = self.published.snapshot_for_diagnostics();
         let items = page
             .items
@@ -647,25 +677,31 @@ impl AccountsService for DefaultAccountsService {
             .map(|(mut item, quota)| {
                 let id = ProviderAccountId::new(item.account.id.clone())
                     .map_err(|_| AdminError::invalid("服务商账号 ID 不合法"))?;
-                let (capabilities, lookback) = providers
+                let (capabilities, lookback, daybreak) = providers
                     .require(&item.account.provider_kind)
                     .map(|provider| {
                         (
-                            provider.account_capabilities(&id, &item.account.authentication_kind),
+                            account_capabilities(
+                                self.upstream_info.as_deref(),
+                                provider.as_ref(),
+                                &id,
+                                &item.account,
+                            ),
                             provider.account_usage_lookback(),
+                            provider.cached_daybreak_tiers(&item.account),
                         )
                     })
                     .unwrap_or_default();
                 let (usage, usage_period) = resolve_account_usage(
-                    &item.account.authentication_kind,
                     &quota,
                     rolling_usage.remove(&item.account.id),
-                    api_key_usage.remove(&item.account.id),
+                    selected_usage.remove(&item.account.id),
                     lookback,
                 );
                 Ok(AccountDirectoryItem {
+                    daybreak,
                     schedule_duty: published.as_ref().and_then(|snapshot| {
-                        snapshot.account_schedule_duty(&id, now.into(), quota.daily_used_percent)
+                        snapshot.account_schedule_duty(&id, now.into(), quota.shift_usage)
                     }),
                     model_cooldowns: item.model_cooldowns,
                     platform_icon: item.platform_icon,
@@ -1075,6 +1111,12 @@ impl AccountsService for DefaultAccountsService {
         account_id: &ProviderAccountId,
     ) -> Result<AccountQuotaForecastReport, AdminError> {
         let (stored, provider) = self.provider_for_account(account_id).await?;
+        if !provider
+            .account_capabilities(account_id, &stored.account.authentication_kind)
+            .quota_forecast
+        {
+            return Err(AdminError::invalid("该账号不支持额度预测"));
+        }
         let quota = super::peer_link::upstream::read_quota(
             self.upstream_info.as_deref(),
             provider.as_ref(),
@@ -1275,24 +1317,46 @@ impl AccountsService for DefaultAccountsService {
     ) -> Result<ProviderResetCreditResult, AdminError> {
         let lock = self.reset_credit_lock(&command.account_id).await;
         let _guard = lock.lock().await;
-        if self
+        let automation = self
             .accounts
             .reset_credit_automation(command.account_id.as_str())
             .await
-            .map_err(|e| map_store_error(e, "reset-credit automation"))?
-            .is_some_and(|record| {
-                record
-                    .state
-                    .pending
-                    .is_some_and(|pending| pending.credit.expires_at > Utc::now())
-            })
-        {
+            .map_err(|e| map_store_error(e, "reset-credit automation"))?;
+        if automation.as_ref().is_some_and(|record| {
+            record
+                .state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.credit.expires_at > Utc::now())
+        }) {
             return Err(AdminError::new(
                 crate::model::AdminErrorKind::Conflict,
                 "自动重置结果待确认，请稍后刷新",
             ));
         }
-        self.consume_reset_credit_upstream(context, command).await
+        let account_id = command.account_id.clone();
+        let requested_credit = command.credit_id.clone();
+        let result = self.consume_reset_credit_upstream(context, command).await?;
+        // 停用会保留用卡计划，仍需移除已确认消费的卡片
+        if matches!(result.code.as_str(), "reset" | "already_redeemed")
+            && let Err(error) = self
+                .forget_redeemed_credit(
+                    &account_id,
+                    result
+                        .credit
+                        .as_ref()
+                        .map(|credit| credit.id.as_str())
+                        .or(requested_credit.as_deref()),
+                )
+                .await
+        {
+            tracing::warn!(
+                account_id = account_id.as_str(),
+                error_kind = error.kind().as_str(),
+                "更新已使用的重置卡计划失败"
+            );
+        }
+        Ok(result)
     }
 
     async fn models(
@@ -1318,6 +1382,71 @@ impl AccountsService for DefaultAccountsService {
             .map_err(|error| map_provider_error(error, "provider model catalog document"))
     }
 
+    async fn probe_model_quota(
+        &self,
+        expected: &ProviderScopedCooldown,
+    ) -> Result<Option<ModelQuotaProbe>, AdminError> {
+        let probe = expected
+            .quota_probe()
+            .ok_or_else(|| AdminError::invalid("缺少模型额度探测计划"))?;
+        let id = expected.account_id();
+        let (stored, provider) = match self.provider_for_account(id).await {
+            Err(error) if error.kind() == crate::model::AdminErrorKind::NotFound => {
+                return Ok(None);
+            }
+            other => other?,
+        };
+        let account = stored.account;
+        let ProviderCooldownScope::UpstreamModel(model) = expected.scope();
+        if account.credential_revision.get() != expected.credential_revision().get()
+            || !stored
+                .model_cooldowns
+                .iter()
+                .any(|item| item.scope() == expected.scope() && item.quota_probe() == Some(probe))
+        {
+            return Ok(None);
+        }
+        // 恢复诊断绕过本地冷却，不可用它绕开停用、账号保护或模型权限
+        if stored.projection.status != gateway_core::account::AccountStatus::RateLimited
+            || account.quota_paused
+            || stored.projection.cooldown.is_some()
+            || !account.model_access.allows(model.as_str())
+        {
+            return Ok(Some(probe.postponed(SystemTime::now())));
+        }
+        let catalog = provider
+            .models(id, false)
+            .await
+            .map_err(|error| map_provider_error(error, "model quota catalog"))?;
+        if !catalog.models.iter().any(|entry| entry.id == *model) {
+            return Ok(Some(probe.postponed(SystemTime::now())));
+        }
+        let operation = provider
+            .connection_test_operation(model, CONNECTION_TEST_INPUT)
+            .await
+            .map_err(|error| map_provider_error(error, "model quota probe"))?;
+        let result = self
+            .probe
+            .probe(
+                AccountProbeRequest {
+                    target: AccountProbeTarget::FreezeRecovery(id.clone()),
+                    provider_kind: account.provider_kind,
+                    upstream_model: model.clone(),
+                    operation,
+                },
+                None,
+            )
+            .await;
+        let now = SystemTime::now();
+        Ok(match result {
+            Ok(_) => None,
+            Err(error) if error.kind() == GatewayErrorKind::QuotaExhausted => Some(
+                ModelQuotaProbe::schedule(now, probe.step.saturating_add(1), error.retry_after()),
+            ),
+            Err(_) => Some(probe.postponed(now)),
+        })
+    }
+
     async fn test_connection(
         &self,
         target: AccountProbeTarget,
@@ -1326,6 +1455,14 @@ impl AccountsService for DefaultAccountsService {
         let (stored, provider) = self.provider_for_account(target.account_id()).await?;
         let account = stored.account;
         let model = upstream_model.as_str().to_owned();
+        // 只允许手动测试解除开始前已存在的同模型限制，普通推理和整号探测均不参与
+        let pending = stored.model_cooldowns.into_iter().find(|item| {
+            matches!(target, AccountProbeTarget::ConnectionTest(_))
+                && account.enabled
+                && item.scope().value() == model
+                && item.quota_probe().is_some()
+        });
+        let runtime = Arc::clone(&self.account_runtime);
         let operation = provider
             .connection_test_operation(&upstream_model, CONNECTION_TEST_INPUT)
             .await
@@ -1354,6 +1491,12 @@ impl AccountsService for DefaultAccountsService {
                     None,
                 )
                 .await;
+            if result.is_ok()
+                && let Some(expected) = pending
+                && let Err(error) = runtime.finish_model_probe(&expected, None).await
+            {
+                tracing::warn!(error = %error, "手动测试后解除模型额度限制失败");
+            }
             match result {
                 Ok(result) => result
                     .text
@@ -1396,20 +1539,19 @@ impl AccountsService for DefaultAccountsService {
 }
 
 fn resolve_account_usage(
-    authentication_kind: &str,
     quota: &ProviderQuota,
     rolling_usage: Option<AccountUsage>,
-    api_key_usage: Option<AccountUsage>,
+    selected_usage: Option<SelectedUsage>,
     lookback: AccountUsageLookback,
-) -> (Option<AccountUsage>, Option<AccountUsagePeriod>) {
-    if authentication_kind == "api_key" {
-        return (api_key_usage, None);
+) -> SelectedUsage {
+    if let Some(usage) = selected_usage {
+        return usage;
     }
     if let Some((window, period)) = quota.usage_window() {
-        return (window.local_usage.clone(), Some(period));
+        return (window.local_usage.clone(), period);
     }
     // 模型分组额度无法归属整号用量，本地统计独立回退，不能为此合成上游额度桶
-    (rolling_usage, Some(lookback.period()))
+    (rolling_usage, lookback.period())
 }
 
 fn map_reset_credits_error_after_refresh(

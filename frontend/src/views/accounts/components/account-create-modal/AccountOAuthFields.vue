@@ -1,18 +1,17 @@
 <script setup lang="ts">
-import type { AccountAuthorizationView } from '../../composables/useAccountAuthorization'
+import type { AccountAuthorizationView } from './useAccountAuthorization'
 
-import { ZButton, ZForm, ZFormItem, ZIconButton, ZScrollbar, ZTextarea } from '@codex-proxy/ui'
+import { ZButton, ZForm, ZFormItem, ZIconButton, ZInput, ZScrollbar, ZTextarea } from '@codex-proxy/ui'
 import { Copy, KeyRound } from '@lucide/vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useCopyText } from '@/composables/useCopyText'
 
-defineProps<{
-  authUrl: string
+const props = defineProps<{
   panelTitle: string
   panelDescription: string
   callbackLabel: string
   callbackPlaceholder: string
-  loading: boolean
   disabled: boolean
   authorization: AccountAuthorizationView
 }>()
@@ -21,8 +20,10 @@ const emit = defineEmits<{ regenerate: [] }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
+const agentName = defineModel<string>('agentName')
 const callback = defineModel<string>({ required: true })
 const copyWithToast = useCopyText()
+const authUrl = computed(() => props.authorization.flow?.authorizationUrl ?? '')
 </script>
 
 <template>
@@ -45,10 +46,20 @@ const copyWithToast = useCopyText()
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center gap-2">
+    <div class="flex flex-wrap items-end gap-3">
+      <ZForm v-if="agentName !== undefined" class="min-w-0 flex-1 basis-48">
+        <ZFormItem :label="t('accounts.onboarding.siwcAgentName')" required>
+          <ZInput
+            v-model="agentName"
+            :aria-label="t('accounts.onboarding.siwcAgentName')"
+            :placeholder="t('accounts.onboarding.siwcAgentNamePlaceholder')"
+            :disabled="disabled"
+          />
+        </ZFormItem>
+      </ZForm>
       <ZButton
-        :loading="loading"
-        :disabled="disabled"
+        :loading="authorization.status === 'starting'"
+        :disabled="disabled || (agentName !== undefined && !agentName.trim())"
         @click="emit('regenerate')"
       >
         {{ authUrl ? t('accounts.onboarding.regenerateAuthorizationLink') : t('accounts.onboarding.generateAuthorizationLink') }}
@@ -68,7 +79,7 @@ const copyWithToast = useCopyText()
             <Copy class="size-3.5" />
           </ZIconButton>
         </template>
-        <ZScrollbar max-height="92px">
+        <ZScrollbar :key="authorization.flow?.flowId" max-height="92px" :inert="authorization.status === 'starting'">
           <div class="rounded-z bg-(--z-input-bg) px-3.5 py-3 shadow-z-tertiary">
             <pre
               class="m-0 whitespace-pre-wrap wrap-break-word font-mono text-z-sm leading-[1.6] font-emphasis text-z-text-secondary"

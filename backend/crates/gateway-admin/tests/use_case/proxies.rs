@@ -263,6 +263,8 @@ async fn authorization_uses_selected_proxy_regardless_of_probe_status() {
                 .build()
                 .await;
             let command = StartAuthorization {
+                agent_name: None,
+                authentication_kind: None,
                 outbound_proxy: Some(AccountProxySelection::Saved("proxy_oauth".to_owned())),
                 context: context("oauth-proxy-status"),
                 name: "授权账号".to_owned(),
@@ -340,7 +342,7 @@ async fn linked_accounts_share_plan_resolution_and_only_read_cached_quota() {
     ] {
         let provider = FakeProviderAdmin::new(kind, events());
         provider.set_quota(ProviderQuota {
-            daily_used_percent: None,
+            shift_usage: None,
             paused_windows: Vec::new(),
             upstream: None,
             credits: None,

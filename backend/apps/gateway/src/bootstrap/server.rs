@@ -1,7 +1,5 @@
 //! 服务模式完成全部组装后交给 Host 监听，并在停止监听与 Worker 收尾后关闭插件
 
-use gateway_host::ConfigError;
-
 use super::{
     BootstrapError, GatewayConfig,
     plugins::{ManagementPorts, or_shutdown, prepare_plugins, service_middleware},
@@ -11,17 +9,21 @@ use super::{
 /// 按冻结顺序初始化全部 Bundle，并把进程阻塞权交给 Host
 pub async fn run() -> Result<(), BootstrapError> {
     let config = gateway_host::load_config::<GatewayConfig>()?;
+    let gateway_version = config.host.system_update.version.clone();
     let environment = Environment::initialize(config.host, config.store, Mode::Server).await?;
     let mut providers = Providers::initialize(config.openai, &environment).await?;
     let Environment {
         host,
         mut store,
         timezone,
-        plugin_cache,
-        version,
+        plugin_config,
         plugin_http,
     } = environment;
-    let plugin_runtime = prepare_plugins(&store, plugin_cache, &version, plugin_http.clone())?;
+    let plugin_inspector = std::sync::Arc::new(gateway_plugin_runtime::PackageInspector::new(
+        plugin_config.package_limits,
+        plugin_config.host_version.clone(),
+    ));
+    let plugin_runtime = prepare_plugins(&store, plugin_config, plugin_http.clone());
     let core = gateway_core::prepare(
         store.core_ports(),
         providers.core,
@@ -54,17 +56,6 @@ pub async fn run() -> Result<(), BootstrapError> {
         plugin_runtime.bind_model_ports(&nested_models, &affinity_lookup)
     );
     host.report_startup_ready("Core");
-    let host_version = or_shutdown!(
-        plugin_runtime,
-        version
-            .trim_start_matches('v')
-            .parse()
-            .map_err(|_| ConfigError::InvalidField("host.version"))
-    );
-    let plugin_inspector = std::sync::Arc::new(gateway_plugin_runtime::PackageInspector::new(
-        gateway_plugin_runtime::PackageLimits::default(),
-        host_version,
-    ));
     let plugin_distribution = std::sync::Arc::new(or_shutdown!(
         plugin_runtime,
         gateway_host::plugin_distribution::HttpPluginDistribution::new(plugin_http.clone())
@@ -86,7 +77,7 @@ pub async fn run() -> Result<(), BootstrapError> {
                     gateway_host::typesafe::TypeSafeHttpClient::new(plugin_http)
                 )),
                 execution: core.execution_service(),
-                gateway_version: version.clone(),
+                gateway_version,
                 upstream_info: Some(providers.peer.service()),
                 timezone,
                 service_middleware: service_middleware(core.snapshots(), &plugin_runtime),
@@ -191,7 +182,7 @@ pub async fn run() -> Result<(), BootstrapError> {
         host.start_workers(plan, store.worker_leader_lease(), store.diagnostics())
     );
     host.report_startup_ready("Workers");
-    let served = host.serve(api.router()).await;
+    let served = host.serve(api.router(), core.shutdown_executions()).await;
     plugin_runtime.shutdown().await;
     Ok(served?)
 }

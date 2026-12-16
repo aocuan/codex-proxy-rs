@@ -21,8 +21,7 @@ use crate::credential::{
     CodexCredentialAdmin, CodexCredentialAdminService, CodexCredentialCatalogService,
     CodexCredentialCodec, CodexCredentialProfileService, CodexCredentialQuotaService,
     CodexOAuthAdmin, CompleteCodexOAuthAuthorization, CompletedCodexOAuthCredential,
-    ExportManagedCodexCredential, StartCodexOAuthAuthorization, oauth_owner_ref,
-    parse_access_token_expiration,
+    StartCodexOAuthAuthorization, oauth_owner_ref, parse_access_token_expiration,
 };
 use crate::profile::{CodexDesktopReleaseStatus, CodexWireProfileState};
 use crate::transport::CodexWebSocketPool;
@@ -210,6 +209,21 @@ impl ProviderAdmin for OpenAiAdminProvider {
         crate::transport::privacy::preview(request)
     }
 
+    fn cached_daybreak_tiers(
+        &self,
+        account: &AccountRecord,
+    ) -> Vec<gateway_protocol::request::Daybreak> {
+        let (Ok(Some(snapshot)), Ok(account)) =
+            (self.catalog.cached(), account_from_record(account))
+        else {
+            return Vec::new();
+        };
+        snapshot
+            .daybreak_models(&account)
+            .map(|tiers| tiers.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     fn account_capabilities(
         &self,
         _account_id: &ProviderAccountId,
@@ -217,9 +231,10 @@ impl ProviderAdmin for OpenAiAdminProvider {
     ) -> gateway_admin::model::accounts::ProviderAccountCapabilities {
         let oauth = authentication_kind == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH;
         gateway_admin::model::accounts::ProviderAccountCapabilities {
-            credential_refresh: oauth,
-            reauthorize: oauth,
+            credential_refresh: self.authorization_kinds().contains(&authentication_kind),
+            reauthorize: self.authorization_kinds().contains(&authentication_kind),
             credential_export: oauth
+                || authentication_kind == crate::credential::SIWC
                 || authentication_kind == crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY,
             model_catalog_download: oauth,
             turn_state_probe: oauth,
@@ -227,6 +242,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             quota_credits: oauth,
             quota: oauth,
             quota_refresh: oauth,
+            quota_forecast: oauth,
             profile: oauth,
             subscription: oauth,
             avatar: oauth,
@@ -569,6 +585,13 @@ impl ProviderAdmin for OpenAiAdminProvider {
         })
     }
 
+    fn authorization_kinds(&self) -> &[&str] {
+        &[
+            crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH,
+            crate::credential::SIWC,
+        ]
+    }
+
     async fn start_authorization(
         &self,
         pending: gateway_admin::model::provider_credentials::PendingAuthorizationMutation,
@@ -577,7 +600,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             return Err(provider_admin_error(ProviderAdminErrorKind::Invalid));
         }
         if let gateway_admin::model::provider_credentials::AuthorizationMutationTarget::Reauthorize { account_id } = pending.target()
-            && self.account(account_id).await?.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH {
+            && !self.authorization_kinds().contains(&self.account(account_id).await?.authentication_kind()) {
             return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
         }
         let started = self
@@ -692,6 +715,9 @@ impl ProviderAdmin for OpenAiAdminProvider {
             return prepared_rotation(prepared, command.account.provider_kind)
                 .map(PreparedCredentialRotation::preserving_credential_state);
         }
+        if current.account.authentication_kind() == crate::credential::SIWC {
+            return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
+        }
         let mut secret = rotation_secret(command.provider_material)?;
         if secret.id_token.is_none() {
             let runtime = CodexCredentialCodec::decode(&current.credential)
@@ -713,7 +739,9 @@ impl ProviderAdmin for OpenAiAdminProvider {
         &self,
         command: PrepareCredentialRefresh,
     ) -> Result<PreparedCredentialRotation, ProviderAdminError> {
-        if command.account.authentication_kind != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+        if !self
+            .authorization_kinds()
+            .contains(&command.account.authentication_kind.as_str())
         {
             return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
         }
@@ -764,8 +792,9 @@ impl ProviderAdmin for OpenAiAdminProvider {
                 serde_json::to_value(data.configuration())
                     .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Internal))?
             }
-            crate::credential::CodexCredentialData::OAuth(data) => {
-                serde_json::json!({"transport": data.transport})
+            crate::credential::CodexCredentialData::Siwc(_)
+            | crate::credential::CodexCredentialData::OAuth(_) => {
+                serde_json::json!({"transport": data.transport()})
             }
         };
         let object = value
@@ -787,7 +816,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             rolling_usage: _,
         } = request;
         let mut account = self.account(&account_id).await?;
-        if account.authentication_kind() == crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY {
+        if account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH {
             if refresh {
                 return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
             }
@@ -844,8 +873,13 @@ impl ProviderAdmin for OpenAiAdminProvider {
                     bearer_token: authentication.secret,
                 }))
             }
-            crate::credential::CodexRuntimeAuthentication::OAuth(_) => Ok(None),
+            crate::credential::CodexRuntimeAuthentication::OAuth(_)
+            | crate::credential::CodexRuntimeAuthentication::Siwc(_) => Ok(None),
         }
+    }
+
+    fn response_used_quota_credits(&self, headers: &serde_json::Value) -> bool {
+        quota::response_used_quota_credits(headers)
     }
 
     fn quota_history_parser(
@@ -1000,7 +1034,11 @@ impl ProviderAdmin for OpenAiAdminProvider {
             .map(|model| {
                 let id = UpstreamModelId::new(model.clone())
                     .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Internal))?;
-                Ok(ProviderModel { id, name: model })
+                Ok(ProviderModel {
+                    daybreak: catalog.daybreak(&model),
+                    id,
+                    name: model,
+                })
             })
             .collect::<Result<Vec<_>, ProviderAdminError>>()?;
         Ok(ProviderModels {
@@ -1058,11 +1096,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
                 ),
             };
             account_ids.push(current.account.id().clone());
-            items.push(ExportManagedCodexCredential {
-                current,
-                created_at: input.account.created_at,
-                updated_at: input.account.updated_at,
-            });
+            items.push(current);
         }
         let document = CodexCredentialAdmin
             .format_cpr_export(items)
@@ -1139,7 +1173,7 @@ impl OpenAiAdminProvider {
             .zip(&identities)
             .filter(|(request, _)| {
                 request.account.authentication_kind
-                    != crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY
+                    == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
             })
             .filter_map(|(_, identity)| identity.as_ref().ok().map(|(id, _)| id.clone()))
             .collect::<Vec<_>>();
@@ -1163,7 +1197,7 @@ impl OpenAiAdminProvider {
             .map(|(request, identity)| {
                 let (id, revision) = identity?;
                 let snapshot = if request.account.authentication_kind
-                    == crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY
+                    != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
                 {
                     return Ok(empty_quota());
                 } else {

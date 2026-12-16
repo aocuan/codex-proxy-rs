@@ -277,16 +277,16 @@ async fn unconfigured_monitoring_does_not_invent_signals_or_change_health_summar
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-#[tokio::test]
-async fn peer_refresh_uses_the_account_quota_endpoint_and_requires_admin() {
+fn quota_account(
+    enabled: bool,
+    authentication_kind: &str,
+) -> gateway_admin::model::accounts::AccountPageItem {
     use gateway_core::account::{AccountStatusFacts, CredentialState, QuotaState};
-    let fixture = AdminTestFixture::new().await;
-    fixture.auth.insert_session("valid-session");
-    *fixture.account.lock().unwrap() = Some(account_page_item(
+    account_page_item(
         AccountStatusFacts {
             health: None,
             quota_paused: false,
-            enabled: true,
+            enabled,
             credential_state: CredentialState::Ready,
             access_token_expires_at: None,
             quota: QuotaState::unknown(),
@@ -295,12 +295,109 @@ async fn peer_refresh_uses_the_account_quota_endpoint_and_requires_admin() {
             last_error_message: None,
         },
         chrono::Utc::now(),
-        "api_key",
-    ));
+        authentication_kind,
+    )
+}
+
+#[tokio::test]
+async fn quota_operations_match_account_list_capabilities() {
+    use gateway_admin::model::provider_credentials::ProviderQuota;
+    use gateway_core::routing::ProviderKind;
+    use serde_json::Value;
+
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    let app = admin::router::<AdminTestState>().with_state(fixture.state());
+    let (ok, rejected) = (StatusCode::OK, StatusCode::BAD_REQUEST);
+    let request = async |uri: &str, body: Option<&'static str>, expected: StatusCode| {
+        let builder = Request::builder()
+            .uri(uri)
+            .header("x-request-id", "req_quota_capabilities")
+            .header(header::COOKIE, "cpr_session=valid-session");
+        let request = match body {
+            Some(body) => builder
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body)),
+            None => builder.body(Body::empty()),
+        };
+        let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), 32768).await.unwrap();
+        let mut value: Value = serde_json::from_slice(&body).unwrap();
+        if expected == rejected {
+            assert!(value["data"].is_null());
+            assert!(value["message"].is_string());
+        }
+        value["data"].take()
+    };
+
+    for (provider, auth, enabled, readable, refresh, forecast) in [
+        ("openai", "api_key", false, false, rejected, rejected),
+        ("openai", "api_key", true, false, ok, rejected),
+        ("antigravity", "oauth", true, true, ok, rejected),
+        ("xai", "oauth", true, true, ok, ok),
+    ] {
+        let mut account = quota_account(enabled, auth);
+        account.account.provider_kind = ProviderKind::new(provider).unwrap();
+        *fixture.account.lock().unwrap() = Some(account);
+        *fixture.provider_quota.lock().unwrap() = readable.then(|| ProviderQuota {
+            observed_at: Some(chrono::Utc::now()),
+            ..Default::default()
+        });
+
+        let list = request("/api/admin/accounts", None, ok).await;
+        let capabilities = &list["items"][0]["capabilities"];
+        assert_eq!(capabilities["quota"], readable);
+        assert_eq!(capabilities["quotaRefresh"], refresh == ok);
+        assert_eq!(capabilities["quotaForecast"], forecast == ok);
+
+        let quota = request(
+            "/api/admin/accounts/quota?accountId=acct_cooldown",
+            None,
+            ok,
+        )
+        .await;
+        let account = &quota["account"];
+        assert_eq!(&account["capabilities"], capabilities);
+        assert_eq!(account["quota"]["refreshedAt"].is_string(), readable);
+
+        let result = request(
+            "/api/admin/accounts/quota/refresh",
+            Some(r#"{"accountId":"acct_cooldown"}"#),
+            refresh,
+        )
+        .await;
+        if refresh == ok {
+            assert_eq!(result["account"]["id"], "acct_cooldown");
+            assert_eq!(&result["account"]["capabilities"], capabilities);
+        }
+        let report = request(
+            "/api/admin/accounts/quota-forecast?accountId=acct_cooldown",
+            None,
+            forecast,
+        )
+        .await;
+        if forecast == ok {
+            assert_eq!(report["accountId"], "acct_cooldown");
+            for (index, period) in ["weekly", "monthly"].into_iter().enumerate() {
+                let item = &report["forecasts"][index];
+                assert_eq!(item["period"], period);
+                assert!(item["unavailableReason"].is_string());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn quota_refresh_requires_admin_and_valid_account_id() {
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    *fixture.account.lock().unwrap() = Some(quota_account(true, "api_key"));
     for (authenticated, id, expected) in [
         (false, "acct_cooldown", StatusCode::UNAUTHORIZED),
         (true, "invalid", StatusCode::BAD_REQUEST),
-        (true, "acct_cooldown", StatusCode::OK),
     ] {
         let mut request = Request::builder()
             .method("POST")
@@ -320,11 +417,6 @@ async fn peer_refresh_uses_the_account_quota_endpoint_and_requires_admin() {
             .await
             .unwrap();
         assert_eq!(response.status(), expected);
-        if expected == StatusCode::OK {
-            let body = to_bytes(response.into_body(), 8192).await.unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(value["data"]["account"]["id"], "acct_cooldown");
-        }
     }
 }
 
@@ -336,6 +428,7 @@ async fn account_model_reads_and_refreshes_preserve_provider_observation_time() 
         account::{AccountStatusFacts, CredentialState, QuotaState},
         routing::UpstreamModelId,
     };
+    use gateway_protocol::request::Daybreak;
     use serde_json::json;
 
     let fixture = AdminTestFixture::new().await;
@@ -359,10 +452,18 @@ async fn account_model_reads_and_refreshes_preserve_provider_observation_time() 
     let router = admin::accounts::router::<AdminTestState>().with_state(fixture.state());
     for observed_at in [Some(observed_at), None] {
         *fixture.provider_models.lock().unwrap() = Some(ProviderModels {
-            models: vec![ProviderModel {
-                id: UpstreamModelId::new("model-a").unwrap(),
-                name: "Model A".to_owned(),
-            }],
+            models: vec![
+                ProviderModel {
+                    id: UpstreamModelId::new("model-a").unwrap(),
+                    name: "Model A".to_owned(),
+                    daybreak: vec![Daybreak::Blue, Daybreak::Red],
+                },
+                ProviderModel {
+                    id: UpstreamModelId::new("model-b").unwrap(),
+                    name: "Model B".to_owned(),
+                    daybreak: Vec::new(),
+                },
+            ],
             observed_at,
         });
         for (method, uri, body) in [
@@ -396,7 +497,7 @@ async fn account_model_reads_and_refreshes_preserve_provider_observation_time() 
             let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(
                 value["data"]["models"],
-                json!([{ "id": "model-a", "label": "model-a" }])
+                json!([{ "id": "model-a", "label": "model-a", "daybreak":["blue","red"] },{ "id": "model-b", "label": "model-b" }])
             );
             assert_eq!(
                 value["data"]["observedAt"],
@@ -539,6 +640,20 @@ async fn account_cooldown_returns_an_instant_and_server_formatted_recovery() {
                 ),
                 model_until.into(),
             )];
+            let probe =
+                gateway_core::provider_ports::ModelQuotaProbe::schedule(now.into(), 0, None);
+            let probe_at: DateTime<Utc> = probe.at.into();
+            item.model_cooldowns.push(
+                gateway_core::provider_ports::ProviderScopedCooldown::new(
+                    item.model_cooldowns[0].account_id().clone(),
+                    item.model_cooldowns[0].credential_revision(),
+                    gateway_core::provider_ports::ProviderCooldownScope::upstream_model(
+                        gateway_core::routing::UpstreamModelId::new("gpt-6-astra").unwrap(),
+                    ),
+                    std::time::SystemTime::UNIX_EPOCH,
+                )
+                .with_quota_probe(Some(probe)),
+            );
             if kind.is_error_protection() {
                 item.protection_rules = vec![gateway_core::account::AccountProtectionMatch {
                     id: "removed-rule".to_owned(),
@@ -566,8 +681,14 @@ async fn account_cooldown_returns_an_instant_and_server_formatted_recovery() {
                 quota["modelRateLimits"],
                 serde_json::json!([{
                     "model": "gpt-5.4",
-                "until": zone.local(model_until).to_rfc3339(),
+                    "recoveryProbeRequired": false,
+                    "until": zone.local(model_until).to_rfc3339(),
                     "untilDisplay": zone.local(model_until).format("%Y-%m-%d %H:%M:%S").to_string(),
+                }, {
+                    "model": "gpt-6-astra",
+                    "recoveryProbeRequired": true,
+                    "until": zone.local(probe_at).to_rfc3339(),
+                    "untilDisplay": zone.local(probe_at).format("%Y-%m-%d %H:%M:%S").to_string(),
                 }])
             );
             if kind.is_error_protection() {
@@ -654,7 +775,7 @@ async fn account_quota_refresh_time_uses_server_clock_and_deployment_timezone() 
             ),
         ] {
             *fixture.provider_quota.lock().unwrap() = Some(ProviderQuota {
-                daily_used_percent: None,
+                shift_usage: None,
                 paused_windows: Vec::new(),
                 upstream: None,
                 plan_type: None,
@@ -729,7 +850,7 @@ fn account_page_item(
             has_refresh_token: authentication_kind == "oauth",
             access_token_expires_at: None,
             next_refresh_at: None,
-            enabled: true,
+            enabled: facts.enabled,
             concurrency_limit: None,
             weight: Default::default(),
             model_access: Default::default(),
@@ -782,6 +903,8 @@ async fn account_usage_preserves_periods_cache_counts_and_missing_values() {
     for (provider_kind, authentication_kind, window_kind, read, write) in [
         ("openai", "api_key", "general", Some(13), Some(7)),
         ("openai", "api_key", "general", None, None),
+        ("openai", "siwc", "general", Some(13), Some(7)),
+        ("openai", "siwc", "general", None, None),
         ("xai", "oauth", "daily", Some(13), Some(7)),
         ("xai", "oauth", "daily", None, None),
         ("antigravity", "oauth", "recent_week", Some(13), Some(7)),
@@ -879,6 +1002,9 @@ async fn account_usage_preserves_periods_cache_counts_and_missing_values() {
         let body = to_bytes(response.into_body(), 32768).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status, StatusCode::OK, "{value}");
+        let capabilities = &value["data"]["items"][0]["capabilities"];
+        assert_eq!(capabilities["quotaForecast"], provider_kind == "xai");
+        assert_eq!(capabilities["quotaRefresh"], authentication_kind != "siwc");
         let usage = &value["data"]["items"][0]["usage"];
         assert_eq!(usage["windowKind"], window_kind);
         assert_eq!(usage["models"][0]["successRateDisplay"], "33.3%");

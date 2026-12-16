@@ -2,9 +2,12 @@
 //!
 //! 本模块不持有任何端口或对象，是 `BackupService` 与 `BackupTask` 共用的纯函数集
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 
-use crate::model::backup::{BackupError, BackupRecord, BackupStatus, code};
+use crate::model::{
+    backup::{BackupError, BackupRecord, BackupStatus, code},
+    retention::retention_cutoff,
+};
 
 /// 备份计划沿用统一日历语义，错误仍使用备份领域错误码
 #[derive(Debug, Clone)]
@@ -65,6 +68,7 @@ pub fn decide_retention(
     offset: u64,
     scheduled_completed_desc: &[BackupRecord],
 ) -> Vec<RetentionDecision> {
+    let cutoff = retention_cutoff(now, retention_days);
     let mut decisions = Vec::new();
     for (index, record) in scheduled_completed_desc.iter().enumerate() {
         let position = offset.saturating_add(index as u64);
@@ -75,10 +79,10 @@ pub fn decide_retention(
         if position == 0 {
             continue;
         }
-        let expired_by_days = retention_days > 0
-            && record.completed_at.is_some_and(|completed_at| {
-                completed_at <= now - Duration::days(i64::from(retention_days))
-            });
+        let expired_by_days = record
+            .completed_at
+            .zip(cutoff)
+            .is_some_and(|(completed_at, cutoff)| completed_at <= cutoff);
         let exceeded_count = retention_count > 0 && position >= u64::from(retention_count);
         if expired_by_days || exceeded_count {
             decisions.push(RetentionDecision {

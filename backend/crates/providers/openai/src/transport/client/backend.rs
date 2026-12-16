@@ -472,6 +472,8 @@ pub struct CodexRequestContext<'a> {
     pub account_id: Option<&'a str>,
     /// 代理请求 ID
     pub request_id: &'a str,
+    /// 调用方 Client Key 记录 ID，跨账号稳定映射会话标识；后台请求缺省
+    pub client_api_key_id: Option<&'a gateway_core::policy::ClientApiKeyId>,
     /// 当前账号同一 turn 内的 opaque sticky-routing 状态
     pub turn_state: Option<&'a str>,
     /// 客户端 turn metadata；其中 installation ID 已按当前账号处理
@@ -510,6 +512,7 @@ impl<'a> CodexRequestContext<'a> {
             authorization,
             account_id,
             request_id,
+            client_api_key_id: None,
             turn_state: None,
             turn_metadata: None,
             version: None,
@@ -674,6 +677,7 @@ pub struct CodexBackendJsonResponse {
 pub(in crate::transport) enum OpenAiUpstreamProtocol {
     Codex,
     ResponsesApi,
+    Siwc,
     MessagesApi,
 }
 
@@ -681,7 +685,7 @@ impl OpenAiUpstreamProtocol {
     pub(in crate::transport) const fn responses_path(self) -> &'static str {
         match self {
             Self::Codex => super::super::endpoints::CODEX_RESPONSES_PATH,
-            Self::ResponsesApi => "/responses",
+            Self::ResponsesApi | Self::Siwc => "/responses",
             Self::MessagesApi => "/messages",
         }
     }
@@ -889,6 +893,12 @@ impl CodexBackendClient {
             self.egress_key
         );
         self
+    }
+
+    pub(crate) fn with_siwc(self) -> Self {
+        let mut client = self.with_responses_api_base_url(crate::SIWC_RESOURCE);
+        client.protocol = OpenAiUpstreamProtocol::Siwc;
+        client
     }
 
     pub(crate) fn with_messages_api_base_url(self, base_url: &str) -> Self {
@@ -1117,7 +1127,7 @@ pub(in crate::transport) async fn http_json_upstream_error(
 
 pub(in crate::transport) fn websocket_upstream_request(
     request: &CodexResponsesRequest,
-    start_ms: &str,
+    start_ms: Option<&str>,
 ) -> CodexResponsesRequest {
     let mut request = request.clone();
     // 上游通过流式事件执行，下游仍按客户端原来的偏好返回响应
@@ -1126,7 +1136,9 @@ pub(in crate::transport) fn websocket_upstream_request(
             .body_mut()
             .insert("stream".to_owned(), Value::Bool(true));
     }
-    project_websocket_client_metadata(&mut request, start_ms);
+    if let Some(start_ms) = start_ms {
+        project_websocket_client_metadata(&mut request, start_ms);
+    }
     request
 }
 

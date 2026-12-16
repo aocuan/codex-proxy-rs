@@ -226,7 +226,6 @@
       },
       "enterValueFromToUpToOne": "請輸入 0～10 的數值，最多一位小數",
       "description": "調整賬號選擇偏好",
-      "about": "{label}說明",
       "zeroWeightHelp": "0 表示不參與評分",
       "weightsRequired": "至少一項係數需要大於 0"
     },
@@ -271,10 +270,9 @@
       "regenerate": "重新生成",
       "generate": "生成",
       "notGenerated": "未生成",
-      "enabledDescription": "管理員 API 訪問已啓用，完整 API密鑰僅在生成時回顯",
+      "enabledDescription": "完整密鑰僅在產生時可複製",
       "disabledDescription": "外部系統暫時無法通過 API密鑰調用管理接口",
-      "generatedNotice": "完整 API密鑰僅顯示一次，請立即保存",
-      "adminApiKeyUpdated": "管理員 API密鑰已更新",
+      "generatedNotice": "請複製並保存完整密鑰，關閉後無法再次複製",
       "generated": "管理員 API密鑰已生成",
       "adminApiKeyDeleted": "管理員 API密鑰已刪除"
     },
@@ -673,7 +671,10 @@
         "deleteStep": "刪除步驟 {value}：{field}"
       },
       "presets": {
-        "workspaceMetadata": "工作區附加信息",
+        "clearGitMetadata": "清理 Git 中繼資料",
+        "gitChanges": "Git 變更狀態",
+        "gitSnapshotFields": "Git 快照全部欄位",
+        "turnMetadata": "輪次與工作區資訊",
         "desktopGitInformation": "Desktop Git 信息",
         "automaticEnvironmentContext": "自動環境上下文",
         "specifyRequestFields": "指定請求字段",
@@ -685,6 +686,10 @@
         "customFieldPath": "自定義字段路徑",
         "gitRemoteAddress": "Git 遠端地址",
         "workspacePathKey": "工作區路徑鍵",
+        "workspaceKind": "工作區類型",
+        "predictionSourceThreadId": "預測來源執行緒 ID",
+        "predictionSourceTurnId": "預測來源輪次 ID",
+        "wsClientSession": "WS 客戶端工作階段",
         "gitCommitId": "Git 提交 ID",
         "gitRemoteCollection": "Git 遠端集合",
         "workspaceFingerprint": "工作區指紋",
@@ -821,7 +826,11 @@
     },
     "resetPriority": {
       "description": "按所選視窗的重置時間和係數排序",
-      "windowHelp": "係數決定各視窗的相對占比，0 表示忽略該視窗，全部為 0 時按最近的有效重置時間排序"
+      "windowHelp": "係數決定各視窗的相對占比，0 表示忽略該視窗，全部為 0 時按最近的有效重置時間排序",
+      "tolerance": "重設時間容差",
+      "toleranceHelp": "從最早重設時間（含預定用卡）起算，容差內優先選擇負載低、剩餘額度比例高的帳號\n設為 0 時不分流",
+      "multipleWindows": "多個視窗加權時按綜合分數排序，容差會保留但不生效",
+      "invalidTolerance": "請輸入 0 到 1440 之間的整數"
     },
     "requestOptions": {
       "title": "請求設置",

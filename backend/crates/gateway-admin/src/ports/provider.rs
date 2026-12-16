@@ -262,6 +262,14 @@ pub trait ProviderAdmin: Send + Sync {
         Ok(None)
     }
 
+    /// 汇总当前凭据与套餐的已知档位，列表查询不触发上游发现
+    fn cached_daybreak_tiers(
+        &self,
+        _account: &crate::model::accounts::AccountRecord,
+    ) -> Vec<gateway_protocol::request::Daybreak> {
+        Vec::new()
+    }
+
     /// 只读取原生 Provider 能力及账号类型，不执行网络或数据库查询
     fn account_capabilities(
         &self,
@@ -381,6 +389,11 @@ pub trait ProviderAdmin: Send + Sync {
         command: PrepareCredentialImport,
     ) -> Result<PreparedCredentialImport, ProviderAdminError>;
 
+    /// 默认授权方式无需显式选择，其他方式由各 Provider 声明
+    fn authorization_kinds(&self) -> &[&str] {
+        &[]
+    }
+
     async fn start_authorization(
         &self,
         pending: crate::model::provider_credentials::PendingAuthorizationMutation,
@@ -449,6 +462,11 @@ pub trait ProviderAdmin: Send + Sync {
         _loaded: &gateway_core::account::LoadedCredential,
     ) -> Result<Option<super::peer::PeerConnection>, ProviderAdminError> {
         Ok(None)
+    }
+
+    /// 解释成功推理响应的额度头，证据不足时不标记点数
+    fn response_used_quota_credits(&self, _headers: &serde_json::Value) -> bool {
+        false
     }
 
     /// 历史文档由 Provider 按稳定窗口键解释，不支持的 Provider 不扫描请求记录

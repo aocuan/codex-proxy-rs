@@ -156,73 +156,158 @@ async fn quota_deadline_agrees_across_account_filters_summary_and_detail() {
 }
 
 #[tokio::test]
-async fn model_cooldown_status_filter_and_details_share_revision_and_expiry_rules() {
+async fn account_filters_details_and_dashboard_distinguish_model_limits_from_unavailability() {
+    use super::super::{drain_analytics, observability::dashboard_repository_with_snapshot};
+    use gateway_admin::model::observability::{AccountPoolMetrics, DashboardQuery};
+    use gateway_core::account::AccountConcurrencyLimit;
     use gateway_core::provider_ports::{ProviderCooldownScope, ProviderScopedCooldown};
+
     let Some(database) = TestDatabase::create("account_model_cooldown").await else {
         return;
     };
     let repository = PgProviderAccountRepository::new(database.pool.clone());
-    let ids = ["acct_active", "acct_stale", "acct_expired", "acct_disabled"];
-    for id in ids {
+    let now = Utc::now();
+    let until = SystemTime::from(now + TimeDelta::hours(1));
+    let mut runtime = AccountRuntimeSnapshot::default();
+    for id in [
+        "acct_normal",
+        "acct_stale",
+        "acct_expired",
+        "acct_model",
+        "acct_whole",
+        "acct_disabled",
+    ] {
         let mut record = account(id, id);
+        record.credential_observed_at = now;
+        record.access_token_expires_at = Some(now + TimeDelta::hours(1));
         record.enabled = id != "acct_disabled";
+        if id == "acct_model" {
+            record.concurrency_limit = AccountConcurrencyLimit::new(3);
+        }
         repository.insert_provider_account(record).await.unwrap();
     }
-    let mut runtime = AccountRuntimeSnapshot::default();
-    for id in ids {
-        let stored = repository.load_provider_account(id).await.unwrap().unwrap();
-        let revision = stored.summary.credential_revision.get();
-        let revision = if id == "acct_stale" {
-            revision + 1
-        } else {
-            revision
-        };
-        let until = Utc::now() + TimeDelta::seconds(if id == "acct_expired" { -1 } else { 60 });
+    runtime.cooldown.insert("acct_whole".into(), until.into());
+    for id in ["acct_model", "acct_stale", "acct_expired", "acct_disabled"] {
         runtime.model_cooldowns.insert(
             id.into(),
             vec![ProviderScopedCooldown::new(
                 ProviderAccountId::new(id).unwrap(),
-                gateway_core::account::CredentialRevision::new(revision).unwrap(),
+                CredentialRevision::new(1).unwrap(),
                 ProviderCooldownScope::upstream_model(
                     gateway_core::routing::UpstreamModelId::new("gpt-5.4").unwrap(),
                 ),
-                until.into(),
+                if id == "acct_expired" {
+                    now.into()
+                } else {
+                    until
+                },
             )],
         );
     }
+    sqlx::query("update provider_accounts set credential_revision = 2 where id = 'acct_stale'")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
     let store = admin_account_store(&database.pool);
-    let page = store
-        .list_accounts(
-            AccountListQuery {
-                account_ids: Some(vec!["acct_active".to_owned(), "acct_expired".to_owned()]),
-                page: 1,
-                page_size: PageSize::new(20).unwrap(),
-                provider_kind: None,
-                group_filter: None,
-                search: None,
-                status: Some(AccountStatus::RateLimited),
-                sort: None,
-            },
-            runtime.clone(),
+    drain_analytics(&database.pool).await;
+    let dashboard = dashboard_repository_with_snapshot(&database.pool, runtime.clone());
+    let expected = AccountPoolMetrics {
+        total: 6,
+        normal: 3,
+        rate_limited: 2,
+        disabled: 1,
+        ..Default::default()
+    };
+    // 模型限流优先展示，叠加通用额度暂停时才扣除此账号的独立槽位
+    for (paused, available, slots) in [(false, 4, 3), (true, 3, 0)] {
+        sqlx::query(
+            "update provider_accounts set quota_settings = $1, quota_paused = $2 where id = 'acct_model'",
         )
+        .bind(json!({"codex:18000s": {"limitPercent": 95, "warmup": null}}))
+        .bind(paused)
+        .execute(&database.pool)
         .await
         .unwrap();
-    assert_eq!(page.total, 1);
-    assert_eq!(page.summary.rate_limited, 1);
-    assert_eq!(page.summary.normal, 2);
-    assert_eq!(page.summary.disabled, 1);
-    let item = &page.items[0];
-    assert_eq!(item.account.id, "acct_active");
-    assert_eq!(item.projection.status, AccountStatus::RateLimited);
-    assert!(item.projection.cooldown.is_none());
-    assert_eq!(item.model_cooldowns.len(), 1);
-    let detail = store
-        .load_account("acct_active", runtime)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(detail.projection, item.projection);
-    assert_eq!(detail.model_cooldowns, item.model_cooldowns);
+        let observation = dashboard
+            .dashboard_summary(
+                DashboardQuery::new(
+                    TimeRange::new(now - TimeDelta::hours(1), now).unwrap(),
+                    Default::default(),
+                )
+                .unwrap(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(observation.provider_accounts, expected);
+        let capacity = observation.runtime_slots;
+        assert_eq!(capacity.available_accounts, available);
+        assert_eq!(capacity.inherited_accounts, 3);
+        assert_eq!(capacity.overridden_slots, slots);
+
+        for (status, account_ids, ids) in [
+            (
+                AccountStatus::Normal,
+                None,
+                &["acct_expired", "acct_normal", "acct_stale"][..],
+            ),
+            (
+                AccountStatus::RateLimited,
+                None,
+                &["acct_model", "acct_whole"],
+            ),
+            (AccountStatus::Disabled, None, &["acct_disabled"]),
+            // 测票范围与模型限流筛选取交集，统计和容量仍覆盖全池
+            (
+                AccountStatus::RateLimited,
+                Some(vec!["acct_model".into(), "acct_expired".into()]),
+                &["acct_model"],
+            ),
+        ] {
+            let page = store
+                .list_accounts(
+                    AccountListQuery {
+                        account_ids,
+                        page: 1,
+                        page_size: PageSize::new(20).unwrap(),
+                        provider_kind: None,
+                        group_filter: None,
+                        search: None,
+                        status: Some(status),
+                        sort: None,
+                    },
+                    runtime.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.summary, expected);
+            assert_eq!(page.total, ids.len() as u64);
+            let mut actual: Vec<_> = page
+                .items
+                .iter()
+                .map(|item| item.account.id.as_str())
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, ids);
+            for item in page.items {
+                let id = item.account.id.as_str();
+                assert_eq!(item.projection.status, status, "{id}");
+                assert_eq!(item.projection.cooldown.is_some(), id == "acct_whole");
+                assert_eq!(
+                    item.model_cooldowns.len(),
+                    usize::from(matches!(id, "acct_model" | "acct_disabled"))
+                );
+                let detail = store
+                    .load_account(id, runtime.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(detail.projection, item.projection);
+                assert_eq!(detail.model_cooldowns, item.model_cooldowns);
+            }
+        }
+    }
     database.close().await;
 }
 
@@ -638,6 +723,29 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
         .insert_provider_account(other_provider)
         .await
         .unwrap();
+    let group_primary = AccountGroupId::new(format!("grp_{}", "a".repeat(32))).unwrap();
+    let group_secondary = AccountGroupId::new(format!("grp_{}", "b".repeat(32))).unwrap();
+    sqlx::query(
+        "insert into account_groups (id, name, color, enabled, created_at, updated_at)
+         values ($1, 'Primary plugin group', '#2563EBFF', true, now(), now()),
+                ($2, 'Secondary plugin group', '#16A34AFF', false, now(), now())",
+    )
+    .bind(group_primary.as_str())
+    .bind(group_secondary.as_str())
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into account_group_accounts (account_group_id, provider_account_id, created_at)
+         values ($1, 'acct_plugin_a', now()),
+                ($2, 'acct_plugin_a', now()),
+                ($2, 'acct_plugin_b', now())",
+    )
+    .bind(group_primary.as_str())
+    .bind(group_secondary.as_str())
+    .execute(&database.pool)
+    .await
+    .unwrap();
     let store = admin_account_store(&database.pool);
     let first = store
         .list_plugin_accounts(PluginAccountListQuery {
@@ -654,6 +762,17 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
             .map(|account| account.id.as_str())
             .collect::<Vec<_>>(),
         ["acct_plugin_a"]
+    );
+    assert_eq!(
+        first.accounts[0]
+            .groups
+            .iter()
+            .map(|group| (&group.id, group.name.as_str(), group.enabled))
+            .collect::<Vec<_>>(),
+        vec![
+            (&group_primary, "Primary plugin group", true),
+            (&group_secondary, "Secondary plugin group", false),
+        ]
     );
     assert_eq!(
         first.next_cursor.as_ref().map(ProviderAccountId::as_str),
@@ -677,11 +796,19 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
         ["acct_plugin_b"]
     );
     assert_eq!(
+        second.accounts[0]
+            .groups
+            .iter()
+            .map(|group| &group.id)
+            .collect::<Vec<_>>(),
+        vec![&group_secondary]
+    );
+    assert_eq!(
         second.next_cursor.as_ref().map(ProviderAccountId::as_str),
         Some("acct_plugin_b")
     );
 
-    // 未指定 Provider 时按全局账号 ID 跨 Provider 分页，Provider 归属来自持久记录
+    // 未指定 Provider 时按全局账号 ID 跨 Provider 分页，Provider 归属与分组关联均来自持久记录
     let all = store
         .list_plugin_accounts(PluginAccountListQuery {
             provider_kind: None,
@@ -700,6 +827,24 @@ async fn plugin_account_provider_filter_is_optional_and_applied_before_cursor_pa
             "acct_plugin_b",
             "acct_plugin_c",
             "acct_plugin_other"
+        ]
+    );
+    assert_eq!(
+        all.accounts
+            .iter()
+            .map(|account| {
+                account
+                    .groups
+                    .iter()
+                    .map(|group| group.id.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            vec![group_primary.as_str(), group_secondary.as_str()],
+            vec![group_secondary.as_str()],
+            Vec::<&str>::new(),
+            Vec::<&str>::new(),
         ]
     );
     assert!(all.next_cursor.is_none());

@@ -9,6 +9,7 @@ use super::contract::{
     PreparedRootExecution, StartAccountExecution, StartExecution, StartProviderExecution,
     StartedExecution, duration_ms, new_request_id,
 };
+use super::drain::ExecutionDrain;
 use super::probe_store::{ProbeObservation, TransientExecutionStore};
 use super::scope::{
     ActiveRequestAuthority, ActiveRequestLease, ActiveRequestRegistry, AuthorizedExecution,
@@ -96,6 +97,7 @@ pub struct DefaultExecutionService {
     account_error_protection: Option<Arc<dyn crate::provider_ports::ProviderCooldownPort>>,
     snapshot_refresh: Option<Arc<RuntimeSnapshotPublisher>>,
     active_requests: ActiveRequestRegistry,
+    drain: Arc<ExecutionDrain>,
 }
 
 impl DefaultExecutionService {
@@ -128,7 +130,13 @@ impl DefaultExecutionService {
             account_error_protection: None,
             snapshot_refresh: None,
             active_requests: Arc::default(),
+            drain: Arc::default(),
         }
+    }
+
+    /// 停止新执行并取消在途请求，等待包括异步收尾在内的会话释放
+    pub async fn shutdown_executions(&self) {
+        self.drain.shutdown().await;
     }
 
     #[must_use]
@@ -473,6 +481,12 @@ impl DefaultExecutionService {
         request_id: Option<ModelRequestId>,
     ) -> Result<StartedExecution, GatewayError> {
         let request_id = request_id.map_or_else(new_request_id, Ok)?;
+        // 路由或准入失败也要写入拒绝记录，执行启动后由会话接管登记
+        let mut drain_guard = Some(
+            self.drain
+                .register(&request_id, &authorization.cancellation)
+                .ok_or_else(|| gateway_error_from_engine(&EngineError::Cancelled))?,
+        );
         let account_group_ids = authorization
             .account_scope
             .routing_snapshot()
@@ -537,7 +551,6 @@ impl DefaultExecutionService {
             ))
         });
         let budget_key_id = request.client.policy.key_id().clone();
-        let mut entered_execution = false;
         let result = async {
             crate::engine::group_permissions::check_group_permissions(
                 &authorization.account_scope,
@@ -787,7 +800,6 @@ impl DefaultExecutionService {
                         request.metadata.transport,
                     )
                     .with_extension_scope(authorization.extension_scope.clone());
-            entered_execution = true;
             self.start_without_continuation(
                 request,
                 PreparedExecutionStart {
@@ -799,12 +811,15 @@ impl DefaultExecutionService {
                     guard: start_guard
                         .take()
                         .expect("execution start guard was prepared"),
+                    drain_guard: drain_guard.take().expect("execution is registered"),
                 },
             )
             .await
         }
         .await;
-        if !entered_execution && let Err(error) = &result {
+        if drain_guard.is_some()
+            && let Err(error) = &result
+        {
             tracing::warn!(
                 request_id = request_id.as_str(),
                 key_id = budget_key_id.as_str(),
@@ -917,6 +932,7 @@ impl DefaultExecutionService {
             extensions,
             authorization,
             guard: start_guard,
+            drain_guard,
         } = prepared;
         let PendingStartExecution {
             client,
@@ -1063,6 +1079,7 @@ impl DefaultExecutionService {
                 core,
                 admission,
                 active_request,
+                drain_guard,
                 Arc::clone(&self.continuation),
                 self.budget.clone(),
                 self.diagnostics.clone(),
@@ -1629,6 +1646,7 @@ impl DefaultExecutionService {
             upstream_response,
         );
         if let EngineError::Provider(provider_error) = error {
+            failure.retry_after = provider_error.retry_after();
             if source == AccountProbeErrorSource::Provider {
                 failure.proxy_hint = provider_error
                     .diagnostic()
@@ -1723,6 +1741,17 @@ impl ExecutionService for DefaultExecutionService {
         Box::pin(async move {
             let scope = client.policy.account_scope();
             let providers = &self.providers;
+            let adapters = client
+                .snapshot
+                .extensions()
+                .and_then(|set| self.execution_extensions.as_ref()?.upstream_adapters(set));
+            let groups = scope
+                .routing_snapshot()
+                .groups_snapshot()
+                .iter()
+                .map(|group| group.id().clone())
+                .collect::<Vec<_>>();
+            let extensions = ExtensionCallScope::default();
             let mut result = Vec::new();
             let mut seen = BTreeSet::new();
             for kind in scope.provider_kinds() {
@@ -1734,6 +1763,7 @@ impl ExecutionService for DefaultExecutionService {
                         protocol,
                         client_version,
                         peer_route,
+                        adapters.is_some(),
                     )
                     .await?
                 else {
@@ -1764,7 +1794,32 @@ impl ExecutionService for DefaultExecutionService {
                             .map(|model| (&model.id, &model.presentation)),
                     );
                 }
-                // 保留上游顺序；映射只选择完整的目标对象，不能跨账号/模型混拼字段
+                // 适配器按公开名称绑定，即使目标相同，别名与原名也可能有不同的原生账号
+                let project =
+                    |model: PublicModelId, source: &crate::routing::ProviderModelDescriptor| {
+                        let route = ModelRouteScope {
+                            client_api_key: client.policy.key_id(),
+                            account_groups: &groups,
+                            extensions: &extensions,
+                            model: model.as_str(),
+                        };
+                        source.for_public_model(
+                            model.clone(),
+                            &contributed_by_model,
+                            |feature, accounts| {
+                                client.snapshot.supports_native_feature(
+                                    kind,
+                                    &source.model,
+                                    feature,
+                                ) && adapters.as_ref().is_none_or(|plan| {
+                                    accounts.iter().any(|account| {
+                                        plan.uses_native_upstream(route, kind, account)
+                                    })
+                                })
+                            },
+                        )
+                    };
+                // 保留上游顺序和目标模型的原生正文
                 let by_id = models
                     .iter()
                     .map(|entry| (entry.model.as_str(), entry))
@@ -1787,11 +1842,7 @@ impl ExecutionService for DefaultExecutionService {
                         continue;
                     }
                     if seen.insert(model.clone()) {
-                        result.push(
-                            source
-                                .content
-                                .for_public_model(model, &contributed_by_model),
-                        );
+                        result.push(project(model, source));
                     }
                 }
                 for model in client.snapshot.public_models_for_provider(kind) {
@@ -1810,11 +1861,7 @@ impl ExecutionService for DefaultExecutionService {
                     }
                     if let Some(source) = by_id.get(target.as_str()) {
                         seen.insert(model.clone());
-                        result.push(
-                            source
-                                .content
-                                .for_public_model(model, &contributed_by_model),
-                        );
+                        result.push(project(model, source));
                     }
                 }
                 // 没有 Provider 目录条目的适配模型仍由当前授权账号贡献

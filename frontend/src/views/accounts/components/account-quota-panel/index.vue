@@ -52,12 +52,20 @@ const creditsOpen = shallowRef(false)
 const profileOpen = shallowRef(false)
 const forecastOpen = shallowRef(false)
 const hasPlanBadge = computed(() => Boolean(props.account.planType) || props.account.authenticationKind === 'api_key')
-// Antigravity 的额度按模型组返回，不能用于整号周/月预测。
-const hasForecast = computed(() => props.account.provider !== 'antigravity' && props.account.authenticationKind !== 'api_key')
 const hasPersonalInfo = computed(() => props.account.capabilities.profile || props.account.capabilities.subscription)
 const needsPeerDiscovery = computed(() => props.account.upstream?.discovered === false)
-const canRefresh = computed(() => props.account.capabilities.quotaRefresh || props.account.upstream != null)
-const hasActions = computed(() => hasPersonalInfo.value || hasForecast.value || canRefresh.value || props.account.capabilities.resetCredits || props.account.capabilities.quotaCredits)
+const emptyQuotaTitle = computed(() => {
+  const { authenticationKind, capabilities, upstream } = props.account
+  if (capabilities.quota || upstream?.discovered)
+    return t('accounts.quota.unobserved')
+  return authenticationKind === 'siwc'
+    ? t('accounts.quota.notProvided')
+    : t('accounts.quota.queryUnsupported')
+})
+const hasActions = computed(() => {
+  const { quotaForecast, quotaRefresh, quotaSettingsSupported, resetCredits, quotaCredits } = props.account.capabilities
+  return hasPersonalInfo.value || quotaForecast || quotaRefresh || quotaSettingsSupported || resetCredits || quotaCredits
+})
 const lastRefreshed = computed(() => {
   const { upstream, quota } = props.account
   if (upstream?.discovered && !upstream.observedAt)
@@ -72,6 +80,10 @@ const lastRefreshed = computed(() => {
 watch(hasPersonalInfo, (available) => {
   if (!available)
     profileOpen.value = false
+})
+watch(() => props.account.capabilities.quotaForecast, (available) => {
+  if (!available)
+    forecastOpen.value = false
 })
 </script>
 
@@ -123,7 +135,7 @@ watch(hasPersonalInfo, (available) => {
           </ZDialog>
         </template>
         <QuotaActionButton
-          v-if="hasForecast"
+          v-if="account.capabilities.quotaForecast"
           :label="t('accounts.quota.forecastWeeklyMonthlyQuota')"
           aria-haspopup="dialog"
           :pressed="forecastOpen"
@@ -132,7 +144,7 @@ watch(hasPersonalInfo, (available) => {
           <ChartNoAxesCombined class="size-3.5" />
         </QuotaActionButton>
         <QuotaActionButton
-          v-if="canRefresh"
+          v-if="account.capabilities.quotaRefresh"
           :label="needsPeerDiscovery ? t('accounts.actions.discoverPeer') : t('accounts.quotaForecast.refreshQuota')"
           :loading="refreshing"
           :disabled="refreshing"
@@ -148,10 +160,7 @@ watch(hasPersonalInfo, (available) => {
     </div>
 
     <div v-if="quotaEntries.length === 0 && !hasUpstreamPool" class="grid flex-1 place-items-center">
-      <ZEmpty
-        :title="!account.capabilities.quota && !account.upstream?.discovered ? t('accounts.quota.queryUnsupported') : t('accounts.quota.unobserved')"
-        surface="none"
-      />
+      <ZEmpty :title="emptyQuotaTitle" surface="none" />
     </div>
     <div v-else class="flex min-h-0 flex-1 flex-col gap-3">
       <ZScrollbar v-if="quotaEntries.length" height="100%" class="-mr-3 [--z-scrollbar-track-inset-block-start:0px]">
@@ -174,7 +183,7 @@ watch(hasPersonalInfo, (available) => {
     :account="account"
   />
   <AccountQuotaForecastModal
-    v-if="hasForecast"
+    v-if="account.capabilities.quotaForecast"
     v-model="forecastOpen"
     :account="account"
     @account-updated="emit('accountUpdated', $event)"

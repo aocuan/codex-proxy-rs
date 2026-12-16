@@ -136,28 +136,6 @@ fn package_retains_the_exact_verified_archive_for_recovery() {
 }
 
 #[tokio::test]
-async fn validated_icon_is_exposed_from_the_digest_bound_archive() {
-    let bytes = package_with_icon("assets/icon.png", "image/png", png(2, 3));
-    let digest = hex::encode(Sha256::digest(&bytes));
-    let inspector = PackageInspector::new(PackageLimits::default(), "1.0.0".parse().unwrap());
-    let artifact = inspector
-        .inspect(bytes, Some(digest.clone()))
-        .await
-        .unwrap();
-    assert_eq!(
-        artifact.metadata.icon,
-        Some(PluginArtifactIcon::Path("assets/icon.png".into()))
-    );
-    let icon = inspector
-        .icon(artifact.archive, digest, PluginIconTheme::Dark)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(icon.content_type, "image/png");
-    assert!(!icon.body.is_empty());
-}
-
-#[tokio::test]
 async fn common_icon_formats_are_verified_and_returned_without_transcoding() {
     for (path, mime, bytes) in [
         ("assets/icon.PNG", "image/png", png(2, 3)),
@@ -197,6 +175,10 @@ async fn common_icon_formats_are_verified_and_returned_without_transcoding() {
             .inspect(archive, Some(digest.clone()))
             .await
             .unwrap_or_else(|error| panic!("{path}: {error:?}"));
+        assert_eq!(
+            artifact.metadata.icon,
+            Some(PluginArtifactIcon::Path(path.into()))
+        );
         for theme in [PluginIconTheme::Light, PluginIconTheme::Dark] {
             let icon = inspector
                 .icon(artifact.archive.clone(), digest.clone(), theme)
@@ -278,29 +260,47 @@ fn icon_content_must_fully_decode_match_its_type_and_fit_dimensions() {
 }
 
 #[test]
-fn manifest_rejects_unknown_fields_before_package_validation() {
-    let manifest = serde_json::json!({
-        "manifestVersion":2,
-        "name": "example",
-        "displayName": "Example",
-        "publisher": "test",
-        "version": "1.0.0",
-        "description": "Example",
-        "license": "MIT",
-        "engines": {"codex-proxy-rs": ">=1.0.0, <2.0.0"},
-        "main": "bin/worker",
-        "runtime": "trustedProcess",
-        "contributes": {},
-        "unknownField": true
-    });
-    let archive = crate::support::archive(BTreeMap::from([(
-        "plugin.json".to_owned(),
-        serde_json::to_vec(&manifest).unwrap(),
-    )]));
-    assert_eq!(
-        ValidatedPackage::read(archive, None, PackageLimits::default()).err(),
-        Some(PackageError::Archive)
-    );
+fn manifest_rejects_unknown_fields_and_duplicate_declarations_before_map_overwrite() {
+    let worker = b"worker";
+    let package = ValidatedPackage::read(
+        crate::support::package(worker),
+        None,
+        PackageLimits::default(),
+    )
+    .unwrap();
+    let manifest = serde_json::to_string(package.manifest()).unwrap();
+    let contribution =
+        r#""management":{"id":"test.example.management","version":2,"stages":["management"]}"#;
+    for (original, replacement) in [
+        (
+            r#""contributes":{}"#,
+            r#""contributes":{},"unknownField":true"#.to_owned(),
+        ),
+        (
+            r#""contributes":{}"#,
+            format!(r#""contributes":{{{contribution},{contribution}}}"#),
+        ),
+        (
+            r#""files":{"#,
+            format!(r#""files":{{"bin/worker":"{}","#, "0".repeat(64)),
+        ),
+        (
+            r#""configurationSchema":{}"#,
+            r#""configurationSchema":{"type":"array","type":"object"}"#.to_owned(),
+        ),
+    ] {
+        let invalid = manifest.replace(original, &replacement);
+        assert_ne!(invalid, manifest);
+        let archive = crate::support::archive(BTreeMap::from([
+            ("plugin.json".into(), invalid.into_bytes()),
+            ("bin/worker".into(), worker.to_vec()),
+        ]));
+        assert_eq!(
+            ValidatedPackage::read(archive, None, PackageLimits::default()).err(),
+            Some(PackageError::Archive),
+            "{replacement}"
+        );
+    }
 }
 
 #[test]
@@ -327,33 +327,5 @@ fn source_manifest_cannot_be_installed_without_package_metadata() {
         Some(PackageError::Manifest(
             gateway_plugin_sdk::ManifestError::Invalid
         ))
-    );
-}
-
-#[test]
-fn duplicate_contribution_keys_are_rejected_before_map_overwrite() {
-    let manifest = br#"{
-        "manifestVersion":2,
-        "name":"example",
-        "displayName":"Example",
-        "publisher":"test",
-        "version":"1.0.0",
-        "description":"Example",
-        "license":"MIT",
-        "engines":{"codex-proxy-rs":"*"},
-        "main":"bin/worker",
-        "runtime":"trustedProcess",
-        "contributes":{
-            "middleware":{"id":"test.example.first","version":4,"stages":["request"]},
-            "middleware":{"id":"test.example.second","version":4,"stages":["request"]}
-        }
-    }"#;
-    let archive = crate::support::archive(BTreeMap::from([(
-        "plugin.json".to_owned(),
-        manifest.to_vec(),
-    )]));
-    assert_eq!(
-        ValidatedPackage::read(archive, None, PackageLimits::default()).err(),
-        Some(PackageError::Archive)
     );
 }

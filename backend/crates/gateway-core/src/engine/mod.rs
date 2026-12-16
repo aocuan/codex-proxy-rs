@@ -20,6 +20,7 @@ mod prompt_rewrite;
 pub mod provider;
 mod recent_request_persistence;
 pub mod response_control;
+mod retry;
 pub mod upstream_adapter;
 
 use crate::lifecycle::{Deadline, LeaseGuard};
@@ -43,7 +44,7 @@ use crate::account::{
 };
 use crate::engine::continuation::{ContinuationBinding, NativeContinuationPin};
 use crate::error::{
-    GatewayError, ProviderConnectionObservation, ProviderError, ProviderErrorKind, StoreError,
+    self, GatewayError, ProviderConnectionObservation, ProviderError, ProviderErrorKind, StoreError,
 };
 use crate::event::ProviderEvent;
 use crate::identity::ProviderKind;
@@ -1225,6 +1226,7 @@ pub struct ModelRequestFinalization {
     pub upstream_request_id: Option<String>,
     pub upstream_response_id: Option<String>,
     pub upstream_transport: Option<String>,
+    pub session_transport_recovery: Option<observation::SessionTransportRecovery>,
     pub http_version: Option<String>,
     pub websocket_pool: Option<String>,
     pub service_tier: Option<String>,

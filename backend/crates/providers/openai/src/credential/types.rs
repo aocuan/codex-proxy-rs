@@ -1,5 +1,6 @@
 //! Codex credential 的 Provider-owned 明文结构与安全运行时值对象
 
+use super::ResponsesTransport;
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -327,49 +328,31 @@ impl fmt::Debug for CodexCookie {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponsesTransport {
-    #[default]
-    Http,
-    PreferWebsocket,
-}
-
-impl ResponsesTransport {
-    pub(crate) const fn oauth_default() -> Self {
-        Self::PreferWebsocket
-    }
-
-    fn is_oauth_default(&self) -> bool {
-        *self == Self::oauth_default()
-    }
-}
-
 pub const CODEX_AUTHENTICATION_KIND_OAUTH: &str = "oauth";
 
 /// Codex OAuth 对 `provider_credentials_json` 的完整明文 schema
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodexOAuthCredentialData {
-    // 默认值不扩展旧凭据 JSON，恢复 WS 优先后仍可由旧版本读取
+    // 存储省略已知默认值，导出由账号文件单独展开
     #[serde(
         default = "ResponsesTransport::oauth_default",
         skip_serializing_if = "ResponsesTransport::is_oauth_default"
     )]
     pub transport: ResponsesTransport,
     pub schema_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<CodexCredentialPrincipal>,
     pub installation_id: String,
     pub access_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_client_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
     #[serde(default)]
     pub cookies: Vec<CodexCookie>,
 }
@@ -387,8 +370,8 @@ impl fmt::Debug for CodexOAuthCredentialData {
                 &self.refresh_token.as_ref().map(|_| "<redacted>"),
             )
             .field("id_token", &self.id_token.as_ref().map(|_| "<redacted>"))
-            .field("oauth_client_id", &self.oauth_client_id)
-            .field("oauth_scope", &self.oauth_scope)
+            .field("client_id", &self.client_id.as_ref().map(|_| "<redacted>"))
+            .field("scopes", &self.scopes.as_ref().map(|_| "<redacted>"))
             .field("cookies", &self.cookies)
             .finish()
     }
@@ -399,6 +382,7 @@ impl fmt::Debug for CodexOAuthCredentialData {
 #[serde(untagged)]
 pub enum CodexCredentialData {
     OAuth(CodexOAuthCredentialData),
+    Siwc(super::SiwcCredential),
     ApiKey(super::api_key::ApiKeyCredentialData),
 }
 
@@ -407,6 +391,7 @@ impl CodexCredentialData {
     pub const fn authentication_kind(&self) -> &'static str {
         match self {
             Self::OAuth(_) => CODEX_AUTHENTICATION_KIND_OAUTH,
+            Self::Siwc(_) => super::SIWC,
             Self::ApiKey(_) => super::api_key::CODEX_AUTHENTICATION_KIND_API_KEY,
         }
     }
@@ -415,6 +400,7 @@ impl CodexCredentialData {
     pub fn installation_id(&self) -> &str {
         match self {
             Self::OAuth(data) => &data.installation_id,
+            Self::Siwc(data) => &data.installation_id,
             Self::ApiKey(data) => &data.installation_id,
         }
     }
@@ -423,14 +409,14 @@ impl CodexCredentialData {
     pub fn cookies(&self) -> &[CodexCookie] {
         match self {
             Self::OAuth(data) => &data.cookies,
-            Self::ApiKey(_) => &[],
+            Self::ApiKey(_) | Self::Siwc(_) => &[],
         }
     }
 
     pub fn cookies_mut(&mut self) -> Option<&mut Vec<CodexCookie>> {
         match self {
             Self::OAuth(data) => Some(&mut data.cookies),
-            Self::ApiKey(_) => None,
+            Self::ApiKey(_) | Self::Siwc(_) => None,
         }
     }
 
@@ -438,21 +424,23 @@ impl CodexCredentialData {
     pub fn oauth(&self) -> Option<&CodexOAuthCredentialData> {
         match self {
             Self::OAuth(data) => Some(data),
-            Self::ApiKey(_) => None,
+            Self::ApiKey(_) | Self::Siwc(_) => None,
         }
     }
 
     pub fn oauth_mut(&mut self) -> Option<&mut CodexOAuthCredentialData> {
         match self {
             Self::OAuth(data) => Some(data),
-            Self::ApiKey(_) => None,
+            Self::ApiKey(_) | Self::Siwc(_) => None,
         }
     }
 
     #[must_use]
     pub fn has_refresh_token(&self) -> bool {
-        self.oauth()
-            .is_some_and(|data| data.refresh_token.is_some())
+        matches!(self, Self::Siwc(_))
+            || self
+                .oauth()
+                .is_some_and(|data| data.refresh_token.is_some())
     }
 }
 
@@ -461,6 +449,7 @@ impl fmt::Debug for CodexCredentialData {
         match self {
             Self::OAuth(data) => data.fmt(formatter),
             Self::ApiKey(data) => data.fmt(formatter),
+            Self::Siwc(_) => formatter.write_str("Siwc([REDACTED])"),
         }
     }
 }

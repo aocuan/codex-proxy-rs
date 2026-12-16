@@ -49,7 +49,7 @@ export interface AccountProtectionRule {
 }
 
 export interface AccountQuota {
-  modelRateLimits: { model: string, until: string, untilDisplay: string }[]
+  modelRateLimits: { model: string, until: string, untilDisplay: string, recoveryProbeRequired: boolean }[]
   refreshedAt: string | null
   refreshedAtRelative: RelativeTimeView | null
   refreshedAtDisplay: string
@@ -160,7 +160,10 @@ export interface AccountHealth {
   planChanges: { from: string, to: string, atDisplay: string }[]
 }
 
+export type DaybreakTier = 'blue' | 'red'
+
 export interface Account {
+  daybreak?: DaybreakTier[]
   health?: AccountHealth
   scheduleDuty?: 'onDuty' | 'offDuty' | 'quotaReached'
   platformIcon?: string | null
@@ -236,6 +239,7 @@ export interface AccountCapabilities {
   quotaCredits: boolean
   quota: boolean
   quotaRefresh: boolean
+  quotaForecast: boolean
   profile: boolean
   subscription: boolean
   avatar: boolean

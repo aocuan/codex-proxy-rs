@@ -609,6 +609,7 @@ async fn model_router_can_delegate_after_a_managed_http_side_effect() {
 fn candidate(id: &str, weight: u16) -> AccountCandidate {
     AccountCandidate {
         inherited_concurrency: None,
+        planned_weekly_reset: None,
         account: ProviderAccount::new(
             ProviderAccountId::new(id).unwrap(),
             ProviderKind::new("example").unwrap(),
@@ -631,7 +632,7 @@ fn candidate(id: &str, weight: u16) -> AccountCandidate {
             recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
-            daily_used_percent: None,
+            shift_usage: None,
             quota_reset_windows: None,
             quota_remaining_rank: None,
             cooldown: None,

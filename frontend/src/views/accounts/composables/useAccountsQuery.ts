@@ -84,6 +84,25 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     onCleanup(() => clearTimeout(timer))
   })
 
+  let lastVisibleCheck = Date.now()
+  function refreshTimedAccounts() {
+    // 给后台复查和一次重试留出时间，切回页面时也覆盖隐藏期间到期的窗口
+    const since = lastVisibleCheck - 10 * 60_000
+    const now = Date.now()
+    lastVisibleCheck = now
+    // 到达探测时间仍需等待后台确认，沿用可见页面的低频回读
+    const shouldRefresh = query.items.value.some(account => account.scheduleDuty
+      || account.quota.modelRateLimits?.some(limit => limit.recoveryProbeRequired && Date.parse(limit.until) <= now)
+      || account.quota.windows.some((window) => {
+        if (!window.resetAt || (!window.limitReached && (window.usedPercent ?? 0) <= 0))
+          return false
+        const reset = Date.parse(window.resetAt)
+        return reset > since && reset <= now
+      }))
+    if (shouldRefresh)
+      void refreshAccounts(true)
+  }
+
   function handlePageChange(page: number) {
     void query.execute({ page })
   }
@@ -131,9 +150,9 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
   watch([visibility, refreshInterval], ([visible, interval], [previousVisibility]) => {
     poll.pause()
     if (visible === 'visible' && interval !== '0') {
-      // 排班状态随列表轮询，页面重新可见时立即校准
-      if (previousVisibility === 'hidden' && query.items.value.some(account => account.scheduleDuty))
-        void refreshAccounts(true)
+      // 已有轮询间隔不超过一分钟，切回页面时再校准排班、额度和模型限流
+      if (previousVisibility === 'hidden')
+        refreshTimedAccounts()
       poll.resume()
     }
   }, { immediate: true })

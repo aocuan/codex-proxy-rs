@@ -605,7 +605,7 @@ impl QuotaState {
     }
 }
 
-/// 对外唯一的账号状态
+/// 账号状态分类，整号状态不包含模型维度的冷却
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccountStatus {
     Normal,
@@ -687,6 +687,8 @@ pub enum AccountCooldownKind {
     /// 上游 429 临时限流；默认类别，兼容升级前未标记的存量 key
     #[default]
     RateLimit,
+    /// 仅作用于本次选号的目标模型，到期后仍须探测成功
+    ModelQuotaProbe,
     /// 容量类错误高频触发后由熔断策略写入的自动冻结
     CapacityFreeze,
     /// 到期后仍阻止调度，必须由恢复探测成功或管理员恢复解除
@@ -702,6 +704,7 @@ impl AccountCooldownKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RateLimit => "rate_limit",
+            Self::ModelQuotaProbe => "model_quota_probe",
             Self::CapacityFreeze => "capacity_freeze",
             Self::CapacityFreezeProbe => "capacity_freeze_probe",
             Self::ErrorProtection => "error_protection",
@@ -722,13 +725,17 @@ impl AccountCooldownKind {
 
     #[must_use]
     pub const fn requires_probe(self) -> bool {
-        matches!(self, Self::CapacityFreezeProbe | Self::ErrorProtectionProbe)
+        matches!(
+            self,
+            Self::CapacityFreezeProbe | Self::ErrorProtectionProbe | Self::ModelQuotaProbe
+        )
     }
 
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "rate_limit" => Some(Self::RateLimit),
+            "model_quota_probe" => Some(Self::ModelQuotaProbe),
             "capacity_freeze" => Some(Self::CapacityFreeze),
             "capacity_freeze_probe" => Some(Self::CapacityFreezeProbe),
             "error_protection" => Some(Self::ErrorProtection),
@@ -761,7 +768,7 @@ impl From<SystemTime> for AccountCooldown {
     }
 }
 
-/// 唯一状态解析器的完整输入事实
+/// 整号状态的输入事实
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountStatusFacts {
     pub health: Option<std::sync::Arc<super::AccountHealth>>,
@@ -775,7 +782,7 @@ pub struct AccountStatusFacts {
     pub last_error_message: Option<String>,
 }
 
-/// 唯一状态解析器的输出
+/// 账号状态及其错误或整号冷却详情
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountStatusProjection {
     pub status: AccountStatus,
@@ -785,7 +792,7 @@ pub struct AccountStatusProjection {
     pub cooldown: Option<AccountCooldown>,
 }
 
-/// 从独立事实派生唯一、互斥的对外状态
+/// 从独立事实派生整号状态，模型限制由具体请求或管理视图另行判断
 #[must_use]
 pub fn resolve_account_status(
     facts: &AccountStatusFacts,

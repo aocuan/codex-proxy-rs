@@ -466,6 +466,101 @@ async fn none_effort_follows_the_selected_models_catalog_on_both_transports() {
 }
 
 #[tokio::test]
+async fn default_cyber_follows_the_oauth_models_catalog_on_both_transports() {
+    for (programs, standard) in [
+        (None, false),
+        (Some(Value::Null), false),
+        (Some(json!({})), false),
+        (Some(json!({"cyber": null})), false),
+        (Some(json!({"cyber": []})), false),
+        (
+            Some(json!({"cyber": ["daybreak_blue", "daybreak_red"]})),
+            false,
+        ),
+        (Some(json!({"cyber": ["standard", "daybreak_blue"]})), true),
+    ] {
+        let mut model = json!({"slug":"gpt-5.4", "display_name":"target"});
+        if let Some(programs) = programs {
+            model["available_access_programs"] = programs;
+        }
+        let catalog = json!({"models":[
+            {"slug":"client-alias", "display_name":"alias",
+             "available_access_programs":{"cyber":["standard"]}},
+            model
+        ]});
+        for api_key in [false, true] {
+            for websocket in [false, true] {
+                let sent = capture_downstream_with_settings(
+                    json!({"model":"client-alias", "input":"hello"}),
+                    api_key,
+                    websocket,
+                    false,
+                    None,
+                    Default::default(),
+                    Some(catalog.clone()),
+                )
+                .await;
+                assert_eq!(sent["model"], "gpt-5.4");
+                assert_eq!(
+                    sent.get("access_programs"),
+                    (standard && !api_key).then_some(&json!({"cyber":"standard"})),
+                    "api_key={api_key}, websocket={websocket}, catalog={catalog}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_cyber_programs_are_preserved_on_both_transports() {
+    let catalog = json!({"models":[{"slug":"gpt-5.4", "display_name":"target",
+        "available_access_programs":{"cyber":["standard","daybreak_blue","daybreak_red"]}}]});
+    for programs in [
+        Value::Null,
+        json!({}),
+        json!({"cyber":"standard"}),
+        json!({"cyber":"daybreak_blue"}),
+        json!({"cyber":"daybreak_red"}),
+        json!({"cyber":"future", "other":{"enabled":true}}),
+    ] {
+        for api_key in [false, true] {
+            for websocket in [false, true] {
+                let sent = capture_downstream_with_settings(
+                    json!({"model":"gpt-5.4", "input":"hello", "access_programs":programs}),
+                    api_key,
+                    websocket,
+                    false,
+                    None,
+                    Default::default(),
+                    Some(catalog.clone()),
+                )
+                .await;
+                assert_eq!(sent["access_programs"], programs);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prewarm_and_unknown_catalog_do_not_invent_cyber_programs() {
+    let catalog = json!({"models":[{"slug":"gpt-5.4", "display_name":"target",
+        "available_access_programs":{"cyber":["standard"]}}]});
+    for (generate, catalog) in [(false, Some(catalog)), (true, None)] {
+        let sent = capture_downstream_with_settings(
+            json!({"model":"gpt-5.4", "input":[], "generate":generate}),
+            false,
+            true,
+            false,
+            None,
+            Default::default(),
+            catalog,
+        )
+        .await;
+        assert!(sent.get("access_programs").is_none(), "generate={generate}");
+    }
+}
+
+#[tokio::test]
 async fn responses_service_tiers_reach_each_upstream_on_both_transports() {
     for tier in [
         None,
@@ -489,5 +584,69 @@ async fn responses_service_tiers_reach_each_upstream_on_both_transports() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn automatic_recovery_uses_the_lowest_advertised_effort_only() {
+    for (levels, expected) in [
+        (Some(vec!["high", "minimal", "low"]), json!("minimal")),
+        (Some(vec!["medium", "low"]), json!("low")),
+        (Some(vec!["low", "none"]), json!("none")),
+        (Some(vec![]), Value::Null),
+        (None, json!("none")),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let id = "acct_provider_contract";
+        create_account(&store, id).await;
+        let levels = levels.map(|levels| {
+            levels
+                .into_iter()
+                .map(|effort| json!({"effort":effort}))
+                .collect::<Vec<_>>()
+        });
+        seed_account_catalog(
+            &store,
+            id,
+            0,
+            json!({"models":[
+                {"slug":"gpt-5.4","display_name":"target","supported_reasoning_levels":levels}
+            ]}),
+        )
+        .await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let provider = provider_with_catalog_and_base_url(&store, server.uri()).await;
+        let account = store.account(id).unwrap().id().clone();
+        for target in [
+            AccountProbeTarget::FreezeRecovery(account.clone()),
+            AccountProbeTarget::ConnectionTest(account),
+        ] {
+            let mut stream = Arc::clone(&provider)
+                .execute(
+                    planned_request("openai", http_generate_operation()),
+                    probe_context("req_model_quota_effort", target),
+                )
+                .await
+                .unwrap();
+            while let Some(event) = stream.next().await {
+                event.unwrap();
+            }
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            captured_request_body(&requests[0])["reasoning"]["effort"],
+            expected
+        );
+        assert_eq!(
+            captured_request_body(&requests[1])["reasoning"]["effort"],
+            Value::Null
+        );
     }
 }

@@ -7,13 +7,9 @@ import { t } from '@/i18n'
 
 import { errorReasonLabels, statusLabels, statusTones } from '../../constants'
 
-type AccountStatusDisplayMode = AccountStatus | 'refresh_backoff'
-
 type AccountStatusTone = (typeof statusTones)[AccountStatus]
 
-interface AccountStatusDisplayDefinition {
-  tone: AccountStatusTone
-  label: string
+interface AccountStatusDetail {
   title?: string
   description: string
   recoveryHint: string
@@ -28,7 +24,6 @@ interface AccountStatusStyle {
 }
 
 interface AccountStatusPresentation {
-  mode: AccountStatusDisplayMode
   statusStyle: AccountStatusStyle
   label: string
   title: string
@@ -39,7 +34,7 @@ interface AccountStatusPresentation {
   errorText: string | null
   times: { key: string, label: string, value: string }[]
   protectionRules: AccountProtectionRule[]
-  modelRateLimits: { model: string, remaining: string, untilDisplay: string }[]
+  modelRateLimits: { model: string, reason: string, timing: string, untilDisplay: string }[]
   triggerLabel: string
 }
 
@@ -92,10 +87,8 @@ const statusStyles: Record<AccountStatusTone, AccountStatusStyle> = {
   },
 }
 
-const displayDefinitions = computed<Record<AccountStatusDisplayMode, AccountStatusDisplayDefinition>>(() => ({
+const details = computed<Record<AccountStatus | 'refresh_backoff', AccountStatusDetail>>(() => ({
   quota_paused: {
-    tone: statusTones.quota_paused,
-    label: statusLabels.value.quota_paused,
     description: t('accounts.quotaSettings.reached', {
       windows: t('accounts.quota.general'),
     }),
@@ -103,44 +96,32 @@ const displayDefinitions = computed<Record<AccountStatusDisplayMode, AccountStat
     icon: Gauge,
   },
   refresh_backoff: {
-    tone: 'warning',
-    label: t('accounts.status.retreating'),
     title: t('accounts.status.oauthRefreshBackoff'),
     description: t('accounts.status.refreshFailedHelp'),
     recoveryHint: t('accounts.status.retryScheduledHelp'),
     icon: Timer,
   },
   normal: {
-    tone: statusTones.normal,
-    label: statusLabels.value.normal,
     description: t('accounts.status.attentionHelp'),
     recoveryHint: t('accounts.status.retestHelp'),
     icon: CircleCheck,
   },
   quota_exhausted: {
-    tone: statusTones.quota_exhausted,
-    label: statusLabels.value.quota_exhausted,
     description: t('accounts.status.attentionHelp'),
     recoveryHint: t('accounts.status.retestHelp'),
     icon: Gauge,
   },
   rate_limited: {
-    tone: statusTones.rate_limited,
-    label: statusLabels.value.rate_limited,
     description: t('accounts.status.rateLimitedHelp'),
     recoveryHint: t('accounts.status.cooldownHelp'),
     icon: Timer,
   },
   disabled: {
-    tone: statusTones.disabled,
-    label: statusLabels.value.disabled,
     description: t('accounts.status.attentionHelp'),
     recoveryHint: t('accounts.status.retestHelp'),
     icon: Power,
   },
   error: {
-    tone: statusTones.error,
-    label: statusLabels.value.error,
     description: t('accounts.status.credentialsHelp'),
     recoveryHint: t('accounts.status.retestHelp'),
     icon: AlertTriangle,
@@ -156,29 +137,67 @@ const errorRecoveryHints = computed<Record<AccountErrorReason, string>>(() => ({
   account_banned: t('accounts.status.upstreamRestrictionHelp'),
 }))
 
+const healthReasons = computed(() => ({
+  plan_downgrade: {
+    title: t('accounts.health.reasons.plan_downgrade'),
+    recoveryHint: t('accounts.health.hints.plan_downgrade'),
+  },
+  stale: {
+    title: t('accounts.health.reasons.stale'),
+    recoveryHint: t('accounts.health.hints.stale'),
+  },
+  connection: {
+    title: t('accounts.health.reasons.connection'),
+    recoveryHint: t('accounts.health.hints.connection'),
+  },
+  proxy_connection: {
+    title: t('accounts.health.reasons.proxy_connection'),
+    recoveryHint: t('accounts.health.hints.proxy_connection'),
+  },
+  authorization: {
+    title: t('accounts.health.reasons.authorization'),
+    recoveryHint: t('accounts.health.hints.authorization'),
+  },
+  account_blocked: {
+    title: t('accounts.health.reasons.account_blocked'),
+    recoveryHint: t('accounts.health.hints.account_blocked'),
+  },
+}))
+
 export function resolveAccountStatusPresentation(
   input: AccountStatusPresentationInput,
 ): AccountStatusPresentation {
-  const health = input.health
+  const { status, quota, health } = input
   const paused = input.errorReason === 'health_check' && health?.pauseReason
-  const isBackoff = !paused && input.status !== 'disabled'
+  const pending = health && status === 'normal' && (health.needsVerification || health.connectionFailures > 0)
+  const label = paused
+    ? t('accounts.health.paused')
+    : pending
+      ? t('accounts.health.pending')
+      : statusLabels.value[status]
+  const isBackoff = !paused && status !== 'disabled'
     && input.nextRefreshAt !== null
     && Date.parse(input.nextRefreshAt) > input.now
-  const mode: AccountStatusDisplayMode = isBackoff && input.status !== 'quota_paused'
-    ? 'refresh_backoff'
-    : input.status
-  const quota = input.quota
   const modelRateLimits = (quota?.modelRateLimits ?? []).map((limit) => {
     const seconds = Math.max(0, Math.ceil((Date.parse(limit.until) - input.now) / 1000))
     return {
       model: limit.model,
-      remaining: seconds > 0
-        ? t('accounts.status.modelCooldownRemaining', { seconds })
-        : t('accounts.status.modelCooldownEnded'),
-      untilDisplay: limit.untilDisplay,
+      reason: limit.recoveryProbeRequired
+        ? t('accounts.status.modelQuotaReached')
+        : t('accounts.status.modelRateLimited'),
+      timing: limit.recoveryProbeRequired
+        ? seconds > 0
+          ? t('accounts.status.nextModelProbe')
+          : t('accounts.status.modelProbePending')
+        : seconds > 0
+          ? t('accounts.status.modelCooldownRemaining', { seconds })
+          : t('accounts.status.modelCooldownEnded'),
+      untilDisplay: seconds > 0
+        ? limit.untilDisplay
+        : '',
     }
   })
-  const pausedWindows = mode === 'quota_paused' && quota
+  const pausedWindows = status === 'quota_paused' && quota
     ? quota.pausedWindows.map((key) => {
         const window = quota.windows.find(w => w.key === key)
         return {
@@ -190,34 +209,50 @@ export function resolveAccountStatusPresentation(
         }
       })
     : []
-  const isProtected = mode === 'rate_limited' && input.rateLimitReason === 'error_protection'
+  const isProtected = status === 'rate_limited' && input.rateLimitReason === 'error_protection'
   const waitsForProbe = isProtected && input.recoveryProbeRequired
-  const base = isProtected
-    ? {
-        ...displayDefinitions.value.rate_limited,
-        label: t('accounts.status.errorProtection'),
-        description: t('accounts.status.protectionFailuresHelp'),
-        recoveryHint: waitsForProbe
-          ? t('accounts.status.recoveryProbeHelp')
-          : t('accounts.status.recoveryHelp'),
-      }
-    : mode === 'rate_limited' && modelRateLimits.length && !quota?.rateLimitedUntil
-      ? {
-          ...displayDefinitions.value.rate_limited,
-          description: '',
-        }
-      : displayDefinitions.value[mode]
-  const definition = healthStatus(base, mode, health, paused || null)
+  const detail = status === 'normal' && isBackoff
+    ? details.value.refresh_backoff
+    : details.value[status]
+  let { title = label, description, recoveryHint } = detail
+  if (paused) {
+    title = healthReasons.value[paused].title
+    recoveryHint = healthReasons.value[paused].recoveryHint
+    description = ''
+  }
+  else if (health && status === 'normal' && !isBackoff) {
+    title = t('accounts.health.details')
+    description = ''
+    recoveryHint = pending
+      ? t('accounts.health.recheck')
+      : ''
+  }
+  else if (isProtected) {
+    title = t('accounts.status.errorProtection')
+    description = t('accounts.status.protectionFailuresHelp')
+    recoveryHint = waitsForProbe
+      ? t('accounts.status.recoveryProbeHelp')
+      : t('accounts.status.recoveryHelp')
+  }
+  else if (status === 'rate_limited' && modelRateLimits.length && !quota?.rateLimitedUntil) {
+    description = t('accounts.status.modelLimitScope')
+    if (quota?.modelRateLimits.some(limit => limit.recoveryProbeRequired))
+      recoveryHint = t('accounts.status.modelProbeHelp')
+  }
+  else if (status === 'error' && input.errorReason) {
+    title = errorReasonLabels.value[input.errorReason]
+    recoveryHint = isBackoff && input.errorReason === 'access_token_expired'
+      ? t('accounts.status.retryScheduledHelp')
+      : errorRecoveryHints.value[input.errorReason]
+  }
+  else if (pausedWindows.length) {
+    description = t('accounts.quotaSettings.reached', {
+      windows: pausedWindows.map(w => w.label).join(' / '),
+    })
+  }
   const nextRefreshDisplay = isBackoff ? input.nextRefreshAtDisplay : null
-  const reasonLabel = input.errorReason ? errorReasonLabels.value[input.errorReason] : null
-  const title = definition.title ?? reasonLabel ?? definition.label
-  const description = pausedWindows.length
-    ? t('accounts.quotaSettings.reached', {
-        windows: pausedWindows.map(w => w.label).join(' / '),
-      })
-    : definition.description
   const times: AccountStatusPresentation['times'] = []
-  if (mode === 'rate_limited' && input.rateLimitRecoveryDisplay) {
+  if (status === 'rate_limited' && input.rateLimitRecoveryDisplay) {
     times.push({
       key: 'cooldown',
       label: waitsForProbe
@@ -271,33 +306,37 @@ export function resolveAccountStatusPresentation(
   if (nextRefreshDisplay) {
     times.push({
       key: 'refresh',
-      label: t('accounts.status.tryNextTime'),
+      label: t('accounts.status.refreshRetry'),
       value: nextRefreshDisplay,
     })
   }
-  const recoveryHint = !paused && mode !== 'refresh_backoff'
-    && mode !== 'rate_limited'
-    && input.errorReason
-    ? errorRecoveryHints.value[input.errorReason]
-    : definition.recoveryHint
-  const hasDetail = !!health || input.status === 'error' || mode === 'rate_limited' || isBackoff || mode === 'quota_paused' || modelRateLimits.length > 0
+  const hasDetail = !!health
+    || status === 'error'
+    || status === 'rate_limited'
+    || status === 'quota_paused'
+    || isBackoff
+    || modelRateLimits.length > 0
   const retry = nextRefreshDisplay
     ? t('accounts.status.nextAttempt', { nextRefreshDisplay })
     : ''
   const triggerLabel = t('accounts.status.clickOrFocusToViewDetails', {
-    title,
-    description: description || modelRateLimits.map(limit => limit.model).join(' / '),
+    title: title === label
+      ? label
+      : `${label} · ${title}`,
+    description: [
+      description,
+      ...modelRateLimits.map(limit => limit.model),
+    ].filter(Boolean).join(' · '),
     retry,
   })
 
   return {
-    mode,
-    statusStyle: statusStyles[definition.tone],
-    label: definition.label,
+    statusStyle: statusStyles[pending ? 'warning' : statusTones[status]],
+    label,
     title,
     description,
     recoveryHint,
-    icon: definition.icon,
+    icon: pending ? AlertTriangle : detail.icon,
     hasDetail,
     errorText: input.errorMessage || null,
     times,
@@ -306,66 +345,5 @@ export function resolveAccountStatusPresentation(
       ? input.protectionRules
       : [],
     triggerLabel,
-  }
-}
-
-const healthReasons = computed(() => ({
-  plan_downgrade: {
-    title: t('accounts.health.reasons.plan_downgrade'),
-    recoveryHint: t('accounts.health.hints.plan_downgrade'),
-  },
-  stale: {
-    title: t('accounts.health.reasons.stale'),
-    recoveryHint: t('accounts.health.hints.stale'),
-  },
-  connection: {
-    title: t('accounts.health.reasons.connection'),
-    recoveryHint: t('accounts.health.hints.connection'),
-  },
-  proxy_connection: {
-    title: t('accounts.health.reasons.proxy_connection'),
-    recoveryHint: t('accounts.health.hints.proxy_connection'),
-  },
-  authorization: {
-    title: t('accounts.health.reasons.authorization'),
-    recoveryHint: t('accounts.health.hints.authorization'),
-  },
-  account_blocked: {
-    title: t('accounts.health.reasons.account_blocked'),
-    recoveryHint: t('accounts.health.hints.account_blocked'),
-  },
-}))
-
-function healthStatus(
-  base: AccountStatusDisplayDefinition,
-  mode: AccountStatusDisplayMode,
-  health: AccountHealth | undefined,
-  issue: AccountHealth['pauseReason'],
-): AccountStatusDisplayDefinition {
-  if (!health)
-    return base
-  if (issue) {
-    return {
-      ...base,
-      label: t('accounts.health.paused'),
-      ...healthReasons.value[issue],
-      description: '',
-    }
-  }
-  if (mode !== 'normal')
-    return base
-  const warning = health.needsVerification || health.connectionFailures > 0
-  return {
-    ...base,
-    label: warning
-      ? t('accounts.health.pending')
-      : base.label,
-    title: t('accounts.health.details'),
-    tone: warning ? 'warning' : base.tone,
-    icon: warning ? AlertTriangle : base.icon,
-    description: '',
-    recoveryHint: warning
-      ? t('accounts.health.recheck')
-      : '',
   }
 }

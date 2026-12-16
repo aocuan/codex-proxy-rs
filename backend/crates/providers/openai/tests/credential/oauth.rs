@@ -115,6 +115,7 @@ impl AuthorizationCodeExchanger for Exchanger {
                 id_token: None,
             },
             id_token: SecretString::from(self.id_token.clone()),
+            scopes: Some(vec!["openid".into(), "profile".into()]),
         })
     }
 }
@@ -567,7 +568,8 @@ async fn reauthorization_binds_the_selected_slot_to_the_new_oauth_account() {
         CodexCredentialAdmin,
         profile(),
         crate::support::runtime_policy(),
-    );
+    )
+    .with_oauth_client_id("test-reauth-client");
     let started = service
         .start_authorization(StartCodexOAuthAuthorization {
             mutation: reauthorization_mutation(account_id.clone(), "reauth-request"),
@@ -605,6 +607,9 @@ async fn reauthorization_binds_the_selected_slot_to_the_new_oauth_account() {
     assert_eq!(rotation.profile.plan_type.as_deref(), Some("plus"));
     let credential = rotation.credential.into_parts();
     assert!(!credential.preserve_profile);
+    let stored = credential.credential.expose_to_provider();
+    assert_eq!(stored["client_id"], "test-reauth-client");
+    assert_eq!(stored["scopes"], serde_json::json!(["openid", "profile"]));
     let runtime = CodexCredentialCodec::decode(&credential.credential).unwrap();
     assert!(runtime.principal.is_none());
     assert_eq!(
@@ -647,6 +652,9 @@ async fn first_exchange_persists_the_installation_id_without_reusing_it_as_the_s
     };
     let runtime = CodexCredentialCodec::decode(&account.credential).expect("stored credential");
 
+    let stored = account.credential.expose_to_provider();
+    assert!(stored["client_id"].is_string());
+    assert_eq!(stored["scopes"], serde_json::json!(["openid", "profile"]));
     assert_eq!(runtime.installation_id, pending_installation_id);
     assert_ne!(runtime.installation_id, surface_stable_id);
 }
@@ -710,4 +718,174 @@ async fn first_exchange_permits_missing_identity_claims_but_requires_a_parseable
         .await
         .expect_err("official local payload parsing rejects malformed id tokens");
     assert!(matches!(error, CodexOAuthAdminError::TokenRejected));
+}
+
+#[tokio::test]
+async fn siwc_registration_requires_a_separate_agent_name_before_creating_a_flow() {
+    let pending = Arc::new(PendingStore::default());
+    let service = CodexOAuthAdminService::new(
+        pending.clone(),
+        Arc::new(Exchanger {
+            id_token: String::new(),
+        }),
+        Arc::new(MemoryAccountStore::default()),
+        CodexCredentialAdmin,
+        profile(),
+        crate::support::runtime_policy(),
+    );
+    for agent_name in [None, Some("  "), Some("bad\nname")] {
+        let mutation = mutation()
+            .with_authentication_kind(Some("siwc".into()))
+            .with_agent_name(agent_name.map(str::to_owned));
+        assert!(matches!(
+            service
+                .start_authorization(StartCodexOAuthAuthorization { mutation })
+                .await,
+            Err(CodexOAuthAdminError::InvalidInput)
+        ));
+    }
+    assert!(pending.pending.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn siwc_registration_preserves_pkce_and_rejects_ambiguous_callbacks() {
+    use secrecy::ExposeSecret;
+    use sha2::{Digest, Sha256};
+    let host_id = Uuid::new_v4();
+    for callback in [
+        "http://127.0.0.1:1455/auth/callback?code=test",
+        "http://127.0.0.1:1455/auth/callback?code=test&client_id=dynamic_agent_client",
+        "http://127.0.0.1:1455/auth/callback?code=test&client_id=a&client_id=b",
+        "http://127.0.0.1:1455/auth/callback?code=test&client_id=a&error=access_denied",
+        "http://127.0.0.1:1455/auth/callback?code=test&client_id=a&state=second",
+        "http://localhost:1455/auth/callback?code=test&client_id=a",
+        "http://127.0.0.1:1455/other?code=test&client_id=a",
+    ] {
+        let pending = Arc::new(PendingStore::default());
+        let service = CodexOAuthAdminService::new(
+            pending.clone(),
+            Arc::new(Exchanger {
+                id_token: String::new(),
+            }),
+            Arc::new(MemoryAccountStore::default()),
+            CodexCredentialAdmin,
+            profile(),
+            crate::support::runtime_policy(),
+        )
+        .with_siwc_host_id(host_id);
+        let mutation = mutation()
+            .with_authentication_kind(Some("siwc".into()))
+            .with_agent_name(Some("  工作台 & QA + #1  ".into()));
+        let mutation = PendingAuthorizationMutation::from_storage_v1(serde_json::Value::Object(
+            mutation.to_storage_v1(),
+        ))
+        .unwrap();
+        let started = service
+            .start_authorization(StartCodexOAuthAuthorization { mutation })
+            .await
+            .unwrap();
+        let url = Url::parse(&started.authorization_url).unwrap();
+        assert_eq!(
+            &url[..url::Position::AfterPath],
+            "https://auth.openai.com/api/accounts/authorize"
+        );
+        let params = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+        assert_eq!(params["client_id"], "dynamic_agent_client");
+        assert_eq!(params["agent_name_hint"], "工作台 & QA + #1");
+        assert!(
+            !params
+                .values()
+                .any(|value| value.contains("new OAuth account"))
+        );
+        assert_eq!(params["ext_agent_host_id"], host_id.urn().to_string());
+        assert_eq!(params["resource"], "https://api.openai.com/v1");
+        assert_eq!(
+            params["scope"],
+            "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+        );
+        assert_eq!(
+            params["redirect_uri"],
+            "http://127.0.0.1:1455/auth/callback"
+        );
+        assert_eq!(params["code_challenge_method"], "S256");
+        {
+            let lock = pending.pending.lock().unwrap();
+            let stored = lock.as_ref().unwrap();
+            assert_eq!(params["nonce"], stored.nonce.expose_secret());
+            assert_eq!(
+                params["code_challenge"],
+                URL_SAFE_NO_PAD.encode(Sha256::digest(
+                    stored.code_verifier.expose_secret().as_bytes()
+                ))
+            );
+        }
+        let result = service
+            .complete_authorization(CompleteCodexOAuthAuthorization {
+                owner_ref: "test-owner".into(),
+                flow_id: started.flow_id,
+                callback_url: SecretString::from(format!("{callback}&state={}", params["state"])),
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(CodexOAuthAdminError::CallbackRejected)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn siwc_reauthorization_keeps_the_issued_registration_and_rejects_kind_changes() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = store.seed_siwc("acct_siwc").await.id().clone();
+    let record = store.load_current_credential(&id).await.unwrap();
+    let saved = CodexCredentialCodec::decode_complete(&record.credential).unwrap();
+    assert_eq!(saved.authentication_kind(), "siwc");
+    assert!(!format!("{saved:?}").contains("opaque-test"));
+    let service = CodexOAuthAdminService::new(
+        Arc::new(PendingStore::default()),
+        Arc::new(Exchanger {
+            id_token: String::new(),
+        }),
+        store,
+        CodexCredentialAdmin,
+        profile(),
+        crate::support::runtime_policy(),
+    );
+    let mutation = reauthorization_mutation(id, "siwc-reauth");
+    assert!(matches!(
+        service
+            .start_authorization(StartCodexOAuthAuthorization {
+                mutation: mutation
+                    .clone()
+                    .with_authentication_kind(Some("oauth".into()))
+            })
+            .await,
+        Err(CodexOAuthAdminError::Conflict)
+    ));
+    let started = service
+        .start_authorization(StartCodexOAuthAuthorization { mutation })
+        .await
+        .unwrap();
+    let params = Url::parse(&started.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(params["client_id"], "app_issued");
+    assert!(!params.contains_key("agent_name_hint"));
+    assert!(!started.authorization_url.contains("opaque-test"));
+    let result = service
+        .complete_authorization(CompleteCodexOAuthAuthorization {
+            owner_ref: "test-owner".into(),
+            flow_id: started.flow_id,
+            callback_url: SecretString::from(format!(
+                "http://127.0.0.1:1455/auth/callback?code=code&client_id=changed&state={}",
+                params["state"]
+            )),
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(CodexOAuthAdminError::CallbackRejected)
+    ));
 }
