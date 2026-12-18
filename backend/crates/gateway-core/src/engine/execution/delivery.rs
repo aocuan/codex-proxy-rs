@@ -7,8 +7,14 @@ use crate::diagnostics::TraceContext;
 
 #[derive(Clone, Default)]
 pub struct ResponseCommit {
-    first: Arc<OnceLock<TransportState>>,
+    facts: Arc<TransportFacts>,
     trace: TraceContext,
+}
+
+#[derive(Default)]
+struct TransportFacts {
+    first: OnceLock<TransportState>,
+    unsent_failure: OnceLock<()>,
 }
 
 enum TransportState {
@@ -27,6 +33,7 @@ impl ResponseCommit {
     /// 只记录首次实际交付；已结束且未提交的执行返回 false，不改变业务重放屏障
     pub fn record(&self, status: Option<u16>) -> bool {
         if self
+            .facts
             .first
             .set(TransportState::Committed {
                 at: SystemTime::now(),
@@ -45,14 +52,24 @@ impl ResponseCommit {
     /// 冻结交付状态，返回是否仍可发送独立的 HTTP 错误响应
     pub(crate) fn finish(&self) -> bool {
         matches!(
-            self.first.get_or_init(|| TransportState::Finished),
+            self.facts.first.get_or_init(|| TransportState::Finished),
             TransportState::Finished
         )
     }
 
+    pub(in crate::engine) fn mark_unsent_failure(&self) {
+        let _ = self.facts.unsent_failure.set(());
+    }
+
+    /// 只在执行协调器确认整次请求未发出且无业务副作用后置位，保活不影响判定
+    #[must_use]
+    pub fn confirmed_unsent_failure(&self) -> bool {
+        self.facts.unsent_failure.get().is_some()
+    }
+
     #[must_use]
     pub fn committed_at(&self) -> Option<SystemTime> {
-        match self.first.get() {
+        match self.facts.first.get() {
             Some(TransportState::Committed { at, .. }) => Some(*at),
             _ => None,
         }
@@ -60,7 +77,7 @@ impl ResponseCommit {
 
     #[must_use]
     pub fn status_code(&self) -> Option<u16> {
-        match self.first.get() {
+        match self.facts.first.get() {
             Some(TransportState::Committed { status, .. }) => *status,
             _ => None,
         }

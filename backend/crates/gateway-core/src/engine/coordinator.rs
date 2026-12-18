@@ -2350,7 +2350,34 @@ where
                 upstream_connection: error.connection_observation().cloned(),
             },
         })
-        .await
+        .await?;
+        // 网关间只传达已终结的发送事实，不能凭最后一次选路失败覆盖之前的发送或工具副作用
+        if matches!(
+            error.kind(),
+            ProviderErrorKind::NoEligibleAccount
+                | ProviderErrorKind::AccountCapacityUnavailable
+                | ProviderErrorKind::ConcurrencyQueueFull
+                | ProviderErrorKind::ConcurrencyQueueTimeout
+                | ProviderErrorKind::Timeout
+                | ProviderErrorKind::Transport
+                | ProviderErrorKind::ProviderInfrastructureUnavailable
+        ) && self.is_finalized()
+            && send_state == UpstreamSendState::NotSent
+            && error.send_state() == UpstreamSendState::NotSent
+            && self.current_send_state() == UpstreamSendState::NotSent
+            && !error.retry_is_prohibited()
+            && !self.cancellation.is_cancelled()
+            && self.delivery.allows_replay()
+            && self.continuation.is_none()
+            && error.upstream_status().is_none()
+            && error.client_visible_upstream_response().is_none()
+            && self.observation.usage == crate::metering::Usage::new()
+            && self.observation.cost.total().is_none()
+            && self.costs.total_usd(None) == crate::metering::Decimal::ZERO
+        {
+            self.delivery.transport.mark_unsent_failure();
+        }
+        Ok(())
     }
 
     async fn record_client_retry_failure(&mut self, error: &ProviderError) {

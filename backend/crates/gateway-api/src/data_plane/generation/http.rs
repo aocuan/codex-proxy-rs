@@ -110,12 +110,22 @@ pub(crate) async fn execute_prepared_generation(
     let terminal_entered = Arc::clone(&execution_entered);
     let started_request_id = Arc::new(OnceLock::new());
     let terminal_request_id = Arc::clone(&started_request_id);
+    let proof_source = Arc::clone(&started_request_id);
     let expected = protocol.expected_http_body(stream);
     let (admitted, keepalive) = expected
         .sends_keepalive()
         .then(tokio::sync::oneshot::channel)
         .unzip();
     let mut middleware_headers = headers.clone();
+    // 关联值由直连网关为本次请求随机生成，不进入插件和 Provider
+    let dispatch_check = middleware_headers
+        .remove("x-cpr-dispatch-check")
+        .filter(|v| {
+            protocol == GenerationEndpoint::Responses
+                && v.len() == 32
+                && v.as_bytes().iter().all(u8::is_ascii_hexdigit)
+        });
+    middleware_headers.remove("x-cpr-not-sent");
     // 中间件正文已经由入口按上限解压；传输编码和旧长度不能与改写后的正文混用
     middleware_headers.remove(CONTENT_ENCODING);
     middleware_headers.remove(CONTENT_LENGTH);
@@ -180,7 +190,10 @@ pub(crate) async fn execute_prepared_generation(
                     .start_prepared_generation(prepared, decoded, transport, endpoint)
                     .await
                     .map_err(MiddlewareError::Gateway)?;
-                let _ = terminal_request_id.set(started.request_id.clone());
+                let _ = terminal_request_id.set((
+                    started.request_id.clone(),
+                    started.session.response_commit(),
+                ));
                 started.session.trace().headers(
                     "client.request",
                     serde_json::json!({
@@ -216,7 +229,7 @@ pub(crate) async fn execute_prepared_generation(
         } else {
             middleware.await
         };
-        match middleware {
+        let mut response = match middleware {
             Ok(response) => {
                 let response = if let Some(authorization) = authorization {
                     authorized_middleware_response(response, authorization, cancellation)
@@ -228,7 +241,18 @@ pub(crate) async fn execute_prepared_generation(
                 into_http_response(response, expected, protocol.wire()).await
             }
             Err(error) => error_response(error),
+        };
+        // 上游或中间件自带的同名头不是本次执行的证明
+        response.headers_mut().remove("x-cpr-not-sent");
+        if let Some(check) = dispatch_check
+            && response.status().is_server_error()
+            && proof_source
+                .get()
+                .is_some_and(|(_, facts)| facts.confirmed_unsent_failure())
+        {
+            response.headers_mut().insert("x-cpr-not-sent", check);
         }
+        response
     };
     let response = if let Some(keepalive) = keepalive {
         super::keepalive::response(
@@ -249,7 +273,7 @@ pub(crate) async fn execute_prepared_generation(
     if execution_entered.load(Ordering::Relaxed) {
         crate::data_plane::with_model_request_id(
             response,
-            started_request_id.get().unwrap_or(&request_id),
+            started_request_id.get().map_or(&request_id, |(id, _)| id),
         )
     } else {
         response

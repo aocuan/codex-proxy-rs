@@ -160,5 +160,14 @@ async fn stream_failure(
     if append_done {
         event.extend_from_slice(DONE_SSE_FRAME.as_bytes());
     }
+    // 已发保活时 HTTP 状态不可修改，私有注释仅跟随本地合成的失败事件
+    if let Some(check) = parts.headers.get("x-cpr-not-sent") {
+        let mut framed = Vec::with_capacity(event.len() + 52);
+        framed.extend_from_slice(b": cpr-not-sent ");
+        framed.extend_from_slice(check.as_bytes());
+        framed.push(b'\n');
+        framed.extend_from_slice(&event);
+        return Body::from(framed);
+    }
     Body::from(event)
 }
