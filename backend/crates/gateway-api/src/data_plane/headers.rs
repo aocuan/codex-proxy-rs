@@ -86,6 +86,9 @@ fn passthrough_header_name(name: &str, connection_headers: &[String]) -> bool {
             | "x-goog-api-key"
             // Codex 的服务端托管认证标记只用于客户端能力判断，不代表上游身份
             | "x-openai-actor-authorization"
+            // 网关间的单次关联值不能透传到模型上游
+            | "x-cpr-dispatch-check"
+            | "x-cpr-not-sent"
             | "cookie"
             | "cookie2"
             | "chatgpt-account-id"

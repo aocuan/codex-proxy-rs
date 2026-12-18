@@ -7740,6 +7740,44 @@ fn transport_keepalive_cancellation_retains_commit_without_inventing_a_send() {
 }
 
 #[test]
+fn dispatch_confirmation_requires_an_unsent_terminal_without_side_effects() {
+    use ProviderErrorKind::{NoEligibleAccount, PermissionDenied, Timeout};
+    use UpstreamSendState::{Ambiguous, NotSent, Sent};
+    for (error, heartbeat, expected) in [
+        (ProviderError::new(NoEligibleAccount, NotSent), false, true),
+        (ProviderError::new(Timeout, NotSent), true, true),
+        (ProviderError::new(Timeout, Sent), true, false),
+        (ProviderError::new(Timeout, Ambiguous), false, false),
+        (ProviderError::new(PermissionDenied, NotSent), false, false),
+        (
+            ProviderError::new(Timeout, NotSent).with_retry_prohibited(),
+            false,
+            false,
+        ),
+    ] {
+        let operation = generate_operation();
+        let route_plan = plan(&operation);
+        let (coordinator, _, _) = coordinator(vec![Script::Error(error)]);
+        let mut session = block_on(coordinator.start(
+            model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+            operation,
+            route_plan,
+            None,
+            None,
+            CancellationToken::new(),
+        ))
+        .unwrap();
+        let transport = session.response_commit();
+        if heartbeat {
+            transport.record(Some(200));
+        }
+        assert!(!transport.confirmed_unsent_failure());
+        let err = block_on(session.next_event()).expect_err("terminal rejection");
+        assert_eq!(transport.confirmed_unsent_failure(), expected, "{err:?}");
+    }
+}
+
+#[test]
 fn transport_keepalive_cannot_change_an_already_finalized_failure_to_http_200() {
     let operation = generate_operation();
     let route_plan = plan(&operation);

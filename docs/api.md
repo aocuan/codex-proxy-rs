@@ -794,6 +794,8 @@ OpenAI 因大小走 HTTP/SSE 且需要完整重放的请求，在
 - `x-request-id` 按 `x-request-id`、`x-oai-request-id`、`x-openai-request-id`、`x-ms-request-id`
   顺序取有效上游值；全部缺失、为空或不可读时取模型执行 ID
 
+直连的 Responses HTTP 调用方可为每次尝试生成独立的 32 位十六进制随机值，写入 `x-cpr-dispatch-check`。仅当整个请求已终结、所有尝试都确认未发送且无业务副作用时，符合条件的网关 5xx 错误才通过 `x-cpr-not-sent` 回显该值。如果已发 SSE 保活，回显改为同一失败事件内的 `: cpr-not-sent <值>` 注释。只应在可信直连中核对本次随机值，缺失或不匹配时无法据此判断发送状态
+
 错误正文读取失败时仍返回已知上游 ID 与允许下发的会话头（如 turn state）。只有在建立执行前拒绝请求时才使用中间件的入口关联
 
 网关合成的 WebSocket `response.metadata` 采用相同的 ID 选择顺序。失败响应仅关联本次失败，

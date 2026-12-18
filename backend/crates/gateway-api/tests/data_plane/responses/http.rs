@@ -1574,6 +1574,7 @@ async fn streaming_response_should_append_ordinary_headers_and_skip_unrepresenta
         ProviderResponseHeader::new("x-future-multi", Bytes::from_static(b"first")),
         ProviderResponseHeader::new("x-future-multi", Bytes::from_static(b"second")),
         ProviderResponseHeader::new("x-future-bytes", Bytes::from_static(b"\xffopaque")),
+        ProviderResponseHeader::new("x-cpr-not-sent", Bytes::from_static(b"forged")),
         ProviderResponseHeader::new(
             "authorization",
             Bytes::from_static(b"should-not-cross-boundary"),
@@ -1627,6 +1628,7 @@ async fn streaming_response_should_append_ordinary_headers_and_skip_unrepresenta
     assert!(response.headers().get("authorization").is_none());
     assert!(response.headers().get("connection").is_none());
     assert!(response.headers().get("x-hop-secret").is_none());
+    assert!(response.headers().get("x-cpr-not-sent").is_none());
     assert_eq!(
         response.headers().get(CONTENT_TYPE),
         Some(&HeaderValue::from_static("text/event-stream"))
