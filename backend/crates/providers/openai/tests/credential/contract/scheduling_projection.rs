@@ -64,26 +64,6 @@ fn signal(in_flight: u32) -> AccountRuntimeSignals {
 }
 
 #[tokio::test]
-async fn shared_group_keeps_siwc_affinity_until_the_account_leaves_scope() {
-    let store = Arc::new(MemoryAccountStore::default());
-    let siwc = store.seed_siwc("acct_first").await;
-    create_account(&store, "acct_second", "test-second");
-    let oauth = store.account("acct_second").unwrap();
-    let scope = crate::credential::grouped_scope(&[&siwc, &oauth]).requiring_groups();
-    let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
-    let key = ProviderSessionAffinityKey::try_new("siwc-group").unwrap();
-    for (scope, expected) in [
-        (scope.excluding_account(oauth.id().clone()), siwc.id()),
-        (scope.clone(), siwc.id()),
-        (scope.excluding_account(siwc.id().clone()), oauth.id()),
-    ] {
-        let attempt = projection_attempt("key_codex_contract", Arc::new(scope), account_policy());
-        let lease = select(&selector, &attempt, &key, "gpt-5.4").await.unwrap();
-        assert_eq!(lease.account_id(), expected);
-    }
-}
-
-#[tokio::test]
 async fn healthy_binding_reuses_complete_capacity_and_refreshes_selected_account() {
     for strategy in [
         RotationStrategy::Smart,
@@ -510,7 +490,10 @@ async fn strict_queue_failure_reselects_once_and_only_rebinds_after_admission() 
 
 #[tokio::test]
 async fn account_queue_timeout_can_reselect_for_preferred_and_sessionless_requests() {
-    for mode in [AccountAffinity::Preferred, AccountAffinity::Relaxed] {
+    for (mode, has_session) in [
+        (AccountAffinity::Preferred, true),
+        (AccountAffinity::Strict, false),
+    ] {
         let store = Arc::new(MemoryAccountStore::default());
         create_account(&store, "acct_first", "test-first");
         create_account(&store, "acct_second", "test-second");
@@ -532,7 +515,7 @@ async fn account_queue_timeout_can_reselect_for_preferred_and_sessionless_reques
             upstream_model: "gpt-5.4",
             request_url: &Url::parse(OFFICIAL_CODEX_BASE_URL).unwrap(),
             attempt: &ctx,
-            session_affinity_key: (mode == AccountAffinity::Preferred).then_some(&key),
+            session_affinity_key: has_session.then_some(&key),
         };
         assert_eq!(
             selector.select(&request).await.unwrap().account_id(),
@@ -559,7 +542,7 @@ async fn account_queue_timeout_can_reselect_for_preferred_and_sessionless_reques
 #[tokio::test]
 async fn movable_waiters_use_other_accounts_even_before_queue_promotion() {
     for (mode, has_session, bind_session) in [
-        (AccountAffinity::Relaxed, false, false),
+        (AccountAffinity::Strict, false, false),
         (AccountAffinity::Strict, true, false),
         (AccountAffinity::Preferred, true, true),
     ] {

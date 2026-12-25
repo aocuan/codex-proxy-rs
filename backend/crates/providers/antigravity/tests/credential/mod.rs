@@ -15,6 +15,8 @@ pub(crate) use failure::record_account_failure;
 mod model_groups;
 #[path = "../../src/credential/oauth.rs"]
 pub(crate) mod oauth;
+#[path = "../../src/credential/query.rs"]
+mod query;
 #[path = "../../src/credential/refresh.rs"]
 mod refresh;
 #[path = "refresh.rs"]
@@ -30,7 +32,7 @@ mod documents_tests;
 mod fixture;
 #[path = "oauth.rs"]
 mod oauth_tests;
-pub(crate) use fixture::refreshed_credential;
+pub(crate) use fixture::{local_oauth, refreshed_credential};
 
 #[path = "../../src/credential/catalog.rs"]
 pub(crate) mod catalog;

@@ -35,6 +35,7 @@ pub struct ProviderAccountCapabilities {
     pub quota: bool,
     pub quota_refresh: bool,
     pub quota_forecast: bool,
+    pub devices: bool,
     pub profile: bool,
     pub subscription: bool,
     pub avatar: bool,
@@ -62,6 +63,7 @@ pub enum AccountSortField {
     Status,
     PlanType,
     Usage,
+    Groups,
     LastUsedAt,
     ExpiresAt,
 }
@@ -169,9 +171,7 @@ fn active_model_cooldowns(
     models: &[ProviderScopedCooldown],
     now: SystemTime,
 ) -> impl Iterator<Item = &ProviderScopedCooldown> {
-    models
-        .iter()
-        .filter(move |model| model.quota_probe().is_some() || model.until() > now)
+    models.iter().filter(move |model| model.until() > now)
 }
 
 /// 恢复任务读取的冻结快照；generation 将异步结果绑定到本次冻结
@@ -326,6 +326,7 @@ pub struct AccountPage {
 pub struct AccountPageItem {
     pub model_cooldowns: Vec<ProviderScopedCooldown>,
     pub platform_icon: Option<String>,
+    pub outbound_proxy_summary: Option<super::proxies::AccountProxySummary>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub account: AccountRecord,
     pub projection: AccountStatusProjection,

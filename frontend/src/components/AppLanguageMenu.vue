@@ -4,15 +4,15 @@ import type { Locale } from '@/i18n'
 import { ZIconButton, ZMenuItem, ZPopover } from '@codex-proxy/ui'
 import { Check, Languages, LoaderCircle } from '@lucide/vue'
 import chineseFlag from 'circle-flags/flags/cn.svg?url&no-inline'
+import japaneseFlag from 'circle-flags/flags/jp.svg?url&no-inline'
 import englishFlag from 'circle-flags/flags/us.svg?url&no-inline'
 import { computed, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { localeOptions, setLocale } from '@/i18n'
 import { notification } from '@/plugins/notification'
 
-withDefaults(defineProps<{ size?: IconButtonProps['size'], variant?: IconButtonProps['variant'] }>(), {
+withDefaults(defineProps<{ size?: IconButtonProps['size'], text?: boolean }>(), {
   size: 'small',
-  variant: 'text',
 })
 
 const { locale, t } = useI18n({ useScope: 'global' })
@@ -21,6 +21,7 @@ const localeFlags: Record<Locale, string> = {
   'zh-Hans': chineseFlag,
   'zh-Hant': chineseFlag,
   'en': englishFlag,
+  'ja': japaneseFlag,
 }
 const choices = useTemplateRef<HTMLElement>('choices')
 const label = computed(() => t('navigation.switchLanguage', {
@@ -52,7 +53,7 @@ async function selectLocale(value: Locale, close: () => void) {
 <template>
   <ZPopover placement="top-end" @opened="focusSelected">
     <template #reference="{ id, open }">
-      <ZIconButton :size="size" :variant="variant" :aria-label="label" :aria-expanded="open" :aria-controls="id">
+      <ZIconButton :size="size" :text="text" :aria-label="label" :aria-expanded="open" :aria-controls="id">
         <Languages :size="size === 'small' ? 18 : 19" />
       </ZIconButton>
     </template>

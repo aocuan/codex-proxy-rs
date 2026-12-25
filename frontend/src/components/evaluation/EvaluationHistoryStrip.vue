@@ -92,7 +92,7 @@ function activate(item: EvaluationHistoryItem, event: Event) {
         >
           <span v-for="index in Math.max(0, 28 - points.length)" :key="`empty-${index}`" class="h-6 min-w-0 flex-1 rounded-xs bg-z-fill-secondary ring-1 ring-z-border ring-inset" aria-hidden="true" />
           <ZButton
-            v-for="point in points" :key="point.id" variant="text"
+            v-for="point in points" :key="point.id" text
             class="group h-7! min-w-0 flex-1 bg-transparent! p-0! [&>span]:w-full"
             :aria-label="`${point.name} · ${point.testedAtDisplay} · ${historyResult(point).label}，查看结果`"
             @mouseenter="activate(point, $event)" @focus="activate(point, $event)" @click="emit('inspect', point)"
@@ -136,11 +136,11 @@ function activate(item: EvaluationHistoryItem, event: Event) {
       <span class="truncate">{{ current.testedAtDisplay }}</span>
       <span v-if="current.durationMs !== null" class="shrink-0">· {{ durationText(current.durationMs) }}</span>
     </div>
-    <ZButton v-if="error" variant="text" size="small" class="p-0!" @click="emit('retry')">
+    <ZButton v-if="error" text size="small" class="p-0!" @click="emit('retry')">
       刷新失败，重试
     </ZButton>
   </div>
-  <ZButton v-else-if="error" variant="text" size="small" @click="emit('retry')">
+  <ZButton v-else-if="error" text size="small" @click="emit('retry')">
     测评读取失败，重试
   </ZButton>
 </template>

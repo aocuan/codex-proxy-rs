@@ -1,5 +1,7 @@
+import type { RequestLocationDetection } from '../../types/location'
 import type { RelativeTimeView } from '../../types/time'
 import type { AccountGroupRef } from '../groups'
+import type { DetectedProxyLocation } from '../proxies'
 
 export type AccountStatus
   = 'normal' | 'quota_paused' | 'quota_exhausted' | 'rate_limited' | 'disabled' | 'error'
@@ -49,7 +51,7 @@ export interface AccountProtectionRule {
 }
 
 export interface AccountQuota {
-  modelRateLimits: { model: string, until: string, untilDisplay: string, recoveryProbeRequired: boolean }[]
+  modelRateLimits: { model: string, until: string, untilDisplay: string }[]
   refreshedAt: string | null
   refreshedAtRelative: RelativeTimeView | null
   refreshedAtDisplay: string
@@ -162,6 +164,16 @@ export interface AccountHealth {
 
 export type DaybreakTier = 'blue' | 'red'
 
+export interface AccountProxySummary {
+  name: string
+  enabled: boolean
+  detectedLocation: DetectedProxyLocation | null
+  lastTestSuccess: boolean | null
+  exitIpv4: string | null
+  exitIpv6: string | null
+  locationStatus: RequestLocationDetection['status']
+}
+
 export interface Account {
   daybreak?: DaybreakTier[]
   health?: AccountHealth
@@ -173,6 +185,7 @@ export interface Account {
   capabilities: AccountCapabilities
   outboundProxyId: string | null
   outboundProxyEndpoint: string | null
+  outboundProxySummary: AccountProxySummary | null
   id: string
   name: string
   notes: string | null
@@ -240,6 +253,7 @@ export interface AccountCapabilities {
   quota: boolean
   quotaRefresh: boolean
   quotaForecast: boolean
+  devices: boolean
   profile: boolean
   subscription: boolean
   avatar: boolean

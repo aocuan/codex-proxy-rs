@@ -1,4 +1,4 @@
-//! 仅用于观测的有界流分帧；超过限额时明确记缺口，不影响实际协议解析
+//! 仅用于观测的有界 SSE 分帧；超过限额时明确记缺口，不影响实际协议解析
 
 use serde_json::json;
 
@@ -6,19 +6,13 @@ use super::TraceContext;
 
 const MAX_FRAME_BYTES: usize = 128 * 1024;
 
-#[derive(Clone, Copy)]
-pub enum StreamFormat {
-    Sse,
-    JsonLines,
-}
-
 /// 同一 exchange 持有一个 observer，跨 HTTP chunk 拼接完整事件
 pub struct StreamCapture {
     trace: TraceContext,
-    format: StreamFormat,
     line: Vec<u8>,
     data: Vec<u8>,
-    event_name: Option<String>,
+    event_name: String,
+    has_event_name: bool,
     previous_cr: bool,
     first_line: bool,
     skipping_line: bool,
@@ -28,13 +22,13 @@ pub struct StreamCapture {
 
 impl StreamCapture {
     #[must_use]
-    pub fn new(trace: TraceContext, format: StreamFormat) -> Self {
+    pub fn new(trace: TraceContext) -> Self {
         Self {
             trace,
-            format,
             line: Vec::new(),
             data: Vec::new(),
-            event_name: None,
+            event_name: String::new(),
+            has_event_name: false,
             previous_cr: false,
             first_line: true,
             skipping_line: false,
@@ -43,34 +37,60 @@ impl StreamCapture {
         }
     }
 
-    pub fn push(&mut self, bytes: &[u8]) {
+    pub fn push(&mut self, mut bytes: &[u8]) {
+        if !self.trace.is_enabled() {
+            return;
+        }
         self.trace.dump("upstream.chunk", bytes);
-        for byte in bytes {
-            if self.previous_cr && *byte == b'\n' {
-                self.previous_cr = false;
-                continue;
+        if bytes.is_empty() {
+            return;
+        }
+        if self.previous_cr {
+            self.previous_cr = false;
+            if let Some(rest) = bytes.strip_prefix(b"\n") {
+                bytes = rest;
             }
-            self.previous_cr = *byte == b'\r';
-            if matches!(*byte, b'\n' | b'\r') {
+        }
+        while !bytes.is_empty() {
+            if let Some(end) = bytes.iter().position(|byte| matches!(*byte, b'\n' | b'\r')) {
+                self.append_line(&bytes[..end]);
                 if !self.skipping_line {
                     self.line();
                 }
                 self.line.clear();
                 self.skipping_line = false;
-            } else if !self.skipping_line {
-                if self.line.len() < MAX_FRAME_BYTES {
-                    self.line.push(*byte);
+                if bytes[end] == b'\r' {
+                    if bytes.get(end + 1) == Some(&b'\n') {
+                        bytes = &bytes[end + 2..];
+                    } else {
+                        self.previous_cr = end + 1 == bytes.len();
+                        bytes = &bytes[end + 1..];
+                    }
                 } else {
-                    self.trace.record(
-                        "capture.gap",
-                        json!({"reason": "line_size_limit", "limitBytes": MAX_FRAME_BYTES}),
-                    );
-                    self.line.clear();
-                    self.skipping_line = true;
-                    self.skipping_event = matches!(self.format, StreamFormat::Sse);
-                    self.data.clear();
+                    bytes = &bytes[end + 1..];
                 }
+            } else {
+                self.append_line(bytes);
+                break;
             }
+        }
+    }
+
+    fn append_line(&mut self, bytes: &[u8]) {
+        if self.skipping_line || bytes.is_empty() {
+            return;
+        }
+        if bytes.len() <= MAX_FRAME_BYTES - self.line.len() {
+            self.line.extend_from_slice(bytes);
+        } else {
+            self.trace.record(
+                "capture.gap",
+                json!({"reason": "line_size_limit", "limitBytes": MAX_FRAME_BYTES}),
+            );
+            self.line.clear();
+            self.skipping_line = true;
+            self.skipping_event = true;
+            self.data.clear();
         }
     }
 
@@ -89,7 +109,7 @@ impl StreamCapture {
             self.trace.capture_named_event(
                 "upstream.event",
                 &self.data,
-                self.event_name.as_deref(),
+                self.has_event_name.then_some(self.event_name.as_str()),
             );
         }
         self.trace
@@ -106,28 +126,28 @@ impl StreamCapture {
         } else {
             &self.line
         };
-        if matches!(self.format, StreamFormat::JsonLines) {
-            if !line.is_empty() {
-                self.trace.capture_event("upstream.event", line);
-            }
-            return;
-        }
         if line.is_empty() {
             if !self.data.is_empty() && !self.skipping_event {
                 self.trace.capture_named_event(
                     "upstream.event",
                     &self.data,
-                    self.event_name.as_deref(),
+                    self.has_event_name.then_some(self.event_name.as_str()),
                 );
             }
             self.data.clear();
-            self.event_name = None;
+            self.event_name.clear();
+            self.has_event_name = false;
             self.skipping_event = false;
         } else if let Some(name) = line.strip_prefix(b"event:") {
-            self.event_name = Some(super::capture::bounded(
-                String::from_utf8_lossy(name).trim(),
-                128,
-            ));
+            self.event_name.clear();
+            self.event_name.extend(
+                String::from_utf8_lossy(name)
+                    .trim()
+                    .chars()
+                    .take(128)
+                    .map(|c| if c.is_control() { ' ' } else { c }),
+            );
+            self.has_event_name = true;
         } else if let Some(data) = line.strip_prefix(b"data:") {
             let data = data.strip_prefix(b" ").unwrap_or(data);
             if self.skipping_event {

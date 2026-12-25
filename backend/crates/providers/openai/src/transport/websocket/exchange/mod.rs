@@ -4,10 +4,8 @@ mod io;
 mod reducer;
 mod stream;
 
-use std::{pin::Pin, sync::Arc};
+use std::sync::Arc;
 
-use bytes::Bytes;
-use futures::Stream;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -52,7 +50,7 @@ pub struct CodexWebSocketStreamingExchange {
 
 /// Responses WebSocket 完整文本消息流
 pub type CodexWebSocketTextStream =
-    Pin<Box<dyn Stream<Item = Result<Bytes, CodexWebSocketExchangeError>> + Send + 'static>>;
+    crate::transport::response_stream::ResponseStream<CodexWebSocketExchangeError>;
 /// live 流中的结构化限流动态更新
 pub type CodexWebSocketRateLimitUpdates = Arc<Mutex<Vec<CodexRateLimitObservation>>>;
 /// 单次响应的动态 metadata，与连接池保存的握手快照隔离
@@ -60,6 +58,7 @@ pub type CodexWebSocketRateLimitUpdates = Arc<Mutex<Vec<CodexRateLimitObservatio
 pub struct CodexWebSocketResponseMetadataUpdate {
     /// 当前响应首次声明的会话续接状态
     pub turn_state: Option<String>,
+    pub(crate) failed_continuation: Option<Box<stream::FailedContinuation>>,
 }
 
 pub type CodexWebSocketResponseMetadataUpdates = Arc<Mutex<CodexWebSocketResponseMetadataUpdate>>;

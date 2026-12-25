@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use axum::{extract::ws::Utf8Bytes, http::StatusCode};
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use gateway_core::engine::CommitRequirement;
 use gateway_core::engine::execution::{ExecutionSession, StartedExecution};
 use gateway_core::engine::middleware::{
     MiddlewareBody, MiddlewareError, MiddlewareFrame, MiddlewareFraming, MiddlewareHeader,
@@ -20,9 +19,9 @@ use gateway_core::operation::ProviderSessionState;
 use gateway_protocol::openai::OPENAI_PROTOCOL;
 
 use crate::data_plane::error::{gateway_error_contract, gateway_error_from_engine};
-use crate::data_plane::middleware::{PendingExecution, pending_execution_response};
+use crate::data_plane::middleware::{PendingExecution, StreamDelivery, pending_execution_response};
 use crate::data_plane::responses::validation::{
-    ResponseValidationFacts, ResponsesDeliveryValidator, response_error_code,
+    ResponseValidationFacts, ResponsesDeliveryValidator, WebSocketDelivery, response_error_code,
     websocket_control_error_code,
 };
 
@@ -32,7 +31,8 @@ use super::{
         ConnectionEvent, FramePhase, ResponsesWebSocketConnection, WriteContext, WriteOutcome,
     },
     protocol::{
-        error_event, initial_engine_error_event, is_response_create, response_metadata_event,
+        error_event, gateway_error_event, initial_engine_error_event, is_response_create,
+        response_metadata_event,
     },
 };
 
@@ -197,8 +197,8 @@ pub(super) async fn forward_response(
         }
     };
     let mut delivery_validator = ResponsesDeliveryValidator::default();
-    let first_error_code = match validate_frame(&first, &mut delivery_validator, &validation) {
-        Ok(code) => code,
+    let first_delivery = match validate_frame(&first, &mut delivery_validator, &validation) {
+        Ok(delivery) => delivery,
         Err(error) => return fail_body(connection, body, error, &request_id).await,
     };
     if let Err(error) = body.commit_downstream(None).await {
@@ -216,10 +216,10 @@ pub(super) async fn forward_response(
     }
 
     let mut first_frame_written = false;
-    let mut current = Some((first, first_error_code));
+    let mut current = Some((first, first_delivery));
     let mut terminal_write = None;
     loop {
-        let (frame, error_code) = match current.take() {
+        let (frame, delivery) = match current.take() {
             Some(frame) => frame,
             None => {
                 match next_body_input(
@@ -235,7 +235,7 @@ pub(super) async fn forward_response(
                 {
                     BodyInput::Frame(Ok(Some(frame))) if terminal_write.is_none() => {
                         match validate_frame(&frame, &mut delivery_validator, &validation) {
-                            Ok(code) => (frame, code),
+                            Ok(delivery) => (frame, delivery),
                             Err(error) => {
                                 return fail_body(connection, body, error, &request_id).await;
                             }
@@ -293,11 +293,16 @@ pub(super) async fn forward_response(
             (true, true) => FramePhase::Terminal,
             (true, false) => FramePhase::Data,
         };
-        let created_id = super::interrupt::ResponseInterrupt::created_id(&message);
+        // 仅 created 需要核对中断目标，保留独立的重复字段检查
+        let created_id = if delivery.check_created_id {
+            super::interrupt::ResponseInterrupt::created_id(&message)
+        } else {
+            None
+        };
         let Ok(write) = connection
             .send_text(
                 message,
-                WriteContext::request(&request_id, phase).with_error_code(error_code),
+                WriteContext::request(&request_id, phase).with_error_code(delivery.error_code),
             )
             .await
         else {
@@ -308,12 +313,12 @@ pub(super) async fn forward_response(
             first_frame_written = true;
             if let Some(id) = created_id {
                 interrupt.observe_created(id, response_control);
-                tokio::select! {
-                    _ = connection.wait_for_exit() => {
-                        detach_body(body);
-                        return ForwardOutcome::Disconnect;
-                    }
-                    () = interrupt.forward_pending(response_control) => {}
+                if forward_interrupt(connection, &mut interrupt, response_control, &request_id)
+                    .await
+                    == ForwardOutcome::Disconnect
+                {
+                    detach_body(body);
+                    return ForwardOutcome::Disconnect;
                 }
             }
         }
@@ -331,7 +336,7 @@ fn validate_frame(
     frame: &MiddlewareFrame,
     validator: &mut ResponsesDeliveryValidator,
     facts: &ResponseValidationFacts,
-) -> Result<Option<Arc<str>>, MiddlewareError> {
+) -> Result<WebSocketDelivery, MiddlewareError> {
     if !matches!(
         frame.framing(),
         MiddlewareFraming::JsonDocument | MiddlewareFraming::RawBytes
@@ -372,9 +377,8 @@ async fn next_body_input(
                             continue;
                         }
                         if !terminal_seen && interrupt.retain(payload) {
-                            tokio::select! {
-                                _ = connection.wait_for_exit() => return BodyInput::Disconnect,
-                                () = interrupt.forward_pending(response_control) => {}
+                            if forward_interrupt(connection, interrupt, response_control, request_id).await == ForwardOutcome::Disconnect {
+                                return BodyInput::Disconnect;
                             }
                             continue;
                         }
@@ -476,10 +480,9 @@ struct WebSocketExecutionBody {
     pending_replay: ReplayCapture,
     request_id: Arc<str>,
     capture: ReplayCaptureHandle,
-    batch_pending: bool,
+    delivery: StreamDelivery,
     transformed_pending: bool,
     awaiting_terminal_eof: bool,
-    committed: bool,
     finished: bool,
 }
 
@@ -498,10 +501,9 @@ impl WebSocketExecutionBody {
             pending_replay: ReplayCapture::default(),
             request_id,
             capture,
-            batch_pending: false,
+            delivery: StreamDelivery::Ready,
             transformed_pending: false,
             awaiting_terminal_eof: false,
-            committed: false,
             finished: false,
         }
     }
@@ -523,7 +525,7 @@ impl WebSocketExecutionBody {
     async fn fill_pending(&mut self) -> Result<(), MiddlewareError> {
         while self.pending.is_empty() && !self.finished {
             if self.awaiting_terminal_eof {
-                if !self.committed {
+                if !self.delivery.is_committed() {
                     return Err(MiddlewareError::InvalidState);
                 }
                 let result = self
@@ -555,42 +557,22 @@ impl WebSocketExecutionBody {
                     Err(error) => return Err(MiddlewareError::Engine(error)),
                 }
             }
-            if self.batch_pending {
-                if !self.committed {
-                    self.execution
-                        .session_mut()
-                        .ok_or(MiddlewareError::InvalidState)?
-                        .discard_pending_delivery()
-                        .map_err(MiddlewareError::Engine)?;
-                }
-                self.batch_pending = false;
-            }
-            let result = self
+            let session = self
                 .execution
                 .session_mut()
-                .ok_or(MiddlewareError::InvalidState)?
-                .next_event()
-                .await;
-            let delivery = match result {
+                .ok_or(MiddlewareError::InvalidState)?;
+            let delivery = match self.delivery.next_batch(session).await {
                 Ok(Some(delivery)) => delivery,
                 Ok(None) => return Err(MiddlewareError::InvalidState),
-                Err(error) if self.committed => {
+                Err(MiddlewareError::Engine(error)) if self.delivery.is_committed() => {
                     self.push_gateway_error(
                         gateway_error_from_engine(&error),
                         crate::data_plane::error::upstream_retry_headers(&error),
                     );
                     continue;
                 }
-                Err(error) => return Err(MiddlewareError::Engine(error)),
+                Err(error) => return Err(error),
             };
-            let expected = if self.committed {
-                CommitRequirement::AlreadyCommitted
-            } else {
-                CommitRequirement::CommitBeforeDelivery
-            };
-            if delivery.commit_requirement() != expected {
-                return Err(MiddlewareError::InvalidState);
-            }
             let mut messages = Vec::new();
             for mut event in delivery.into_provider_events() {
                 self.validation.observe_event(&event);
@@ -627,7 +609,6 @@ impl WebSocketExecutionBody {
                 },
             ));
             self.awaiting_terminal_eof = terminal;
-            self.batch_pending = !self.committed;
             if self.pending.is_empty() {
                 if terminal {
                     return Err(MiddlewareError::InvalidState);
@@ -643,20 +624,8 @@ impl WebSocketExecutionBody {
         error: GatewayError,
         headers: serde_json::Map<String, serde_json::Value>,
     ) {
-        let (status, default_type, default_code) = gateway_error_contract(error.kind());
         self.pending.push_back(MiddlewareFrame::new(
-            Bytes::from(
-                error_event(
-                    status,
-                    error.client_error_type().unwrap_or(default_type),
-                    error.client_error_code().unwrap_or(default_code),
-                    error.client_message(),
-                    None,
-                    Some(&self.request_id),
-                    headers,
-                )
-                .to_string(),
-            ),
+            Bytes::from(gateway_error_event(&error, None, &self.request_id, headers).to_string()),
             MiddlewareFraming::JsonDocument,
             true,
         ));
@@ -665,6 +634,12 @@ impl WebSocketExecutionBody {
 }
 
 impl MiddlewareBody for WebSocketExecutionBody {
+    fn disable_prelude_replay(&mut self) {
+        if let Some(session) = self.execution.session_mut() {
+            session.disable_prelude_replay();
+        }
+    }
+
     fn next_frame(&mut self) -> BoxFuture<'_, Result<Option<MiddlewareFrame>, MiddlewareError>> {
         Box::pin(async move {
             if let Some(frame) = self.pending.pop_front() {
@@ -683,17 +658,9 @@ impl MiddlewareBody for WebSocketExecutionBody {
         status: Option<u16>,
     ) -> BoxFuture<'_, Result<(), MiddlewareError>> {
         Box::pin(async move {
-            if self.committed {
-                return Ok(());
-            }
-            self.execution
-                .session_mut()
-                .ok_or(MiddlewareError::InvalidState)?
-                .commit_downstream(status)
-                .await
-                .map_err(MiddlewareError::Engine)?;
-            self.committed = true;
-            self.batch_pending = false;
+            self.delivery
+                .commit_downstream(self.execution.session_mut(), status)
+                .await?;
             Ok(())
         })
     }
@@ -724,17 +691,8 @@ pub(super) async fn send_gateway_error(
     error: &GatewayError,
     request_id: &Arc<str>,
 ) -> ForwardOutcome {
-    let (status, default_type, default_code) = gateway_error_contract(error.kind());
-    send_error(
-        connection,
-        status,
-        error.client_error_type().unwrap_or(default_type),
-        error.client_error_code().unwrap_or(default_code),
-        error.client_message(),
-        None,
-        request_id,
-    )
-    .await
+    let event = gateway_error_event(error, None, request_id, serde_json::Map::new());
+    send_request_error(connection, event, request_id).await
 }
 
 pub(super) async fn send_protocol_error(
@@ -744,36 +702,23 @@ pub(super) async fn send_protocol_error(
     request_id: &Arc<str>,
 ) -> ForwardOutcome {
     let error = body.error;
-    send_error(
-        connection,
+    let event = error_event(
         status,
         error.kind,
         error.code,
         &error.message,
         error.param.as_deref(),
-        request_id,
-    )
-    .await
-}
-
-async fn send_error(
-    connection: &mut ResponsesWebSocketConnection,
-    status: StatusCode,
-    error_type: &str,
-    code: &str,
-    message: &str,
-    param: Option<&str>,
-    request_id: &Arc<str>,
-) -> ForwardOutcome {
-    let event = error_event(
-        status,
-        error_type,
-        code,
-        message,
-        param,
         Some(request_id),
         serde_json::Map::new(),
     );
+    send_request_error(connection, event, request_id).await
+}
+
+async fn send_request_error(
+    connection: &mut ResponsesWebSocketConnection,
+    event: serde_json::Value,
+    request_id: &Arc<str>,
+) -> ForwardOutcome {
     if send_error_event(
         connection,
         event,
@@ -813,6 +758,38 @@ async fn send_metadata(
         .is_ok()
 }
 
+async fn forward_interrupt(
+    connection: &mut ResponsesWebSocketConnection,
+    interrupt: &mut super::interrupt::ResponseInterrupt,
+    control: &ResponseControl,
+    request_id: &Arc<str>,
+) -> ForwardOutcome {
+    let reply = tokio::select! {
+        _ = connection.wait_for_exit() => return ForwardOutcome::Disconnect,
+        reply = interrupt.forward_pending(control) => reply,
+    };
+    match reply {
+        Some(message) => send_interrupt_failure(connection, message, request_id).await,
+        None => ForwardOutcome::Continue,
+    }
+}
+
+async fn send_interrupt_failure(
+    connection: &mut ResponsesWebSocketConnection,
+    message: String,
+    request_id: &Arc<str>,
+) -> ForwardOutcome {
+    if connection
+        .send_text(message, WriteContext::request(request_id, FramePhase::Data))
+        .await
+        .is_ok()
+    {
+        ForwardOutcome::Continue
+    } else {
+        ForwardOutcome::Disconnect
+    }
+}
+
 pub(super) async fn send_control(
     connection: &mut ResponsesWebSocketConnection,
     control: &ResponseControl,
@@ -824,15 +801,7 @@ pub(super) async fn send_control(
     if control.binding().is_none()
         && let Some(message) = super::interrupt::ResponseInterrupt::unavailable_event(payload)
     {
-        return if connection
-            .send_text(message, WriteContext::request(request_id, FramePhase::Data))
-            .await
-            .is_ok()
-        {
-            ForwardOutcome::Continue
-        } else {
-            ForwardOutcome::Disconnect
-        };
+        return send_interrupt_failure(connection, message, request_id).await;
     }
     let result = tokio::select! {
         _ = connection.wait_for_exit() => return ForwardOutcome::Disconnect,

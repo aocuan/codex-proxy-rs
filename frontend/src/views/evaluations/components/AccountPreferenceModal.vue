@@ -205,7 +205,7 @@ watch(open, (value) => {
       <ZCheckbox v-model="enabled" :disabled="saving" label="启用定时检测" />
       <div class="flex flex-wrap items-center justify-between gap-2 text-z-sm text-z-text-secondary">
         <span>{{ parameters.model || '待设置模型' }} · 每 {{ intervalMinutes }} 分钟</span>
-        <ZButton size="small" variant="text" :aria-expanded="advanced" @click="advanced = !advanced">
+        <ZButton size="small" text :aria-expanded="advanced" @click="advanced = !advanced">
           <template #icon>
             <component :is="advanced ? ChevronUp : ChevronDown" class="size-3.5" aria-hidden="true" />
           </template>

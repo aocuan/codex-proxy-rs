@@ -259,7 +259,11 @@ OpenAI Responses 上游 WebSocket 每 25 秒发送 Ping 保活，并回应上游
 修改上限对后续请求生效，已存在的连接继续计数；调低上限不会强制中断在途或绑定下游 WS 的连接。
 预算仅覆盖宿主原生 OpenAI Responses 连接，插件自建连接及其他 HTTP/WS 流量仍需预留容量
 
-OpenAI 上游连接池始终启用。在“平台设置 → 上游 → OpenAI → 连接池”调整参数。高延迟出口可调大“建连等待时间”（默认 800 毫秒），延长允许回退的请求切换到 HTTP/SSE 前的等待时间。代理满额时先回收同代理的普通空闲连接，仍无空位时等待释放。正在生成响应和绑定活跃客户端 WS 的连接继续占用容量。空闲回收、最大寿命和生效范围见[连接池设置](../docs/api.md#openai-websocket-连接池)
+OpenAI 上游连接池始终启用。在“平台设置 → 上游 → OpenAI → 连接池”调整参数。
+“建连等待时间”（默认 800 毫秒）限制 WS 建连期间连续无进展的时长。TCP 连通或收到握手数据后重新计时。
+高延迟出口频繁因握手停滞回退到 HTTP/SSE 时，可适当调大该值，这也会延长网络中断时的回退等待时间。
+代理满额时先回收同代理的普通空闲连接，仍无空位时等待释放。正在生成响应和绑定活跃客户端 WS 的连接继续占用容量。
+空闲回收、最大寿命和生效范围见[连接池设置](../docs/api.md#openai-websocket-连接池)
 
 若 Codex 在压缩或长时间生成时出现 `error decoding response body`，这表示
 客户端读取 HTTP 响应体失败。请结合网关请求诊断中的 `upstream.read.failed`、
@@ -330,7 +334,7 @@ Caddy 与应用同在容器网络时，将回源地址改为 `codex-proxy-rs:808
 
 直接发送 HTTP 请求时，参见 [Messages 示例](../docs/api.md#messages-请求)和 [GenAI 接口与鉴权](../docs/api.md#antigravity-客户端原生生成)
 
-在密钥列表点「使用密钥」，或在密钥用量页点「配置」，按平台切换 Codex（OpenAI）、Grok Build（xAI）和 Antigravity，再选择操作系统复制配置。Codex 和 Grok Build 模板使用固定模型，可在复制后改为密钥可用的型号
+在密钥列表点「使用密钥」，或在密钥用量页点「配置」，选择 Codex（OpenAI）、Grok Build（xAI）或 Antigravity 后复制配置。Codex 和 Grok Build 模板使用固定模型，可在复制后改为密钥可用的型号
 
 [Antigravity](#antigravity) · [CC Switch](#导入-cc-switch) · [Codex 配置](#configtoml) · [生图与 WebSocket](#生图和-websocket) · [语音](#语音通话)
 
@@ -360,7 +364,7 @@ Antigravity 导入为 CC Switch 的 CLI 供应商卡片，模型使用显示名 
 
 ### config.toml
 
-使用 Codex 时，按操作系统复制 `config.toml`。
+选择 OpenAI 后复制 `config.toml`。
 已有配置先备份，合并后完全退出并重启 Codex。代理密钥由 Provider 配置提供，
 不需要另写 `auth.json`，已有官方登录文件可以保留
 
@@ -392,7 +396,6 @@ experimental_bearer_token = "<client-api-key>"
 [model_providers.OpenAI.capabilities]
 # V2 远程压缩
 remote_compaction = "v2"
-cyber_access_programs = true
 
 [model_providers.OpenAI.http_headers]
 # 服务端托管认证
@@ -415,7 +418,7 @@ goals = true
 V2 远程压缩通过 Responses 接口发送 `compaction_trigger`，网关和上游需支持该协议。
 若 Provider ID 改为 `custom`，相应能力配置也要改到 `[model_providers.custom.capabilities]`
 
-`cyber_access_programs = true` 声明代理支持转发 Daybreak 选档。支持该能力的 Codex CLI 可用 `/daybreak` 切换，具体档位由客户端根据模型目录选择。该设置不授予账号权限
+需要在 Codex CLI 中切换 Daybreak 时，请按 [Daybreak 命令认证指南](https://github.com/zyycn/codex-proxy-rs/wiki/Codex-CLI-切换-Daybreak) 调整配置
 
 需要指定完整模型目录时，在账号的模型列表中导出所选 Codex 模型，并在 `config.toml` 顶层设置
 `model_catalog_json = "/absolute/path/to/cpr-model-catalog.json"`。导出文件不含账号凭据；
@@ -435,6 +438,21 @@ V2 远程压缩通过 Responses 接口发送 `compaction_trigger`，网关和上
 服务端仍可能用 WebSocket 访问上游；客户端开关不控制服务端连接池和 HTTP 回退策略。
 Codex OAuth 账号的上游传输方式默认 WS；固定为 SSE 的账号不承接必须依赖 WS 的预热及连接内续接。
 仅使用这类账号时，客户端保持 `supports_websockets = false`，避免先尝试 WS 再回退
+
+### Sound 和视频工具
+
+只配置自定义模型 Provider 时，Codex CLI 不会自动连接网关的 MCP 入口。要使用 Sound 或视频工具，
+在启动 Codex 的环境中将 `CPR_KEY` 设为客户端密钥，在 `config.toml` 增加一个独立的服务表并重启客户端
+
+```toml
+[mcp_servers.cpr]
+url = "http://127.0.0.1:8080/v1/openai/backend-api/ps/mcp"
+bearer_token_env_var = "CPR_KEY"
+```
+
+把地址换成实际网关地址，远程连接使用 HTTPS。在 `/mcp` 中查看 `cpr` 返回的工具。
+Sound 需要有权限的付费 OAuth 账号，生成内容可能保存在上游账号中。工具范围和文件上传方式见
+[Sound 声音生成](../docs/api.md#sound-声音生成)和[视频直传与读取](../docs/api.md#视频直传与读取)
 
 ### 语音通话
 
@@ -488,6 +506,7 @@ metrics_exporter = "none"
   先备份并区分本地真实账号文件与代理密钥文件，不要直接删除全部登录状态
 - 已调用生图但失败：查看服务端账号的凭据、权限、额度和请求错误，不能只凭文本对话成功判断
 - `401`：检查代理密钥是否正确、是否启用；Actor 标记不能代替密钥
+- 收到 `403 codex_client_required` 时，检查反向代理是否保留 `User-Agent` 和 `originator`。如需接入其他客户端，在「系统设置」的 OpenAI 客户端版本限制卡片中将「官方」切换为「全部」并保存。开关和最低版本仅对 OpenAI 生效
 - `400` 且错误码为 `client_version_too_old` 或 `client_version_unavailable`：检查客户端版本及反向代理是否保留版本头，
   低于管理员设置的最低版本时需要更新客户端
   手机远程控制的版本识别范围见 [版本检查规则](../docs/api.md#codex-客户端版本检查)
@@ -508,7 +527,7 @@ metrics_exporter = "none"
 
 | 设置 | 入口与边界 |
 | --- | --- |
-| 上游客户端身份 | 在“系统设置 → 平台设置”选择平台后编辑“客户端身份”。Key 可按 Provider 覆盖，OpenAI Key 可独立配置[安装身份种子](../docs/api.md#key-客户端身份) |
+| 上游客户端身份 | 在“系统设置 → 平台设置”选择平台后编辑“客户端身份”。三个平台均可选择“透传”，保留请求携带的客户端标识和版本，缺失时不补发。Key 可独立选择透传或跟随全局设置，OpenAI Key 可独立配置[安装身份种子](../docs/api.md#key-客户端身份) |
 | 并发与排队 | “系统设置 → 通用设置 → 并发与排队”分别配置 Key 与账号的排队容量和超时。账号排队失败后的处理在同页“重试与换号”中设置，见[排队规则](../docs/api.md#并发与排队) |
 | 账号错误保护 | “系统设置 → 通用设置 → 错误保护”默认关闭，按[自定义规则](../docs/api.md#账号错误保护)暂停账号调度 |
 | 全局请求位置 | “系统设置 → 平台设置 → OpenAI → 请求位置覆盖”，默认关闭 |
@@ -520,7 +539,7 @@ metrics_exporter = "none"
 数据驻留与账号路由在“系统设置 → 平台设置 → OpenAI → 请求设置”中填写，支持自定义值，留空删除对应请求头。
 字段与适用范围见 [运行设置 API](../docs/api.md#数据驻留与路由)
 
-OAuth 续期和额度刷新等后台操作使用对应平台的全局客户端身份。发布资料刷新不改写用户选择或 `config.yaml`，见 [Provider 客户端身份](../docs/api.md#provider-客户端身份)
+OAuth 续期和额度刷新等后台操作使用对应平台的全局客户端身份。全局选择透传时，后台操作使用平台默认身份。发布资料刷新不改写用户选择或 `config.yaml`，见 [Provider 客户端身份](../docs/api.md#provider-客户端身份)
 
 ### CPR 互联
 
@@ -728,15 +747,26 @@ Provider schema 以明文 JSON 保存于 PostgreSQL。Redis 只保存可重建�
 检索时须同时读取 `.log` 与 `.log.gz`
 
 `host.logging.file.async_compression` 默认关闭，由写线程在轮转时完成压缩和清理。
-开启后每个文件通道使用独立归档线程，写线程同步旧分片并切换文件后即可继续写入。
+开启后每个文件通道使用独立归档线程，写线程默认同步旧分片并切换文件后继续写入。
 压缩跟不上写入时，待处理的 `.log` 会占用额外磁盘空间，正常退出也会等待归档完成。
 重启时会重新处理仍在保留期内的已关闭分片
+
+需要减少轮转时的磁盘同步等待，可在启用 `async_compression` 后设置 `host.logging.file.async_rotation: true`（默认关闭）。
+写线程仍要刷新用户态缓冲和打开新文件，将旧文件交给独立线程按序同步，成功后才允许压缩或清理。
+每个通道待同步队列长度为 `queue_size_mb / max_file_size_mb` 向上取整，最少 1、最多 32 个文件，另有一个正在同步的文件。
+队列满时写线程等待，持续慢写仍可能触发日志拒收。后台同步失败会报告 `Unhealthy`，保留失败的原卷，本次进程后续轮转回到同步模式。
+正常关闭会排空队列。异步轮转会扩大断电时未同步的数据窗口，要求每次轮转先完成磁盘同步时请保持关闭
 
 #### 请求转储与 OAuth 恢复记录
 
 报文开关为 `host.logging.request_dump`，默认关闭；开启时原始报文按块写入独立文件，
 缓冲拒收或写入失败可能造成缺块，需结合 `file_logging` 健康状态判断完整性。
 数据库请求诊断仍是有界摘要，不能用摘要事件数代替全量报文完整性
+
+`host.logging.request_dump_ingress` 默认开启，仅在 `request_dump` 开启时生效。
+设为 `false` 可跳过 `ingress.*` 的原始 HTTP 请求、响应及正文完成标记，减少重复编码和写盘。
+模型请求和上游报文仍按原规则转储，入口拒绝的运维事件仍保留。
+排查解码前失败、未消费的正文或入口与转发内容差异时需要开启入口转储。修改后重启生效
 
 OAuth 恢复开关为 `host.logging.oauth_recovery`，默认关闭，与普通文件日志开关分别控制：
 
@@ -750,7 +780,8 @@ OAuth 恢复开关为 `host.logging.oauth_recovery`，默认关闭，与普通�
 普通日志、OAuth 恢复日志和请求转储分别使用独立的非阻塞队列，共用 `host.logging.file` 下的配置，重启生效。
 `queue_capacity` 限制每个队列的普通记录数（默认 4096），`queue_size_mb` 限制普通额度大小（默认 64 MiB），两者均为正整数。
 写入中的记录仍占用额度，任一上限不足即拒收，WARN / ERROR 另有 512 条 / 8 MiB 预留。
-扩大队列会提高各通道的内存使用上限，无法消除持续过载。后台批量缓冲写文件，正常退出会排空已接收的队列并同步。
+管理员可通过[文件日志指标](../docs/api.md#文件日志指标)查看当前占用、峰值、拒收原因和同步耗时。
+若字节额度先耗尽，单独增大条数上限无效。扩大队列会提高各通道的内存使用上限，无法消除持续过载。后台批量缓冲写文件，正常退出会排空已接收的队列并同步。
 持续拥堵、超大记录或输出关闭导致的拒收会损失整条记录，所有接口均不会为日志等待；
 `file_logging` 健康探针在拒收或写入/同步失败后报告 `Unhealthy`，
 本次进程内恢复写入也不会清除已有缺口；压缩或清理失败报告 `Degraded`。
@@ -767,6 +798,9 @@ OAuth 恢复开关为 `host.logging.oauth_recovery`，默认关闭，与普通�
    在管理端错误列表按 ID 和时间搜索；检查平台条件并主动刷新，翻页不会推进查询时间。
    只有入口 ID 时，在运维错误中按该 ID 搜索，并结合入口日志和时间定位
 3. 打开错误详情，核对上游/客户端状态、发送状态、attempt、失败阶段及后续恢复关联。
+   WebSocket 续写触发重放时，在「分析统计」的请求详情中切换「续写失败」和「恢复请求」，核对账号与出站缓存键。
+   展开[用量对比](../docs/api.md#websocket-历史重放诊断)查看三次请求的缓存占比和未缓存输入。
+   「候选请求」表示首次重放尚未确认，缺失的用量不能按零计算。
    下载诊断包作为反馈材料，先检查 `availability.gaps`、`exportTruncated` 以及尝试和时间线的完整性。
    该包包含经服务端脱敏的已存上游错误与时间线，分享前仍应检查业务内容及内部信息
 4. 需要更细上下文时，在 `codex-proxy-rs-application.*.log` 及 `.log.gz` 中按网关/上游 ID
@@ -852,6 +886,8 @@ docker compose -f deploy/compose.yaml -f deploy/compose.fork.yaml up -d --no-bui
 1. 阅读目标发行版的发布说明，核对[支持的升级通道](#版本命名与升级规则)。保存当前发行文件、部署配置及[数据库备份](#备份与恢复)。程序回滚只恢复二进制、Web 资源和官方插件目录，降级前须确认目标程序能读取数据库的[迁移记录](../backend/migrations/README.md#排查迁移冲突)
 2. 从目标 Release 下载部署附件并校验摘要。对照同版 `config.example.yaml` 将所需配置合入现有 `config.yaml`，保留凭据和 Compose 自定义项
 3. Compose 使用同一 Release 的 `compose.yaml`，其中固定了镜像版本。使用二进制归档时，将 `api.asset_directory` 指向归档内的 `../web/dist`。如果设置了 `host.system_update.web_dist_dir`，应指向同一静态资源目录
+
+若库中有 OpenAI SIWC 账号，升级时会将账号、分组关系和账号排班移入 `retired_openai_siwc_accounts`。归档和备份含凭据，须按生产库权限保护。分组及 Key 绑定保留。若需继续使用，请重新授权 Codex OAuth 账号并加入对应分组
 
 ### 上游发行镜像
 

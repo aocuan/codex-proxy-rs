@@ -108,7 +108,6 @@ pub fn encode_generate_request(
     location: Option<&CodexRequestLocation>,
 ) -> Result<CodexResponsesRequest, CodexRequestEncodeError> {
     let mut encoded = encode_generate_payload(request, upstream_model, || false)?;
-    crate::compat::normalize_responses_options(encoded.body_mut(), false);
     apply_codex_request_country(
         encoded.body_mut(),
         location,
@@ -132,6 +131,7 @@ pub(crate) fn encode_generate_payload(
     body.insert("model".to_owned(), Value::String(upstream_model.to_owned()));
     normalize_codex_request_body(&mut body, should_replace_none_with_low);
     let mut encoded = CodexResponsesRequest::from_body(body);
+    encoded.string_digests = request.string_digests();
     encoded.explicit_prompt_cache_key = encoded.prompt_cache_key().is_some();
     extract_request_context(&mut encoded);
     apply_protocol_context(&mut encoded, payload.context());
@@ -484,8 +484,7 @@ fn clear_request_turn_state(request: &mut CodexResponsesRequest) {
 /// 真实 account ID 由随后构造的 `CodexRequestContext` 注入请求头；installation ID
 /// 按 Core 调用路径写入 `client_metadata["x-codex-installation-id"]`，并替换原有兼容字段
 /// 绝不接受客户端提供的认证 token、cookie 或账号身份
-/// `input` 是 Responses 的可回放会话正文，
-/// item ID、encrypted content 和 compaction 都必须原样保留
+/// 保留完整 input 供历史匹配，换号时的推理过滤只在出站投影上执行
 pub(crate) fn scope_request_to_account(
     request: &mut CodexResponsesRequest,
     installation_id: &str,
@@ -493,16 +492,10 @@ pub(crate) fn scope_request_to_account(
     guardian: Option<CodexGuardianRole>,
 ) {
     // 全量请求缺少续接归属并不表示换号，客户端回传的轮次 token 不依赖本地缓存
-    if account_scope == RequestAccountScope::Different {
+    request.account_switched = account_scope == RequestAccountScope::Different;
+    if request.account_switched {
         clear_request_turn_state(request);
-        // 明确换号时同步清理各 wire 副本，避免把原账号的追踪与合规上下文带给新账号
-        for name in CROSS_ACCOUNT_CLIENT_HEADERS {
-            request.passthrough_headers.remove(*name);
-        }
-        clear_cross_account_client_metadata(request.body_mut());
-        if let Some(raw) = &mut request.turn_metadata {
-            clear_cross_account_turn_metadata(raw);
-        }
+        clear_cross_account_client_context(request);
     }
     let reset_account_state = !account_scope.can_reuse_account_state();
     let turn_metadata = request
@@ -603,11 +596,23 @@ pub(crate) fn scope_request_to_account(
     request.turn_metadata = turn_metadata;
 }
 
+fn clear_cross_account_client_context(request: &mut CodexResponsesRequest) {
+    // 会话标识随后按当前账号映射，跨账号追踪与客户端状态仍只在换号本次清理
+    request
+        .passthrough_headers
+        .retain(|name, _| !CROSS_ACCOUNT_CLIENT_HEADERS.contains(&name.as_str()));
+    clear_cross_account_client_metadata(request.body_mut());
+    if let Some(raw) = &mut request.turn_metadata {
+        clear_cross_account_turn_metadata(raw);
+    }
+}
+
 fn clear_cross_account_client_metadata(metadata: &mut Map<String, Value>) -> bool {
     let original_len = metadata.len();
     metadata.retain(|key, _| {
         let name = key.strip_prefix("ws_request_header_").unwrap_or(key);
-        !CROSS_ACCOUNT_CLIENT_HEADERS.contains(&name)
+        key != "ws_request_header_oai_client_session"
+            && !CROSS_ACCOUNT_CLIENT_HEADERS.contains(&name)
     });
     let mut changed = metadata.len() != original_len;
     // 只处理协议 metadata 容器，业务输入和工具结果保持原始内容
@@ -626,8 +631,10 @@ fn clear_cross_account_client_metadata(metadata: &mut Map<String, Value>) -> boo
 }
 
 fn clear_cross_account_turn_metadata(raw: &mut String) -> bool {
-    if let Ok(Value::Object(mut metadata)) = serde_json::from_str(raw)
-        && clear_cross_account_client_metadata(&mut metadata)
+    let Ok(Value::Object(mut metadata)) = serde_json::from_str(raw) else {
+        return false;
+    };
+    if clear_cross_account_client_metadata(&mut metadata)
         && let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(metadata))
     {
         *raw = encoded;

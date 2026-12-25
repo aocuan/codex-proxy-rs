@@ -54,13 +54,16 @@ const presentation = computed(() =>
     recoveryProbeRequired: props.recoveryProbeRequired,
     nextRefreshAt: props.nextRefreshAt,
     nextRefreshAtDisplay: props.nextRefreshAtDisplay,
-    now: now.value.getTime(),
+    // 只有展示刷新退避或模型冷却时间的状态才需要跟随时钟更新。
+    get now() {
+      return now.value.getTime()
+    },
   }),
 )
 </script>
 
 <template>
-  <ZPopover :disabled="!presentation.hasDetail" trigger="hover-click" placement="right" :offset="12">
+  <ZPopover :disabled="!presentation.hasDetail" :trigger="['hover', 'click']" placement="right" :offset="12">
     <template #reference="{ open }">
       <component
         :is="presentation.hasDetail ? 'button' : 'span'"
@@ -99,7 +102,7 @@ const presentation = computed(() =>
         </span>
 
         <div class="min-w-0 flex-1">
-          <p class="m-0 text-z-xs leading-none font-heavy tracking-[0.08em] text-z-text-tertiary">
+          <p class="text-z-xs leading-none font-heavy tracking-[0.08em] text-z-text-tertiary">
             {{ t('accounts.status.accountStatus') }}
           </p>
           <h3 class="mt-1.5 mb-0 text-z-lg leading-5 font-heavy text-z-text text-balance">
@@ -116,7 +119,7 @@ const presentation = computed(() =>
       </header>
 
       <div class="grid gap-3 px-4 py-3 text-z-sm leading-5">
-        <p v-if="presentation.description" class="m-0 text-pretty font-emphasis text-z-text-secondary">
+        <p v-if="presentation.description" class="text-pretty font-emphasis text-z-text-secondary">
           {{ presentation.description }}
         </p>
 
@@ -143,12 +146,11 @@ const presentation = computed(() =>
           <ZScrollbar max-height="216px">
             <dl class="m-0 grid gap-2">
               <div v-for="limit in presentation.modelRateLimits" :key="limit.model" class="rounded-z bg-z-fill-quaternary px-3 py-2">
-                <dt class="flex items-baseline justify-between gap-2">
-                  <span class="min-w-0 font-mono font-emphasis wrap-anywhere text-z-text">{{ limit.model }}</span>
-                  <span class="shrink-0 text-z-xs text-z-text-secondary">{{ limit.reason }}</span>
+                <dt class="font-mono font-emphasis wrap-anywhere text-z-text">
+                  {{ limit.model }}
                 </dt>
                 <dd class="m-0 mt-1 flex flex-wrap justify-between gap-x-3 gap-y-1 text-z-xs tabular-nums text-z-text-secondary">
-                  <span>{{ limit.timing }}</span>
+                  <span>{{ limit.remaining }}</span>
                   <span v-if="limit.untilDisplay">{{ limit.untilDisplay }}</span>
                 </dd>
               </div>
@@ -174,11 +176,11 @@ const presentation = computed(() =>
           </ZScrollbar>
         </section>
 
-        <div v-if="presentation.recoveryHint" class="rounded-z bg-z-fill-quaternary px-3 py-2.5">
-          <p class="m-0 text-z-xs leading-none font-heavy text-z-text-tertiary">
+        <div v-if="presentation.recoveryHint" class="space-y-2 rounded-z bg-z-fill-quaternary px-3 py-2.5">
+          <p class="text-z-xs leading-none font-heavy text-z-text-tertiary">
             {{ t('accounts.status.recommendedAction') }}
           </p>
-          <p class="mt-1.5 mb-0 text-pretty font-emphasis text-z-text">
+          <p class="text-pretty font-emphasis text-z-text">
             {{ presentation.recoveryHint }}
           </p>
         </div>

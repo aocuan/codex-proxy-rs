@@ -2,6 +2,7 @@ import type { PricingCatalog, PricingChange, PricingSyncPreview } from '@/api'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { getPricing, previewPricingSync, syncPricing, updatePricing } from '@/api'
 import { useAsyncAction } from '@/composables/useAsyncAction'
+import { useTablePageSize } from '@/composables/useTablePageSize'
 import { t } from '@/i18n'
 import { notification as ZNotification } from '@/plugins/notification'
 import { errorMessage } from '@/utils/operation'
@@ -20,7 +21,7 @@ export function usePricing() {
   const search = ref('')
   const source = ref('all')
   const page = ref(1)
-  const pageSize = ref(20)
+  const pageSize = useTablePageSize('pricing', 20)
   const selected = ref<string[]>([])
   const error = ref('')
   const loadAction = useAsyncAction()
@@ -50,6 +51,11 @@ export function usePricing() {
       catalog.value = await getPricing()
       if (!providers.value.includes(provider.value))
         provider.value = providers.value[0] ?? ''
+      // 同步后模型可能被移除或变更来源，按全部筛选结果保留跨页选择。
+      if (selected.value.length) {
+        const models = new Set(filtered.value.map(row => row.model))
+        selected.value = selected.value.filter(model => models.has(model))
+      }
       error.value = ''
       page.value = Math.min(page.value, Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
     }, {
@@ -94,24 +100,6 @@ export function usePricing() {
       await load()
     })
   }
-  function toggle(model: string, checked: boolean) {
-    selected.value = checked
-      ? [
-          ...new Set([...selected.value, model]),
-        ]
-      : selected.value.filter(id => id !== model)
-  }
-  function togglePage(checked: boolean) {
-    const ids = visible.value.map(row => row.model)
-    selected.value = checked
-      ? [
-          ...new Set([
-            ...selected.value,
-            ...ids,
-          ]),
-        ]
-      : selected.value.filter(id => !ids.includes(id))
-  }
   onMounted(load)
   return {
     catalog,
@@ -124,7 +112,6 @@ export function usePricing() {
     selected,
     error,
     rows,
-    filtered,
     visible,
     pagination,
     loading: loadAction.loading,
@@ -137,7 +124,5 @@ export function usePricing() {
     save,
     startSync,
     confirmSync,
-    toggle,
-    togglePage,
   }
 }

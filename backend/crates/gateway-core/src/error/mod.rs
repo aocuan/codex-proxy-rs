@@ -8,7 +8,7 @@ pub use source::ErrorSource;
 
 use std::fmt;
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -138,6 +138,15 @@ pub enum TransientRetryPolicy {
     RetryThenReturnError,
 }
 
+/// Provider 对单次 Retry-After 超限时允许采用的处理方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetryAfterLimitPolicy {
+    /// 跳过同账号等待，执行已选的耗尽动作
+    Exhaust,
+    /// 按通用过载设置处理，重试和换号仍须遵守原有安全边界
+    UseOverloadAction,
+}
+
 /// Provider 在下游尚未提交事件时请求的隐藏恢复方式
 /// 传输恢复默认保持原账号；明确允许建连换号时，Core 可在同账号恢复失败后重选
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,8 +155,6 @@ pub enum PreDeliveryRetry {
     AccountRotation,
     /// 上游明确拒绝后的同账号退避；耗尽动作由 Provider 显式选择
     SameAccountTransientRetry {
-        /// 每个账号在本请求中的重试上限，同时受总路由预算约束
-        max_retries: NonZeroU32,
         /// 指数退避的起始间隔
         initial_delay: Duration,
         /// 本地指数退避的基准上限，不含附加抖动，也不缩短上游 Retry-After
@@ -156,6 +163,8 @@ pub enum PreDeliveryRetry {
         jitter: Duration,
         /// 同账号恢复策略，不提供额外安全重放资格
         policy: TransientRetryPolicy,
+        /// 仅显式接入的场景使用通用过载设置
+        on_limit: RetryAfterLimitPolicy,
     },
     /// 按 Provider 给出的序号重试当前传输
     /// 可用于发送结果不明确时的有界尽力恢复，不等于上游未执行的证明
@@ -548,6 +557,7 @@ pub struct ProviderError {
 
 #[derive(Clone, Default)]
 struct ProviderErrorUpstreamValues {
+    account_model_unsupported: bool,
     failure_fields: Option<crate::upstream::UpstreamFailureFields>,
     code: Option<OpaqueUpstreamValue>,
     request_id: Option<OpaqueUpstreamValue>,
@@ -555,6 +565,7 @@ struct ProviderErrorUpstreamValues {
 
 #[derive(Clone, Default)]
 struct ProviderErrorFailureObservation {
+    quota_reset_at: Option<SystemTime>,
     invalid_request_message: Option<&'static str>,
     invalid_request_details: Option<RequestErrorDetails>,
     unreachable_proxy: Option<crate::upstream::ProxyEndpoint>,
@@ -601,6 +612,21 @@ impl ProviderError {
             client_visible_upstream_response: None,
             atomic_client_events: None,
         }
+    }
+
+    /// 失效账号的旧会话必须在选号时终止，禁止换号和完整历史重放
+    #[must_use]
+    pub fn session_migration_blocked() -> Self {
+        Self::new(
+            ProviderErrorKind::SessionPolicyRestricted,
+            UpstreamSendState::NotSent,
+        )
+        .with_retry_prohibited()
+        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+            "The account linked to this session is unavailable. Start a new session.",
+            Some("session_migration_blocked".to_owned()),
+            Some("invalid_request_error".to_owned()),
+        ))
     }
 
     /// 本地请求校验只向客户端返回固定提示，内部原因仍独立保存
@@ -691,6 +717,17 @@ impl ProviderError {
             .get_or_insert_with(|| Box::new(ProviderErrorUpstreamValues::default()))
     }
 
+    /// 本地选号确认额度耗尽时保留绝对时刻，路由回退耗时不延后客户端重试
+    #[must_use]
+    pub fn with_quota_reset_at(mut self, at: SystemTime) -> Self {
+        self.failure_observation_mut().quota_reset_at = Some(at);
+        self
+    }
+
+    fn quota_reset_at(&self) -> Option<SystemTime> {
+        self.failure_observation.as_ref()?.quota_reset_at
+    }
+
     /// 附加 Provider 建议的冷却时间
     #[must_use]
     pub const fn with_retry_after(mut self, retry_after: Duration) -> Self {
@@ -760,6 +797,25 @@ impl ProviderError {
     pub const fn with_replay_safe(mut self) -> Self {
         self.replay_safe = true;
         self
+    }
+
+    /// 上游明确指出当前账号无权使用目标模型，该事实本身不允许重放
+    #[must_use]
+    pub fn with_account_model_unsupported(mut self) -> Self {
+        self.upstream_values_mut().account_model_unsupported = true;
+        self
+    }
+
+    /// 额度耗尽或账号不支持模型时重选，不占用故障换号次数
+    pub(crate) fn account_rotation_exempt(&self) -> bool {
+        !self.retry_is_prohibited()
+            && (matches!(
+                self.kind(),
+                ProviderErrorKind::QuotaExhausted | ProviderErrorKind::AccountPoolQuotaExhausted
+            ) || self
+                .upstream_values
+                .as_ref()
+                .is_some_and(|values| values.account_model_unsupported))
     }
 
     /// 标记必须交付客户端的终止拒绝，即使 payload 未发送也不自动重试
@@ -871,19 +927,37 @@ impl ProviderError {
     /// 请求有界同账号退避并显式选择耗尽去向；该意图本身不提供安全重放证据
     #[must_use]
     pub fn with_transient_retry(
-        mut self,
-        max_retries: NonZeroU32,
+        self,
         initial_delay: Duration,
         max_delay: Duration,
         jitter: Duration,
         policy: TransientRetryPolicy,
     ) -> Self {
-        self.pre_delivery_retry = Some(Box::new(PreDeliveryRetry::SameAccountTransientRetry {
-            max_retries,
+        self.with_transient_retry_and_limit_policy(
             initial_delay,
             max_delay,
             jitter,
             policy,
+            RetryAfterLimitPolicy::Exhaust,
+        )
+    }
+
+    /// 只有 Provider 明确选择时，超限的等待建议才允许使用配置间隔替代
+    #[must_use]
+    pub fn with_transient_retry_and_limit_policy(
+        mut self,
+        initial_delay: Duration,
+        max_delay: Duration,
+        jitter: Duration,
+        policy: TransientRetryPolicy,
+        on_limit: RetryAfterLimitPolicy,
+    ) -> Self {
+        self.pre_delivery_retry = Some(Box::new(PreDeliveryRetry::SameAccountTransientRetry {
+            initial_delay,
+            max_delay,
+            jitter,
+            policy,
+            on_limit,
         }));
         self
     }
@@ -980,8 +1054,9 @@ impl ProviderError {
 
     /// 返回 Provider 建议的冷却时间
     #[must_use]
-    pub const fn retry_after(&self) -> Option<Duration> {
-        self.retry_after
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.quota_reset_at()
+            .map_or(self.retry_after, remaining_until)
     }
 
     /// 返回 previous-response 的恢复语义
@@ -1412,11 +1487,29 @@ pub struct GatewayError {
     source: Option<ErrorSource>,
 }
 
+/// 客户端准入失败时可公开的版本信息
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientVersionDetails {
+    pub client: &'static str,
+    pub current: Option<String>,
+    pub minimum: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct GatewayClientErrorDetails {
+    quota_reset_at: Option<SystemTime>,
+    message: Option<String>,
+    access_error_type: Option<&'static str>,
+    version: Option<ClientVersionDetails>,
     code: Option<&'static str>,
     parameter: Option<String>,
     retry_after: Option<Duration>,
+}
+
+fn remaining_until(at: SystemTime) -> Option<Duration> {
+    at.duration_since(SystemTime::now())
+        .ok()
+        .filter(|delay| !delay.is_zero())
 }
 
 impl GatewayError {
@@ -1459,6 +1552,54 @@ impl GatewayError {
     }
 
     #[must_use]
+    pub(crate) fn session_frozen(message: String, remaining: Duration) -> Self {
+        let mut error = Self::new(GatewayErrorKind::InvalidRequest, "This session is frozen.")
+            .with_client_code("session_frozen")
+            .with_retry_after(remaining);
+        error
+            .client_details
+            .get_or_insert_with(Default::default)
+            .message = Some(message);
+        error
+    }
+
+    #[must_use]
+    pub fn with_client_access_error(
+        mut self,
+        error_type: &'static str,
+        code: &'static str,
+    ) -> Self {
+        let details = self.client_details.get_or_insert_with(Default::default);
+        details.access_error_type = Some(error_type);
+        details.code = Some(code);
+        self
+    }
+
+    /// 诊断只记录宿主定义的准入码，不使用上游返回的任意字符串
+    #[must_use]
+    pub fn client_access_code(&self) -> Option<&'static str> {
+        let details = self.client_details.as_ref()?;
+        details.access_error_type.and(details.code)
+    }
+
+    #[must_use]
+    pub fn with_client_version_rejection(
+        mut self,
+        rejection: ClientVersionDetails,
+        message: String,
+    ) -> Self {
+        let details = self.client_details.get_or_insert_with(Default::default);
+        details.version = Some(rejection);
+        details.message = Some(message);
+        self
+    }
+
+    #[must_use]
+    pub fn client_version_rejection(&self) -> Option<&ClientVersionDetails> {
+        self.client_details.as_ref()?.version.as_ref()
+    }
+
+    #[must_use]
     pub fn with_client_code(mut self, code: &'static str) -> Self {
         self.client_details
             .get_or_insert_with(Default::default)
@@ -1476,9 +1617,16 @@ impl GatewayError {
 
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
-        self.client_details
-            .as_ref()
-            .and_then(|details| details.retry_after)
+        let details = self.client_details.as_ref()?;
+        details
+            .quota_reset_at
+            .map_or(details.retry_after, remaining_until)
+    }
+
+    /// 本地额度拒绝可公开的重置时刻，普通退避不推算重置时间
+    #[must_use]
+    pub fn quota_reset_at(&self) -> Option<SystemTime> {
+        self.client_details.as_ref()?.quota_reset_at
     }
 
     /// 将 Provider 错误归一为客户端无关错误
@@ -1538,7 +1686,7 @@ impl GatewayError {
             ),
             ProviderErrorKind::AccountPoolQuotaExhausted => Self::new(
                 GatewayErrorKind::AccountPoolQuotaExhausted,
-                "No eligible gateway account has quota for this request.",
+                "The usage limit has been reached.",
             ),
             ProviderErrorKind::ConcurrencyQueueFull => Self::concurrency_queue_full(),
             ProviderErrorKind::ConcurrencyQueueTimeout => Self::concurrency_queue_timeout(),
@@ -1590,6 +1738,14 @@ impl GatewayError {
             && let Some(delay) = error.retry_after()
         {
             gateway = gateway.with_retry_after(delay);
+        }
+        if gateway.kind() == GatewayErrorKind::AccountPoolQuotaExhausted
+            && let Some(at) = error.quota_reset_at()
+        {
+            gateway
+                .client_details
+                .get_or_insert_with(Default::default)
+                .quota_reset_at = Some(at);
         }
         if gateway.kind() == GatewayErrorKind::InvalidRequest
             && let Some(details) = error
@@ -1649,15 +1805,18 @@ impl GatewayError {
     pub fn client_message(&self) -> &str {
         self.client_visible_upstream_error
             .as_deref()
-            .map_or(self.message, ClientVisibleUpstreamError::message)
+            .map(ClientVisibleUpstreamError::message)
+            .or_else(|| self.client_details.as_ref()?.message.as_deref())
+            .unwrap_or(self.message)
     }
 
-    /// 返回原上游结构化 error type；没有时调用方应回退稳定网关 type
+    /// 优先返回上游结构化 error type，再使用本地拒绝类型
     #[must_use]
     pub fn client_error_type(&self) -> Option<&str> {
         self.client_visible_upstream_error
             .as_deref()
             .and_then(ClientVisibleUpstreamError::error_type)
+            .or_else(|| self.client_details.as_ref()?.access_error_type)
     }
 
     /// 返回原上游结构化 error code；没有时调用方应回退稳定网关 code

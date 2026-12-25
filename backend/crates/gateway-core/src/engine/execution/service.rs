@@ -2,7 +2,7 @@
 
 use super::failure::{authentication_gateway_error, gateway_error_from_engine, map_routing_error};
 
-use super::admission::{AdmissionLease, settle_budget};
+use super::admission::{AdmissionLease, settle_unstarted};
 use super::contract::{
     AuthenticatedClient, ClientApiKeyUsageSink, ClientAuthenticationError, ClientKeyVerifier,
     ClientTransport, ExecutionRequestMetadata, ExecutionService, PreparedExecutionRequest,
@@ -31,7 +31,7 @@ use crate::{
             ClientAuthenticationRequest, ClientIdentityPort, FrontendAuthenticationDecision,
             FrontendAuthenticationExtensionIndex,
         },
-        budget::{ClientBudgetCharge, ClientBudgetPort},
+        budget::ClientBudgetPort,
         continuation::{
             ContinuationBinding, NativeContinuationPin, NativeContinuationPort,
             NativeContinuationStoreErrorKind,
@@ -93,6 +93,7 @@ pub struct DefaultExecutionService {
     execution_extensions: Option<ExecutionExtensionIndex>,
     frontend_authentication: Option<FrontendAuthenticationExtensionIndex>,
     session_affinity: Option<Arc<dyn ProviderSessionAffinityPort>>,
+    session_protection: Option<Arc<dyn crate::engine::session_protection::SessionProtectionStore>>,
     client_retry: Option<Arc<dyn crate::engine::client_retry::ClientRetryStore>>,
     account_error_protection: Option<Arc<dyn crate::provider_ports::ProviderCooldownPort>>,
     snapshot_refresh: Option<Arc<RuntimeSnapshotPublisher>>,
@@ -126,6 +127,7 @@ impl DefaultExecutionService {
             execution_extensions: None,
             frontend_authentication: None,
             session_affinity: None,
+            session_protection: None,
             client_retry: None,
             account_error_protection: None,
             snapshot_refresh: None,
@@ -151,6 +153,15 @@ impl DefaultExecutionService {
         store: Arc<dyn crate::provider_ports::ProviderCooldownPort>,
     ) -> Self {
         self.account_error_protection = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_protection(
+        mut self,
+        store: Arc<dyn crate::engine::session_protection::SessionProtectionStore>,
+    ) -> Self {
+        self.session_protection = Some(store);
         self
     }
 
@@ -229,6 +240,7 @@ impl DefaultExecutionService {
             .ok_or(ClientAuthenticationError::InvalidKey)?;
         let policy = RequestSettings::new(snapshot.clone()).apply_policy(policy);
         Ok(AuthenticatedClient {
+            provider_denial: None,
             settings: None,
             snapshot,
             policy,
@@ -285,6 +297,7 @@ impl DefaultExecutionService {
             None => RequestSettings::new(snapshot.clone()).apply_policy(policy),
         };
         Ok(AuthenticatedClient {
+            provider_denial: None,
             settings: authentication.take_settings(),
             snapshot,
             policy,
@@ -400,6 +413,7 @@ impl DefaultExecutionService {
             Some(settings) => authentication.with_settings(settings),
             None => authentication,
         };
+        let provider_denial = client.provider_denial.take();
         client = self
             .authenticate_request_without_usage(authentication)
             .await
@@ -411,6 +425,7 @@ impl DefaultExecutionService {
             .map_err(authentication_gateway_error)?;
         self.client_api_key_usage
             .record_used(client.policy().key_id());
+        client.provider_denial = provider_denial;
         PreparedRootExecution::new(client)
     }
 
@@ -569,6 +584,15 @@ impl DefaultExecutionService {
                     "Request deadline elapsed.",
                 ));
             }
+            let session_protection = if authorization.nested.is_none() && authorization.bound.is_none()
+                && let Some(store) = &self.session_protection
+            {
+                crate::engine::session_protection::SessionGuard::admit(
+                    store, &request.client.snapshot, &budget_key_id, &request.operation,
+                ).await?
+            } else {
+                None
+            };
             if request_policy.is_some() {
                 start_guard = Some(self.prepare_execution_start(&request, &request_id, &mut authorization).await?);
             }
@@ -774,18 +798,18 @@ impl DefaultExecutionService {
                 }
                 attach_continuation_session_state(&mut request.operation, pin);
             }
-            if start_guard.is_none() {
-                start_guard = Some(
-                    self.prepare_execution_start(&request, &request_id, &mut authorization)
-                        .await?,
-                );
-            }
+            let guard = match start_guard.take() {
+                Some(guard) => guard,
+                None => self.prepare_execution_start(&request, &request_id, &mut authorization).await?,
+            };
             let execution_effects = authorization
                 .graph
                 .as_ref()
                 .map(|graph| Arc::clone(&graph.effects));
             let extensions =
                 CoordinationExtensions::new(continuation, request_observation.clone())
+                    .with_provider_denial(request.client.provider_denial.take())
+                    .with_session_protection(session_protection)
                     .with_response_control(authorization.response_control.clone())
                     .with_request_policy(request_policy)
                     .with_upstream_adapters(upstream_adapters)
@@ -800,7 +824,7 @@ impl DefaultExecutionService {
                         request.metadata.transport,
                     )
                     .with_extension_scope(authorization.extension_scope.clone());
-            self.start_without_continuation(
+            self.start_session(
                 request,
                 PreparedExecutionStart {
                     request_id: request_id.clone(),
@@ -808,9 +832,7 @@ impl DefaultExecutionService {
                     plan,
                     extensions,
                     authorization,
-                    guard: start_guard
-                        .take()
-                        .expect("execution start guard was prepared"),
+                    guard,
                     drain_guard: drain_guard.take().expect("execution is registered"),
                 },
             )
@@ -854,7 +876,7 @@ impl DefaultExecutionService {
                 .release_failed(
                     self.budget.as_deref(),
                     request_id,
-                    budget_key_id,
+                    &budget_key_id,
                     self.diagnostics.as_ref(),
                 )
                 .await;
@@ -920,7 +942,7 @@ impl DefaultExecutionService {
         })
     }
 
-    async fn start_without_continuation(
+    async fn start_session(
         &self,
         request: PendingStartExecution,
         prepared: PreparedExecutionStart,
@@ -1051,19 +1073,13 @@ impl DefaultExecutionService {
         {
             Ok(core) => core,
             Err(error) => {
-                if let Some(budget) = &self.budget {
-                    settle_budget(
-                        budget.as_ref(),
-                        ClientBudgetCharge {
-                            key_id: client.policy.key_id().clone(),
-                            request_id: request_id.clone(),
-                            amount_usd: crate::metering::Decimal::ZERO,
-                            completed_at: SystemTime::now(),
-                        },
-                        self.diagnostics.as_ref(),
-                    )
-                    .await;
-                }
+                settle_unstarted(
+                    self.budget.as_deref(),
+                    request_id,
+                    client.policy.key_id(),
+                    self.diagnostics.as_ref(),
+                )
+                .await;
                 if let Some(active_request) = active_request {
                     active_request.release();
                 }
@@ -1254,6 +1270,7 @@ impl DefaultExecutionService {
             )
         })?;
         Ok(AuthenticatedClient {
+            provider_denial: None,
             policy: match &settings {
                 Some(settings) => settings.apply_policy(policy),
                 None => RequestSettings::new(snapshot.clone()).apply_policy(policy),
@@ -1646,7 +1663,6 @@ impl DefaultExecutionService {
             upstream_response,
         );
         if let EngineError::Provider(provider_error) = error {
-            failure.retry_after = provider_error.retry_after();
             if source == AccountProbeErrorSource::Provider {
                 failure.proxy_hint = provider_error
                     .diagnostic()
@@ -1726,9 +1742,17 @@ impl ExecutionService for DefaultExecutionService {
     }
 
     fn public_models(&self, client: &AuthenticatedClient) -> Vec<PublicModelId> {
-        client
-            .snapshot
-            .public_models_for_scope(client.policy.account_scope())
+        let scope = client.catalog_scope();
+        let snapshot = client.snapshot();
+        let mut models = snapshot.public_models_for_scope(&scope);
+        if let Some(denial) = client.provider_denial() {
+            // 静态别名会出现在每个平台的目录中，只移除仅指向受限平台的条目
+            models.retain(|model| {
+                !snapshot.contains_public_model_for_provider(model, &denial.provider)
+                    || snapshot.contains_public_model_for_scope(model, &scope)
+            });
+        }
+        models
     }
 
     fn client_model_catalog<'a>(
@@ -1739,7 +1763,7 @@ impl ExecutionService for DefaultExecutionService {
         peer_route: Option<&'a http::HeaderValue>,
     ) -> BoxFuture<'a, Result<Vec<PublicModelDescriptor>, ProviderCatalogUnavailable>> {
         Box::pin(async move {
-            let scope = client.policy.account_scope();
+            let scope = &client.catalog_scope();
             let providers = &self.providers;
             let adapters = client
                 .snapshot
@@ -1878,7 +1902,7 @@ impl ExecutionService for DefaultExecutionService {
     fn contains_public_model(&self, client: &AuthenticatedClient, model: &PublicModelId) -> bool {
         client
             .snapshot
-            .contains_public_model_for_scope(model, client.policy.account_scope())
+            .contains_public_model_for_scope(model, &client.catalog_scope())
     }
 
     fn prepare_execution(

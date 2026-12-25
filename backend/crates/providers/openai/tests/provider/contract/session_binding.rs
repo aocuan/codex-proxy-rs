@@ -1004,7 +1004,6 @@ async fn scheduler_distinguishes_session_bindings_from_cache_preferences_and_kee
         ("pick", AccountAffinity::Strict, (true, FollowOnly)),
         ("filter", AccountAffinity::Strict, (true, FollowOnly)),
         ("filter", AccountAffinity::Preferred, (true, Preferred)),
-        ("filter", AccountAffinity::Relaxed, (true, Ordinary)),
         ("cache", AccountAffinity::Preferred, (false, Preferred)),
         ("new", AccountAffinity::Preferred, (false, Ordinary)),
     ] {
@@ -1378,6 +1377,15 @@ pub(super) fn context_with_affinity_policy(
     scope: Arc<FrozenAccountScope>,
     policy: gateway_core::account::AccountSelectionPolicy,
 ) -> AttemptContext {
+    affinity_attempt(request_id, scope, policy, None)
+}
+
+pub(super) fn affinity_attempt(
+    request_id: &str,
+    scope: Arc<FrozenAccountScope>,
+    policy: gateway_core::account::AccountSelectionPolicy,
+    required: Option<ProviderAccountId>,
+) -> AttemptContext {
     AttemptContext::new(
         RequestAttemptContext::new(
             ModelRequestId::new(request_id).unwrap(),
@@ -1386,14 +1394,14 @@ pub(super) fn context_with_affinity_policy(
         NonZeroU32::MIN,
         SystemTime::now() + Duration::from_secs(5),
         policy,
-        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+        AccountAttemptContext::new(BTreeSet::new(), required, None).with_account_scope(scope),
         None,
         CancellationToken::new(),
     )
 }
 
 #[tokio::test]
-async fn relaxed_and_preferred_session_requests_apply_distinct_scheduling_policies() {
+async fn preferred_session_requests_return_to_primary_after_spillover() {
     use gateway_core::account::{AccountAffinity, SmartSchedulingConfig};
     use gateway_core::concurrency::ConcurrencyQueuePolicy;
     use gateway_core::operation::{
@@ -1401,8 +1409,6 @@ async fn relaxed_and_preferred_session_requests_apply_distinct_scheduling_polici
     };
 
     for (mode, max_waiting) in [
-        (AccountAffinity::Relaxed, 0),
-        (AccountAffinity::Relaxed, 10),
         (AccountAffinity::Preferred, 0),
         (AccountAffinity::Preferred, 10),
     ] {
@@ -1514,7 +1520,7 @@ async fn relaxed_and_preferred_session_requests_apply_distinct_scheduling_polici
                         .unwrap();
                 assert_eq!(
                     stream.metadata().provider_account_id().as_str(),
-                    if busy || mode == AccountAffinity::Relaxed {
+                    if busy {
                         "acct_subagent_b"
                     } else {
                         "acct_subagent_a"
@@ -1533,7 +1539,15 @@ async fn child_model_mismatch_waits_for_the_parent_or_splits_by_affinity_mode() 
     create_account(&store, "acct_subagent_a").await;
     let affinity = Arc::new(MemorySessionAffinity::default());
     let provider = provider_with_affinity(&store, affinity.clone());
-    let preferred = |scope| preferred_context("req_preferred_model", scope);
+    let preferred = |scope| {
+        context_with_affinity_policy(
+            "req_preferred_model",
+            scope,
+            account_policy()
+                .with_account_affinity(gateway_core::account::AccountAffinity::Preferred)
+                .with_migrate_session_on_account_loss(false),
+        )
+    };
     let select = |thread, model: &'static str, attempt| {
         provider.clone().execute(
             planned_request_for_model(
@@ -1602,10 +1616,12 @@ async fn child_model_mismatch_waits_for_the_parent_or_splits_by_affinity_mode() 
         let strict = context_with_affinity_policy(
             "req_strict_model",
             scope,
-            account_policy().with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
-                max_waiting: 1,
-                timeout: Duration::from_millis(120),
-            }),
+            account_policy()
+                .with_migrate_session_on_account_loss(false)
+                .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+                    max_waiting: 1,
+                    timeout: Duration::from_millis(120),
+                }),
         );
         let error = select("model-child", "gpt-5.5", strict)
             .await
@@ -1993,6 +2009,60 @@ async fn assert_spillover_on_wire(anonymous: bool) {
 }
 
 #[tokio::test]
+async fn disabled_account_blocks_only_bound_sessions_until_reenabled() {
+    use gateway_core::account::{AccountAffinity, AccountSelectionPolicy, RotationStrategy};
+
+    for mode in [AccountAffinity::Strict, AccountAffinity::Preferred] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_subagent_a").await;
+        let server = MockServer::start().await;
+        let provider = provider_with_affinity_and_base_url(
+            &store,
+            Arc::new(MemorySessionAffinity::default()),
+            server.uri(),
+        );
+        let policy = AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::MIN)
+            .with_account_affinity(mode)
+            .with_migrate_session_on_account_loss(false)
+            .with_max_account_rotations(0);
+        let select = |session, turn, required| {
+            provider.clone().execute(
+                planned_request("openai", turn_request(session, turn)),
+                affinity_attempt(
+                    "req_account_loss",
+                    contract_account_scope(),
+                    policy,
+                    required,
+                ),
+            )
+        };
+        let primary = select("original", "first", None)
+            .await
+            .unwrap()
+            .metadata()
+            .provider_account_id()
+            .clone();
+        store.set_enabled(&primary, false).await.unwrap();
+        create_account(&store, "acct_subagent_b").await;
+        let spare = ProviderAccountId::new("acct_subagent_b").unwrap();
+        for (turn, required) in [("next", None), ("pinned", Some(spare)), ("retry", None)] {
+            let error = select("original", turn, required)
+                .await
+                .err()
+                .expect("old session must stop");
+            assert_eq!(error.kind(), ProviderErrorKind::SessionPolicyRestricted);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let other = select("other", "new", None).await.unwrap();
+        assert_ne!(other.metadata().provider_account_id(), &primary);
+        drop(other);
+        store.set_enabled(&primary, true).await.unwrap();
+        let recovered = select("original", "recovered", None).await.unwrap();
+        assert_eq!(recovered.metadata().provider_account_id(), &primary);
+    }
+}
+
+#[tokio::test]
 async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unavailability() {
     use gateway_core::account::{
         AccountAffinity, AccountRuntimeSignals, AccountSelectionPolicy, AccountStateChange,
@@ -2030,7 +2100,7 @@ async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unav
                     max_waiting: 10,
                     timeout: Duration::from_secs(30),
                 });
-        let select = || {
+        let select = |policy| {
             provider.clone().execute(
                 planned_request("openai", turn_request("root", "availability-turn")),
                 context_with_affinity_policy(
@@ -2040,7 +2110,7 @@ async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unav
                 ),
             )
         };
-        drop(select().await.unwrap());
+        drop(select(policy).await.unwrap());
         create_account(&store, "acct_subagent_b").await;
         let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
         let account = store.account(primary.as_str()).unwrap();
@@ -2097,7 +2167,35 @@ async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unav
                     .unwrap();
             }
         }
-        let fallback = tokio::time::timeout(Duration::from_millis(500), select())
+        let protected = policy.with_migrate_session_on_account_loss(false);
+        if matches!(
+            reason,
+            "disabled" | "deleted" | "expired" | "invalid" | "banned"
+        ) {
+            let error = select(protected)
+                .await
+                .err()
+                .expect("session must remain on its original account");
+            assert_eq!(
+                error.kind(),
+                ProviderErrorKind::SessionPolicyRestricted,
+                "{reason}"
+            );
+            assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+            assert!(error.retry_is_prohibited());
+            assert_eq!(
+                error.client_visible_upstream_error().unwrap().code(),
+                Some("session_migration_blocked")
+            );
+        } else {
+            let stream = select(protected).await.unwrap();
+            assert_eq!(
+                stream.metadata().provider_account_id().as_str(),
+                "acct_subagent_b",
+                "{reason}"
+            );
+        }
+        let fallback = tokio::time::timeout(Duration::from_millis(500), select(policy))
             .await
             .unwrap()
             .unwrap();
@@ -2132,7 +2230,7 @@ async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unav
             .await
             .unwrap();
         assert_eq!(
-            select()
+            select(policy)
                 .await
                 .unwrap()
                 .metadata()

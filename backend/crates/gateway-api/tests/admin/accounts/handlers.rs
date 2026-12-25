@@ -545,6 +545,16 @@ async fn account_proxy_binding_is_distinct_from_the_redacted_endpoint() {
             last_error_message: None,
         };
         let mut item = account_page_item(facts, now, "oauth");
+        item.outbound_proxy_summary =
+            proxy_id.map(|_| gateway_admin::model::proxies::AccountProxySummary {
+                name: "Tokyo".to_owned(),
+                enabled,
+                detected_location: None,
+                last_test_success: None,
+                exit_ipv4: None,
+                exit_ipv6: None,
+                location_status: "notRequested".to_owned(),
+            });
         item.account.outbound_proxy_id = proxy_id.map(str::to_owned);
         item.account.outbound_proxy = proxy_url.map(|url| OutboundProxy::parse(url).unwrap());
         item.account.outbound_proxy_enabled = enabled;
@@ -566,6 +576,13 @@ async fn account_proxy_binding_is_distinct_from_the_redacted_endpoint() {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let account = &value["data"]["items"][0];
         assert_eq!(account["outboundProxyId"], serde_json::json!(proxy_id));
+        let summary = &account["outboundProxySummary"];
+        if proxy_id.is_some() {
+            assert_eq!(summary["name"], "Tokyo");
+            assert_eq!(summary["enabled"], enabled);
+        } else {
+            assert!(summary.is_null());
+        }
         assert_eq!(
             account["outboundProxyEndpoint"],
             serde_json::json!(proxy_url.map(|_| "socks5h://127.0.0.1:50101"))
@@ -640,20 +657,6 @@ async fn account_cooldown_returns_an_instant_and_server_formatted_recovery() {
                 ),
                 model_until.into(),
             )];
-            let probe =
-                gateway_core::provider_ports::ModelQuotaProbe::schedule(now.into(), 0, None);
-            let probe_at: DateTime<Utc> = probe.at.into();
-            item.model_cooldowns.push(
-                gateway_core::provider_ports::ProviderScopedCooldown::new(
-                    item.model_cooldowns[0].account_id().clone(),
-                    item.model_cooldowns[0].credential_revision(),
-                    gateway_core::provider_ports::ProviderCooldownScope::upstream_model(
-                        gateway_core::routing::UpstreamModelId::new("gpt-6-astra").unwrap(),
-                    ),
-                    std::time::SystemTime::UNIX_EPOCH,
-                )
-                .with_quota_probe(Some(probe)),
-            );
             if kind.is_error_protection() {
                 item.protection_rules = vec![gateway_core::account::AccountProtectionMatch {
                     id: "removed-rule".to_owned(),
@@ -681,14 +684,8 @@ async fn account_cooldown_returns_an_instant_and_server_formatted_recovery() {
                 quota["modelRateLimits"],
                 serde_json::json!([{
                     "model": "gpt-5.4",
-                    "recoveryProbeRequired": false,
                     "until": zone.local(model_until).to_rfc3339(),
                     "untilDisplay": zone.local(model_until).format("%Y-%m-%d %H:%M:%S").to_string(),
-                }, {
-                    "model": "gpt-6-astra",
-                    "recoveryProbeRequired": true,
-                    "until": zone.local(probe_at).to_rfc3339(),
-                    "untilDisplay": zone.local(probe_at).format("%Y-%m-%d %H:%M:%S").to_string(),
                 }])
             );
             if kind.is_error_protection() {
@@ -827,6 +824,7 @@ fn account_page_item(
 
     AccountPageItem {
         model_cooldowns: Vec::new(),
+        outbound_proxy_summary: None,
         platform_icon: None,
         protection_rules: Vec::new(),
         account: AccountRecord {
@@ -903,8 +901,6 @@ async fn account_usage_preserves_periods_cache_counts_and_missing_values() {
     for (provider_kind, authentication_kind, window_kind, read, write) in [
         ("openai", "api_key", "general", Some(13), Some(7)),
         ("openai", "api_key", "general", None, None),
-        ("openai", "siwc", "general", Some(13), Some(7)),
-        ("openai", "siwc", "general", None, None),
         ("xai", "oauth", "daily", Some(13), Some(7)),
         ("xai", "oauth", "daily", None, None),
         ("antigravity", "oauth", "recent_week", Some(13), Some(7)),
@@ -1004,7 +1000,7 @@ async fn account_usage_preserves_periods_cache_counts_and_missing_values() {
         assert_eq!(status, StatusCode::OK, "{value}");
         let capabilities = &value["data"]["items"][0]["capabilities"];
         assert_eq!(capabilities["quotaForecast"], provider_kind == "xai");
-        assert_eq!(capabilities["quotaRefresh"], authentication_kind != "siwc");
+        assert_eq!(capabilities["quotaRefresh"], true);
         let usage = &value["data"]["items"][0]["usage"];
         assert_eq!(usage["windowKind"], window_kind);
         assert_eq!(usage["models"][0]["successRateDisplay"], "33.3%");

@@ -410,11 +410,11 @@ pub fn parse_rate_limit_headers(headers: &[(String, String)]) -> Option<ParsedRa
     })
 }
 
-/// Images 端点有时仅用 active-limit 标明通用窗口属于哪个图片计量项
+/// Images 端点可能用通用头传递图片窗口，只有图片专属标识才能改变窗口归属
 pub fn parse_image_rate_limit_headers(headers: &[(String, String)]) -> Option<ParsedRateLimits> {
     let mut parsed = parse_rate_limit_headers(headers)?;
     if let Some(active) = &parsed.active_limit
-        && active != "codex"
+        && matches!(active.as_str(), "image_gen" | "imagegen_premium")
         && !parsed.limits.contains_key(active)
         && let Some(mut details) = parsed.limits.remove("codex")
     {
@@ -543,6 +543,10 @@ pub fn parse_rate_limits_event(value: &Value) -> Option<ParsedRateLimits> {
 
 /// 从原始 JSON 文本中解析内部 `codex.rate_limits` 事件
 pub fn parse_rate_limits_event_raw(raw: &str) -> Option<ParsedRateLimits> {
+    // 无 event 行时也要观察额度；类型名只能以原文或 Unicode 转义出现
+    if !raw.contains("codex.rate_limits") && !raw.contains("\\u") {
+        return None;
+    }
     serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|value| parse_rate_limits_event(&value))

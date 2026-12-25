@@ -15,7 +15,7 @@ mod quota;
 mod timestamps;
 mod usage_projection;
 
-use chrono::{TimeDelta, Utc};
+use chrono::{SubsecRound, TimeDelta, Utc};
 use gateway_admin::{
     model::{
         MutationActor, MutationContext, PageSize,
@@ -137,7 +137,6 @@ async fn refresh_candidates_should_filter_order_and_bound_in_one_query() {
             .checked_sub(Duration::from_secs(2 * 60 * 60))
             .expect("force boundary"),
         observed_at,
-        Vec::new(),
         NonZeroU32::new(2).expect("positive limit"),
     );
     let candidates = repository
@@ -333,6 +332,14 @@ async fn planned_weekly_reset_reads_future_unconditional_automation_only() {
                 .is_empty()
         );
     }
+    sqlx::query("update runtime_settings set reset_credit_also_on_expiry = true, reset_credit_max_weekly_remaining_percent = 10")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repository.planned_weekly_resets(&accounts).await.unwrap(),
+        result
+    );
     database.close().await;
 }
 
@@ -1220,14 +1227,17 @@ async fn terminal_admin_list_filters_and_sorts_before_pagination_with_retained_u
                 status: Some(AccountStatus::RateLimited),
                 sort: None,
             },
-            AccountRuntimeSnapshot {
-                model_cooldowns: BTreeMap::new(),
-                protection_rules: std::collections::BTreeMap::new(),
-                cooldown: BTreeMap::from([(
-                    "acct_alpha".to_owned(),
-                    SystemTime::from(now + TimeDelta::minutes(5)).into(),
-                )]),
-                in_flight: None,
+            gateway_admin::ports::store::AccountListContext {
+                runtime: AccountRuntimeSnapshot {
+                    model_cooldowns: BTreeMap::new(),
+                    protection_rules: std::collections::BTreeMap::new(),
+                    cooldown: BTreeMap::from([(
+                        "acct_alpha".to_owned(),
+                        SystemTime::from(now + TimeDelta::minutes(5)).into(),
+                    )]),
+                    in_flight: None,
+                },
+                ..Default::default()
             },
         )
         .await
@@ -1550,6 +1560,155 @@ async fn terminal_admin_quota_window_usage_prefers_provider_total_and_falls_back
     assert_eq!(short.models[0].model, "gpt-window-recent");
     assert_eq!(short.models[0].total_tokens, Some(700));
 
+    database.close().await;
+}
+
+#[tokio::test]
+async fn terminal_admin_quota_windows_assign_crossing_requests_by_completion() {
+    let Some(database) = TestDatabase::create("quota_completion_boundaries").await else {
+        return;
+    };
+    PgProviderAccountRepository::new(database.pool.clone())
+        .insert_provider_account(account("acct_completion", "quota-completion"))
+        .await
+        .unwrap();
+    let start = Utc::now().trunc_subsecs(6) - TimeDelta::hours(3);
+    let end = start + TimeDelta::hours(1);
+    for (id, model, time, tokens, amount) in [
+        ("before", "gemini", start - TimeDelta::seconds(2), 5, "0.05"),
+        (
+            "first",
+            "gemini",
+            start - TimeDelta::milliseconds(43),
+            171,
+            "0.17",
+        ),
+        (
+            "inside",
+            "gemini",
+            start + TimeDelta::minutes(5),
+            10,
+            "0.10",
+        ),
+        ("end", "gemini", end - TimeDelta::seconds(1), 20, "0.20"),
+        (
+            "next-model",
+            "claude",
+            end - TimeDelta::milliseconds(43),
+            30,
+            "0.30",
+        ),
+        (
+            "spanning",
+            "gemini",
+            start - TimeDelta::minutes(1),
+            40,
+            "0.40",
+        ),
+        (
+            "failed",
+            "gemini",
+            start - TimeDelta::milliseconds(43),
+            50,
+            "0.50",
+        ),
+    ] {
+        seed_model_request(
+            &database.pool,
+            ModelRequestSeed {
+                request_id: id,
+                account_id: "acct_completion",
+                provider_kind: "antigravity",
+                model,
+                total_tokens: tokens,
+                cost_amount: amount,
+                started_at: time,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("update model_requests set completed_at=$1 where id='spanning'")
+        .bind(end + TimeDelta::seconds(1))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("update model_requests set outcome='failed',client_status_code=500,upstream_status_code=500 where id='failed'")
+        .execute(&database.pool).await.unwrap();
+    let window = |key: &str, start, end, models| AccountUsageWindowQuery {
+        account_id: "acct_completion".into(),
+        key: key.into(),
+        range: TimeRange { start, end },
+        models,
+    };
+    let windows = [
+        window("current", start, end, None),
+        window("next", end, end + TimeDelta::hours(1), None),
+        window("claude", start, end, Some(["claude".into()].into())),
+    ];
+    let store = admin_account_store(&database.pool);
+    let before = store.load_account_usage_by_windows(&windows).await.unwrap();
+    super::drain_analytics(&database.pool).await;
+    assert_eq!(
+        store.load_account_usage_by_windows(&windows).await.unwrap(),
+        before
+    );
+    let current = &before
+        .iter()
+        .find(|row| row.key == "current")
+        .unwrap()
+        .usage;
+    assert_eq!(
+        (current.request_count, current.total_tokens),
+        (2, Some(181))
+    );
+    assert_eq!(current.costs[0].amount.as_str(), "0.27");
+    assert_eq!(current.last_used_at, Some(start + TimeDelta::minutes(5)));
+    assert_eq!(
+        current
+            .models
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gemini"]
+    );
+    let next = &before.iter().find(|row| row.key == "next").unwrap().usage;
+    assert_eq!((next.request_count, next.total_tokens), (3, Some(90)));
+    assert_eq!(next.costs[0].amount.as_str(), "0.9");
+    let claude = &before.iter().find(|row| row.key == "claude").unwrap().usage;
+    assert_eq!(
+        (
+            claude.request_count,
+            claude.total_tokens,
+            claude.costs.len()
+        ),
+        (0, Some(0), 0)
+    );
+    // 投影完成后再补写终态，窗口查询仍须立即使用最新完成时间
+    sqlx::query("update model_requests set completed_at=$1 where id='inside'")
+        .bind(end)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let pending = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let current = &pending
+        .iter()
+        .find(|row| row.key == "current")
+        .unwrap()
+        .usage;
+    assert_eq!(
+        (current.request_count, current.total_tokens),
+        (1, Some(171))
+    );
+    assert_eq!(
+        current.last_used_at,
+        Some(start - TimeDelta::milliseconds(43))
+    );
+    super::drain_analytics(&database.pool).await;
+    assert_eq!(
+        store.load_account_usage_by_windows(&windows).await.unwrap(),
+        pending
+    );
     database.close().await;
 }
 
@@ -3542,7 +3701,6 @@ async fn quota_exhaustion_survives_rotation_only_for_the_same_upstream_identity(
 
 #[tokio::test]
 async fn xai_quota_exhaustion_preserves_evidence_and_optional_reset_time() {
-    use chrono::SubsecRound;
     let Some(database) = TestDatabase::create("provider_account_xai_quota").await else {
         return;
     };

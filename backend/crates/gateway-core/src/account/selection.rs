@@ -50,9 +50,6 @@ impl RotationStrategy {
     }
 }
 
-/// 单请求换号预算不能超过路由尝试总数减一
-pub const MAX_ACCOUNT_ROTATIONS: u32 = 31;
-
 /// 会话绑定与轮次关联共用的保留时长上限，单位小时
 pub const MAX_SESSION_AFFINITY_TTL_HOURS: u32 = 720;
 
@@ -60,7 +57,6 @@ pub const MAX_SESSION_AFFINITY_TTL_HOURS: u32 = 720;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountAffinity {
-    Relaxed,
     Preferred,
     #[default]
     Strict,
@@ -70,7 +66,6 @@ impl AccountAffinity {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Relaxed => "relaxed",
             Self::Preferred => "preferred",
             Self::Strict => "strict",
         }
@@ -79,7 +74,6 @@ impl AccountAffinity {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "relaxed" => Some(Self::Relaxed),
             "preferred" => Some(Self::Preferred),
             "strict" => Some(Self::Strict),
             _ => None,
@@ -97,6 +91,7 @@ pub struct AccountSelectionPolicy {
     queue_policy: ConcurrencyQueuePolicy,
     openai_guardian_reserved_concurrency: u32,
     account_affinity: AccountAffinity,
+    migrate_session_on_account_loss: bool,
     switch_account_on_queue_failure: bool,
     max_account_rotations: u32,
     session_affinity_ttl: Duration,
@@ -115,6 +110,7 @@ impl AccountSelectionPolicy {
             max_concurrent_per_account: max_concurrent_per_account.into(),
             openai_guardian_reserved_concurrency: 0,
             account_affinity: AccountAffinity::default(),
+            migrate_session_on_account_loss: true,
             switch_account_on_queue_failure: false,
             max_account_rotations: 3,
             session_affinity_ttl: Duration::from_secs(24 * 3600),
@@ -140,6 +136,17 @@ impl AccountSelectionPolicy {
     pub const fn with_account_affinity(mut self, affinity: AccountAffinity) -> Self {
         self.account_affinity = affinity;
         self
+    }
+
+    #[must_use]
+    pub const fn with_migrate_session_on_account_loss(mut self, enabled: bool) -> Self {
+        self.migrate_session_on_account_loss = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn migrate_session_on_account_loss(self) -> bool {
+        self.migrate_session_on_account_loss
     }
 
     #[must_use]
@@ -891,12 +898,7 @@ impl AccountSelector {
     ) -> Vec<&'a AccountCandidate> {
         candidates
             .iter()
-            .filter(|candidate| {
-                matches!(
-                    self.scheduling_blocker(candidate, context),
-                    None | Some(AccountSchedulingBlocker::ConcurrencyLimit)
-                )
-            })
+            .filter(|candidate| self.can_wait_for(candidate, context))
             .collect()
     }
 
@@ -999,20 +1001,17 @@ impl AccountSelector {
         let candidate = match context.policy.strategy() {
             RotationStrategy::QuotaResetPriority => select_quota_candidate(&eligible, context)?,
             RotationStrategy::RoundRobin => {
-                eligible.sort_by_key(|candidate| candidate.account.id().clone());
+                eligible.sort_by_key(|candidate| candidate.account.id());
                 let index = context.round_robin_cursor as usize % eligible.len();
                 eligible.get(index).copied()?
             }
             RotationStrategy::Smart => select_smart_candidate(&eligible, context)?,
-            RotationStrategy::Sticky => {
-                eligible.sort_by_key(|candidate| {
-                    (
-                        Reverse(candidate.signals.last_started_at),
-                        candidate.account.id().clone(),
-                    )
-                });
-                eligible.first().copied()?
-            }
+            RotationStrategy::Sticky => eligible.into_iter().min_by_key(|candidate| {
+                (
+                    Reverse(candidate.signals.last_started_at),
+                    candidate.account.id(),
+                )
+            })?,
         };
         Some(AccountSelection {
             candidate,
@@ -1043,6 +1042,19 @@ impl AccountSelector {
 
     /// 只有本地并发可等待；账号权限、失效、额度与上游冷却仍立即排除
     #[must_use]
+    pub fn can_wait_for(
+        &self,
+        candidate: &AccountCandidate,
+        context: &AccountSelectionContext,
+    ) -> bool {
+        matches!(
+            self.scheduling_blocker(candidate, context),
+            None | Some(AccountSchedulingBlocker::ConcurrencyLimit)
+        )
+    }
+
+    /// 按排队优先级排列可等待的账号
+    #[must_use]
     pub fn wait_candidates(
         &self,
         candidates: &[AccountCandidate],
@@ -1050,18 +1062,13 @@ impl AccountSelector {
     ) -> Vec<ProviderAccountId> {
         let mut candidates = candidates
             .iter()
-            .filter(|candidate| {
-                matches!(
-                    self.scheduling_blocker(candidate, context),
-                    None | Some(AccountSchedulingBlocker::ConcurrencyLimit)
-                )
-            })
+            .filter(|candidate| self.can_wait_for(candidate, context))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|candidate| {
             (
                 context.preferred_account.as_ref() != Some(candidate.account.id()),
                 Reverse(candidate.account.weight()),
-                candidate.account.id().clone(),
+                candidate.account.id(),
             )
         });
         candidates

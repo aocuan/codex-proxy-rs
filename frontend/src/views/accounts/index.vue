@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Account } from '@/api'
-import { useTableColumns, ZButton, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZMenuItem, ZPageHeader, ZPagination, ZPopover, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
+import { ZButton, ZCard, ZConfirmDialog, ZIconButton, ZMenuItem, ZPageHeader, ZPagination, ZPopover, ZTable, ZTableColumnSettings, ZTooltip } from '@codex-proxy/ui'
 import { Activity, CalendarClock, Check, ChevronDown, FlaskConical, ListChecks, RefreshCw } from '@lucide/vue'
 import { useElementSize, useMediaQuery } from '@vueuse/core'
 
@@ -8,6 +8,7 @@ import { computed, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { recheckAccounts } from '@/api'
+import AccountIdentityCell from '@/components/account-identity-cell/index.vue'
 import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
 import AccountGroupMarks from '@/components/AccountGroupMarks.vue'
 import EvaluationHistoryStrip from '@/components/evaluation/EvaluationHistoryStrip.vue'
@@ -16,6 +17,7 @@ import LastUsedAtCell from '@/components/LastUsedAtCell.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { useAccountGroupCatalog } from '@/composables/useAccountGroupCatalog'
 import { useAsyncAction } from '@/composables/useAsyncAction'
+import { useTableColumnSettings } from '@/composables/useTableColumnSettings'
 import { accountIdentityLabel } from '@/utils/accountIdentity'
 import { generateRequestId } from '@/utils/operation'
 import AccountPreferenceModal from '@/views/evaluations/components/AccountPreferenceModal.vue'
@@ -29,9 +31,10 @@ import AccountSchedule from './components/account-schedule/index.vue'
 import AccountStatusBadge from './components/account-status-badge/index.vue'
 import AccountBatchEditModal from './components/AccountBatchEditModal.vue'
 import AccountEditModal from './components/AccountEditModal.vue'
+import AccountExpandButton from './components/AccountExpandButton.vue'
 import AccountFilters from './components/AccountFilters.vue'
-import AccountIdentityCell from './components/AccountIdentityCell.vue'
 import AccountOverviewCards from './components/AccountOverviewCards.vue'
+import AccountProxyCell from './components/AccountProxyCell.vue'
 import AccountTableActions from './components/AccountTableActions.vue'
 import AccountUsagePanel from './components/AccountUsagePanel.vue'
 import { useAccountEvaluations } from './composables/useAccountEvaluations'
@@ -73,9 +76,11 @@ const refreshOptions = computed(() => [
 ])
 const createModal = useTemplateRef('createModal')
 const connectionTest = useTemplateRef('connectionTest')
+const usageHeading = useTemplateRef<HTMLElement>('usageHeading')
+const usageSortButton = computed(() => usageHeading.value?.closest('button'))
 const editingAccount = shallowRef<Account>()
 const batchAccounts = shallowRef<Account[]>()
-const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(accountColumns, 'accounts')
+const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumnSettings(accountColumns, 'accounts')
 const evaluationVisible = computed(() => visibleColumns.value.some(column => column.key === 'evaluation'))
 const wideTable = useMediaQuery('(min-width: 1280px)')
 const inlineEvaluation = computed(() => !wideTable.value && evaluationVisible.value)
@@ -88,9 +93,14 @@ const tableColumns = computed(() => {
     return columns
 
   // 账号列按两侧固定列之间的空间截断，避免操作按钮盖住账号名和旗子
+  const controlWidth = tableWidth.value < 320
+    ? 28
+    : 32
   const widths: Record<string, number> = tableWidth.value < 448
-    ? { expander: 32, selection: 32, actions: 104 }
+    ? { expander: controlWidth, selection: controlWidth }
     : {}
+  if (tableWidth.value < 352)
+    widths.actions = 116
   let available = tableWidth.value
   for (const column of columns) {
     if (column.sticky)
@@ -98,7 +108,7 @@ const tableColumns = computed(() => {
   }
   const identity = columns.find(column => column.key === 'identity')
   if (identity && available < identity.basisWidth)
-    widths.identity = Math.max(108, available)
+    widths.identity = Math.max(104, available)
   return columns.map(column => widths[column.key]
     ? { ...column, width: widths[column.key] }
     : column)
@@ -121,6 +131,7 @@ const {
   sort,
   accountSummary,
   accountPagination,
+  refreshScheduling,
   replaceAccount,
   handlePageChange,
   handlePageSizeChange,
@@ -181,14 +192,9 @@ const {
   selectedIds,
   selectedAccountsById,
   getSelectedAccounts,
-  expandedAccountIds,
-  allSelected,
-  indeterminate,
   selectedRowKeys,
   expandedRowKeys,
-  toggleSelection,
   toggleExpanded,
-  toggleAll,
 } = useAccountsTable(accounts)
 
 function reloadAccountsAndGroups() {
@@ -225,6 +231,7 @@ const {
   refreshingQuotaAccountIds,
   downloadingCatalogAccountIds,
   togglingSchedulingAccountIds,
+  schedulingSelected,
   deletingAccount,
   batchDeleting,
   exportingAccounts,
@@ -238,19 +245,20 @@ const {
   handleRefresh,
   handleRefreshQuota,
   handleQuotaReset,
-  handleToggleScheduling,
+  handleSetScheduling,
 } = useAccountMutations({
   accounts,
   selectedIds,
   selectedAccountsById,
   getSelectedAccounts,
   reload: reloadAccountsAndGroups,
+  refreshScheduling,
   replaceAccount,
 })
 </script>
 
 <template>
-  <div class="flex min-h-0 w-full flex-col xl:h-page xl:flex-none!">
+  <div class="@container/page flex min-h-(--page-height)! w-full flex-none! flex-col">
     <ZPageHeader
       :title="t('navigation.accounts')"
       :description="t('accounts.page.description')"
@@ -258,9 +266,7 @@ const {
 
     <AccountOverviewCards :summary="accountSummary" />
 
-    <ZCard
-      class="mt-4 flex flex-col xl:min-h-80 xl:flex-1"
-    >
+    <ZCard class="mt-4 grow">
       <template #header>
         <AccountFilters
           v-model:search="searchQuery"
@@ -271,6 +277,7 @@ const {
           :groups="groups"
           :groups-loading="groupsLoading"
           :selected-count="selectedIds.size"
+          :scheduling-selected="schedulingSelected"
           :batch-deleting="batchDeleting"
           :exporting-accounts="exportingAccounts"
           :export-disabled-reason="exportDisabledReason"
@@ -281,6 +288,7 @@ const {
           @export-selected="handleExportAccounts"
           @create="createModal?.open()"
           @edit-selected="batchAccounts = getSelectedAccounts()"
+          @set-selected-scheduling="handleSetScheduling('selected', $event)"
         >
           <template #actions>
             <ZButton v-if="selectedIds.size" :loading="recheckAction.loading.value" :disabled="selectedIds.size > 20 || !monitoring?.plan?.settings.enabled" @click="recheck([...selectedIds])">
@@ -298,7 +306,6 @@ const {
             <div class="flex shrink-0 items-center gap-1">
               <ZIconButton
                 :aria-label="t('accounts.evaluationActions.refreshList')"
-                variant="solid"
                 :loading="refreshing"
                 :disabled="loading || refreshing"
                 @click="refreshAccounts()"
@@ -318,7 +325,7 @@ const {
                     {{ t('accounts.evaluationActions.seconds', { seconds: refreshInterval }) }}
                     <ChevronDown class="size-3.5" />
                   </ZButton>
-                  <ZIconButton v-else :aria-label="t('accounts.evaluationActions.refreshSettingPaused')" variant="solid" :pressed="open">
+                  <ZIconButton v-else :aria-label="t('accounts.evaluationActions.refreshSettingPaused')" :pressed="open">
                     <ChevronDown class="size-3.5" />
                   </ZIconButton>
                 </template>
@@ -339,16 +346,11 @@ const {
                 </template>
               </ZPopover>
             </div>
-            <ZPopover trigger="hover" placement="top" role="tooltip">
-              <template #reference="{ close }">
-                <ZIconButton variant="plain" :aria-label="t('accounts.schedule.entry')" aria-haspopup="dialog" :aria-expanded="showSchedule" @click="close(); showSchedule = true">
-                  <CalendarClock class="size-4.5" aria-hidden="true" />
-                </ZIconButton>
-              </template>
-              <div class="px-3 py-2 text-z-xs">
-                {{ t('accounts.schedule.entry') }}
-              </div>
-            </ZPopover>
+            <ZTooltip v-slot="{ close }" placement="top" effect="light" :offset="6" :show-after="400" :content="t('accounts.schedule.entry')">
+              <ZIconButton plain :aria-label="t('accounts.schedule.entry')" aria-haspopup="dialog" :aria-expanded="showSchedule" @click="close(); showSchedule = true">
+                <CalendarClock class="size-4.5" aria-hidden="true" />
+              </ZIconButton>
+            </ZTooltip>
             <ZTableColumnSettings
               :options="columnOptions"
               @change="setColumnVisible"
@@ -360,7 +362,7 @@ const {
         <div class="mt-2 flex flex-wrap items-center gap-2 text-z-xs text-z-text-secondary">
           <span v-if="evaluationVisible && monitoring?.plan">正式监测：{{ monitoring.plan.settings.name }} · {{ monitoring.plan.settings.parameters.model }}{{ monitoring.plan.settings.enabled ? '' : ' · 已暂停' }}</span>
           <span v-else-if="evaluationVisible">尚未选择正式监测方案</span>
-          <ZButton size="small" variant="text" @click="showPreference = true">
+          <ZButton size="small" text @click="showPreference = true">
             <template #icon>
               <ListChecks class="size-3.5" aria-hidden="true" />
             </template>
@@ -369,7 +371,7 @@ const {
         </div>
         <div v-if="evaluationsError" class="mt-2 flex items-center gap-2 text-z-xs text-z-error-text" role="alert">
           <span>数据刷新失败，显示上次快照</span>
-          <ZButton size="small" variant="text" :disabled="refreshing" @click="refreshAccounts()">
+          <ZButton size="small" text :disabled="refreshing" @click="refreshAccounts()">
             <template #icon>
               <RefreshCw class="size-3.5" aria-hidden="true" />
             </template>
@@ -379,49 +381,22 @@ const {
       </template>
 
       <template #body>
-        <div ref="tableArea" class="flex min-h-0 flex-col max-[22.5rem]:-mx-4 xl:h-full">
+        <div ref="tableArea" class="flex min-h-0 flex-1 flex-col max-[22.5rem]:-mx-4">
+          <!-- 表格行数不参与卡片最小高度计算，让筛选栏换行时仍有空间滚动列表 -->
           <ZTable
-            class="h-100! min-h-100 flex-none [--z-table-row-height:72px] xl:h-auto! xl:min-h-0 xl:flex-1"
+            v-model:selected-row-keys="selectedRowKeys"
+            class="min-h-100 flex-1 [--z-table-row-height:72px] contain-size @lg/page:min-h-48"
             :class="inlineEvaluation ? '[--z-table-row-height:112px]!' : undefined"
             :columns="tableColumns"
             :data="accounts"
             :loading="loading"
-            :selected-row-keys="selectedRowKeys"
             :expanded-row-keys="expandedRowKeys"
             :sort="sort"
             :empty-text="t('accounts.page.noAccountDataYet')"
             @sort-change="handleSortChange"
           >
             <template #expander="{ row }">
-              <ZIconButton
-                size="small"
-                class="size-6! rounded-md! hover:bg-z-bg-text-hover!"
-                :aria-label="expandedAccountIds.has(row.id) ? t('accounts.page.collapseStatistics') : t('accounts.page.expandStatistics')"
-                :aria-expanded="expandedAccountIds.has(row.id)"
-                @click.stop="toggleExpanded(row.id)"
-              >
-                <ChevronDown
-                  class="size-3.5 transition-transform"
-                  :class="expandedAccountIds.has(row.id) ? '' : '-rotate-90'"
-                />
-              </ZIconButton>
-            </template>
-
-            <template #header-selection>
-              <ZCheckbox
-                :model-value="allSelected"
-                :indeterminate="indeterminate"
-                :aria-label="t('accounts.page.selectAccountOnCurrentPage')"
-                @update:model-value="toggleAll"
-              />
-            </template>
-
-            <template #selection="{ row }">
-              <ZCheckbox
-                :model-value="selectedIds.has(row.id)"
-                :aria-label="t('accounts.page.selectAccount')"
-                @update:model-value="toggleSelection(row.id)"
-              />
+              <AccountExpandButton :account-id="row.id" :expanded-ids="expandedRowKeys" @toggle="toggleExpanded" />
             </template>
 
             <template #identity="{ row }">
@@ -435,6 +410,10 @@ const {
                 :platform-icon="row.platformIcon" :provider="row.provider"
                 :authentication-kind="row.authenticationKind"
               />
+            </template>
+
+            <template #outboundProxy="{ row }">
+              <AccountProxyCell :proxy="row.outboundProxySummary" :endpoint="row.outboundProxyEndpoint" />
             </template>
 
             <template #status="{ row }">
@@ -465,7 +444,7 @@ const {
             </template>
 
             <template #header-usage="{ column }">
-              <span :title="t('accounts.fields.usageSort')">{{ column.label }}</span>
+              <span ref="usageHeading">{{ column.label }}</span>
             </template>
 
             <template #usage="{ row }">
@@ -501,7 +480,7 @@ const {
                 @refresh="handleRefresh"
                 @reauthorize="createModal?.reauthorize($event)"
                 @test="connectionTest?.open($event)"
-                @toggle-scheduling="handleToggleScheduling"
+                @toggle-scheduling="handleSetScheduling($event, !$event.enabled)"
               />
             </template>
 
@@ -518,6 +497,10 @@ const {
               </div>
             </template>
           </ZTable>
+          <ZTooltip
+            v-if="usageSortButton" virtual-triggering :virtual-ref="usageSortButton" :trigger="['hover', 'focus']"
+            placement="top" :offset="6" :show-after="400" :content="t('accounts.fields.usageSort')"
+          />
           <ZPagination
             v-bind="accountPagination"
             :disabled="loading"
@@ -599,7 +582,7 @@ const {
       :loading="deletingAccount"
       @confirm="handleDelete"
     >
-      <p class="m-0">
+      <p class="m-0 wrap-anywhere">
         {{ t('accounts.page.delete', { value: pendingDeleteAccount ? accountIdentityLabel(pendingDeleteAccount) : t('accounts.page.thisAccount') }) }}
       </p>
     </ZConfirmDialog>

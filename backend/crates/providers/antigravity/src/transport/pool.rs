@@ -1,15 +1,16 @@
-//! 有界复用账号隔离的 HTTP 客户端；令牌、项目与系统指令仍按本次请求构造
+//! 有界复用账号隔离的 HTTP 客户端；令牌、许可证与系统指令仍按本次请求构造
 
 use std::{collections::VecDeque, sync::Mutex};
 
 use gateway_core::{
     account::{CredentialRevision, OutboundProxy, ProviderAccount, ProviderAccountId},
+    engine::middleware::MiddlewareHeader,
     error::{ProviderError, ProviderErrorKind},
 };
 use reqwest::Client;
 use url::Url;
 
-use super::{CloudCodeClient, GenAiClient, unsent};
+use super::{GenAiClient, OAuthClient, routing::ScopeCooldown, unsent};
 use crate::profile::ClientProfile;
 
 const MAX_CACHED_CLIENTS: usize = 64;
@@ -19,12 +20,25 @@ struct Identity {
     account: ProviderAccountId,
     revision: CredentialRevision,
     proxy: Option<OutboundProxy>,
-    user_agent: Option<String>,
+    client: ClientIdentity,
+}
+
+#[derive(PartialEq, Eq)]
+enum ClientIdentity {
+    GenAi(Vec<bytes::Bytes>),
+    Profile(String),
+    Passthrough(Vec<bytes::Bytes>),
+}
+
+#[derive(Clone)]
+struct PooledClient {
+    http: Client,
+    cooldown: ScopeCooldown,
 }
 
 #[derive(Default)]
 pub(crate) struct ClientPool {
-    clients: Mutex<VecDeque<(Identity, Client)>>,
+    clients: Mutex<VecDeque<(Identity, PooledClient)>>,
 }
 
 impl ClientPool {
@@ -33,20 +47,28 @@ impl ClientPool {
         origin: &Url,
         account: &ProviderAccount,
         profile: &ClientProfile,
-    ) -> Result<CloudCodeClient, ProviderError> {
-        let client = self.http_client(account, Some(profile))?;
+        headers: &[MiddlewareHeader],
+    ) -> Result<OAuthClient, ProviderError> {
+        let client = self.http_client(account, Some(profile), headers)?;
         // 系统提示不缓存，画像只修改提示词时也立即使用本次冻结值
-        CloudCodeClient::with_client(origin, client, profile, account.auto_use_quota_credits())
+        OAuthClient::new(
+            origin,
+            client.http,
+            profile,
+            account.auto_use_quota_credits(),
+            client.cooldown,
+        )
     }
 
     pub(crate) fn genai(
         &self,
         base_url: Url,
         account: &ProviderAccount,
+        headers: &[MiddlewareHeader],
     ) -> Result<GenAiClient, ProviderError> {
         Ok(GenAiClient::with_client(
             base_url,
-            self.http_client(account, None)?,
+            self.http_client(account, None, headers)?.http,
         ))
     }
 
@@ -54,12 +76,26 @@ impl ClientPool {
         &self,
         account: &ProviderAccount,
         profile: Option<&ClientProfile>,
-    ) -> Result<Client, ProviderError> {
+        headers: &[MiddlewareHeader],
+    ) -> Result<PooledClient, ProviderError> {
+        let incoming_user_agent = || {
+            headers
+                .iter()
+                .filter(|header| header.name().eq_ignore_ascii_case("user-agent"))
+                .map(|header| header.value().clone())
+                .collect()
+        };
         let identity = Identity {
             account: account.id().clone(),
             revision: account.revision(),
             proxy: account.outbound_proxy().cloned(),
-            user_agent: profile.map(ClientProfile::user_agent),
+            client: match profile {
+                None => ClientIdentity::GenAi(incoming_user_agent()),
+                Some(profile) if profile.passthrough => {
+                    ClientIdentity::Passthrough(incoming_user_agent())
+                }
+                Some(profile) => ClientIdentity::Profile(profile.user_agent()),
+            },
         };
         let mut clients = self
             .clients
@@ -72,9 +108,13 @@ impl ClientPool {
         let client = if let Some((_, client)) = existing {
             client
         } else {
-            match profile {
-                Some(profile) => CloudCodeClient::build_client(account.outbound_proxy(), profile)?,
+            let http = match profile {
+                Some(profile) => super::client::build_client(account.outbound_proxy(), profile)?,
                 None => GenAiClient::build_client(account.outbound_proxy())?,
+            };
+            PooledClient {
+                http,
+                cooldown: ScopeCooldown::default(),
             }
         };
         clients.push_back((identity, client.clone()));

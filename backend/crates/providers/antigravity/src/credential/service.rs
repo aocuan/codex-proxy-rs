@@ -16,8 +16,8 @@ use gateway_admin::{
 };
 use gateway_core::{
     account::{
-        AccountErrorReason, AccountStateChange, CredentialState, LoadedCredential,
-        OpaqueProviderData, OutboundProxy, ProviderAccount, ProviderAccountId,
+        AccountErrorReason, AccountStateChange, CredentialRevision, CredentialState,
+        LoadedCredential, OpaqueProviderData, OutboundProxy, ProviderAccount, ProviderAccountId,
         ProviderAccountStore,
     },
     error::{ProviderError, ProviderErrorKind, StoreErrorKind},
@@ -57,6 +57,9 @@ impl Authentication {
 }
 
 pub(crate) struct CredentialService {
+    pub(crate) clients: Arc<crate::transport::ClientPool>,
+    pub(super) refreshes:
+        super::query::Queries<CredentialRevision, (ProviderAccountId, CredentialRevision)>,
     pub(super) kind: ProviderKind,
     pub(super) accounts: Arc<dyn ProviderAccountStore>,
     pub(super) leases: Arc<dyn ProviderLeasePort>,
@@ -73,6 +76,8 @@ impl CredentialService {
         release: Arc<crate::profile::ReleaseService>,
     ) -> Self {
         Self {
+            clients: Default::default(),
+            refreshes: Default::default(),
             kind,
             accounts: ports.accounts(),
             leases: ports.leases(),
@@ -125,7 +130,12 @@ impl CredentialService {
             .await
             .map_err(|e| error(Kind::Unavailable).with_source(e))?;
         match configuration {
-            Some(configuration) => crate::profile::resolve(&configuration, &self.release),
+            Some(configuration) => {
+                let mut profile = crate::profile::resolve(&configuration, &self.release)?;
+                // 后台操作没有入站请求，透传模式沿用平台默认客户端
+                profile.passthrough = false;
+                Ok(profile)
+            }
             None => Ok(crate::profile::default_profile(&self.release)),
         }
     }

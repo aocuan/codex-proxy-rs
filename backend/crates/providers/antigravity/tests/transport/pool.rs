@@ -6,7 +6,9 @@ use crate::{
 };
 use gateway_core::{
     account::{CredentialRevision, OutboundProxy, ProviderAccount, ProviderAccountId},
+    error::ProviderErrorKind,
     routing::ProviderKind,
+    upstream::UpstreamSendState,
 };
 use serde_json::{Value, json};
 use std::{
@@ -95,7 +97,9 @@ async fn serve_connection(
             .filter_map(|line| line.split_once(':'))
             .map(|(key, value)| (key.to_ascii_lowercase(), value.trim().to_owned()))
             .collect::<BTreeMap<_, _>>();
-        let length = headers["content-length"].parse().unwrap();
+        let length = headers
+            .get("content-length")
+            .map_or(0, |value| value.parse().unwrap());
         let mut body = vec![0; length];
         if socket.read_exact(&mut body).await.is_err() {
             return;
@@ -103,9 +107,19 @@ async fn serve_connection(
         requests.lock().unwrap().push(RecordedRequest {
             connection,
             headers,
-            body: serde_json::from_slice(&body).unwrap(),
+            body: if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            },
         });
-        let body = br#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}"#;
+        let body: &[u8] = match raw.lines().next().unwrap().split_whitespace().nth(1).unwrap() {
+            "/v1internal:loadCodeAssist" => br#"{"allowedTiers":[]}"#,
+            "/v1alpha:fetchLicenses" => br#"{"licenses":[{"userTier":"fixture-tier","tierDisplayName":"Fixture"}]}"#,
+            "/v1alpha:fetchConfig" => br#"{"availableExperiences":[{"name":"fixture-model","model":{"modelId":"fixture-model","displayName":"Fixture"}}]}"#,
+            "/v1alpha:fetchQuotaStatus" => br#"{"quotaSummary":{"groups":[]}}"#,
+            _ => br#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}"#,
+        };
         let headers = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             body.len()
@@ -117,6 +131,31 @@ async fn serve_connection(
             return;
         }
     }
+}
+
+#[tokio::test]
+async fn quota_and_catalog_services_reuse_account_connections() {
+    let peer = KeepAlivePeer::start().await;
+    let fixture = crate::support::Fixture::new(peer.origin.as_str());
+    let id = fixture
+        .store
+        .primary()
+        .loaded
+        .lock()
+        .unwrap()
+        .account
+        .id()
+        .clone();
+    fixture.quota.refresh(&id).await.unwrap();
+    let connections = peer.connection_count();
+    fixture.quota.refresh(&id).await.unwrap();
+    fixture
+        .catalog
+        .account_models(&id, crate::credential::catalog::CatalogQuery::Refresh)
+        .await
+        .unwrap();
+    assert_eq!(peer.requests.lock().unwrap().len(), 9);
+    assert_eq!(peer.connection_count(), connections);
 }
 
 fn account(id: &str, revision: u64) -> ProviderAccount {
@@ -139,7 +178,7 @@ async fn generate(
     project: &str,
     token: &str,
 ) {
-    let client = pool.client(origin, account, profile).unwrap();
+    let client = pool.client(origin, account, profile, &[]).unwrap().aicode;
     tokio::time::timeout(Duration::from_secs(3), async {
         client
             .generate(
@@ -173,7 +212,7 @@ async fn repeated_account_reuses_tcp_without_caching_token_project_or_prompt() {
             &peer.origin,
             &account,
             &profile,
-            &format!("fixture-project-{index}"),
+            &format!("fixture-tier-{index}"),
             &format!("fixture-token-{index}"),
         )
         .await;
@@ -186,13 +225,16 @@ async fn repeated_account_reuses_tcp_without_caching_token_project_or_prompt() {
             request.headers["authorization"],
             format!("Bearer fixture-token-{index}")
         );
-        assert_eq!(request.body["project"], format!("fixture-project-{index}"));
         assert_eq!(
-            request.body["request"]["systemInstruction"],
+            request.body["entitlement"]["userTier"],
+            format!("fixture-tier-{index}")
+        );
+        assert_eq!(
+            request.body["systemInstruction"],
             json!({"parts": [{"text": format!("fixture prompt {index}")}]}),
         );
         assert_eq!(
-            request.body["request"]["contents"][0]["parts"][0]["thoughtSignature"],
+            request.body["contents"][0]["parts"][0]["thoughtSignature"],
             "fixture-signature"
         );
     }
@@ -216,7 +258,7 @@ async fn account_revision_and_user_agent_isolate_connection_pools() {
             &peer.origin,
             &account(id, revision),
             profile,
-            "fixture-project",
+            "fixture-tier",
             "fixture-token",
         )
         .await;
@@ -247,7 +289,7 @@ async fn proxy_routes_keep_independent_pools_and_preserve_the_direct_pool() {
             &direct.origin,
             &account,
             &profile,
-            "fixture-project",
+            "fixture-tier",
             "fixture-token",
         )
         .await;
@@ -261,6 +303,48 @@ async fn proxy_routes_keep_independent_pools_and_preserve_the_direct_pool() {
 }
 
 #[tokio::test]
+async fn rejected_proxy_handshake_never_falls_back_to_the_origin() {
+    let direct = KeepAlivePeer::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy =
+        OutboundProxy::parse(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+    // 代理在收到 ClientHello 后明确拒绝握手，避免依赖本机对未监听端口的超时策略
+    let reject = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..2], &[22, 3]);
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        stream.read_exact(&mut hello).await.unwrap();
+        stream.write_all(&[21, 3, 3, 0, 2, 2, 40]).await.unwrap();
+    };
+    let account = account("acct_one", 1).with_outbound_proxy(Some(proxy));
+    let profile = Selection::default().resolve("2.34.0", None);
+    let client = ClientPool::default()
+        .client(&direct.origin, &account, &profile, &[])
+        .unwrap();
+    let ((), result) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            reject,
+            client.aicode.generate(
+                "fixture-tier",
+                "fixture-model",
+                "fixture-token",
+                br#"{"contents":[{"parts":[{"text":"ping"}]}]}"#,
+                false.into(),
+                &[],
+            )
+        )
+    })
+    .await
+    .unwrap();
+    let failure = result.unwrap_err();
+    assert_eq!(failure.kind(), ProviderErrorKind::Transport);
+    assert_eq!(failure.send_state(), UpstreamSendState::NotSent);
+    assert_eq!(direct.connection_count(), 0);
+}
+
+#[tokio::test]
 async fn cache_evicts_the_least_recently_used_client_after_sixty_four_identities() {
     let peer = KeepAlivePeer::start().await;
     let pool = ClientPool::default();
@@ -271,7 +355,7 @@ async fn cache_evicts_the_least_recently_used_client_after_sixty_four_identities
             &peer.origin,
             &account(&format!("acct_{index}"), 1),
             &profile,
-            "fixture-project",
+            "fixture-tier",
             "fixture-token",
         )
         .await;

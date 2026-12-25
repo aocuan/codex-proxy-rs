@@ -253,6 +253,47 @@ async fn effort_values_reach_upstream_before_and_after_middleware() {
 }
 
 #[tokio::test]
+async fn responses_preserve_affinity_headers_without_synthesizing_codex_identity() {
+    for empty_session in [false, true] {
+        let mut headers = vec![json!([
+            "x-conversation-id",
+            STANDARD.encode("conversation")
+        ])];
+        let mut context = Map::new();
+        if empty_session {
+            context.insert("session_id".into(), json!(""));
+            headers.push(json!(["session-id", STANDARD.encode("")]));
+            headers.push(json!(["x-session-id", STANDARD.encode("session")]));
+        }
+        context.insert("opaque_request_headers".into(), Value::Array(headers));
+        let sent = capture_scoped_http_request(
+            "req_affinity_headers",
+            "acct_scope_same",
+            "acct_scope_same",
+            json!({"model":"gpt-5.4", "input":"hello", "future_option":true})
+                .as_object()
+                .unwrap()
+                .clone(),
+            context,
+        )
+        .await;
+        assert_eq!(sent.headers["x-conversation-id"], "conversation");
+        if empty_session {
+            assert_eq!(sent.headers["x-session-id"], "session");
+        }
+        assert!(
+            sent.headers
+                .get("session-id")
+                .is_none_or(|value| value.is_empty())
+        );
+        let body = captured_request_body(&sent);
+        assert_eq!(body["future_option"], true);
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("session_id").is_none());
+    }
+}
+
+#[tokio::test]
 async fn independent_endpoints_send_opaque_headers_without_client_identity() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_provider_contract").await;
@@ -265,6 +306,8 @@ async fn independent_endpoints_send_opaque_headers_without_client_identity() {
     let entries: Vec<_> = [
         ("x-future-business", "first"),
         ("x-future-business", "second"),
+        ("x-session-id", "external-session"),
+        ("x-conversation-id", "external-conversation"),
         ("x-codex-installation-id", "client-installation"),
         ("x-openai-account-routing-override", "client-route"),
         ("x-openai-fedramp", "true"),
@@ -328,6 +371,8 @@ async fn independent_endpoints_send_opaque_headers_without_client_identity() {
                 .contains_key("x-openai-account-routing-override")
         );
         for (name, expected) in [
+            ("x-session-id", "external-session"),
+            ("x-conversation-id", "external-conversation"),
             ("x-openai-fedramp", "true"),
             ("traceparent", "client-trace"),
             ("tracestate", "vendor=client"),
@@ -371,6 +416,7 @@ async fn websocket_messages_preserve_text_and_metadata_despite_unrecognized_json
         "{ \"type\" : \"future.event\", \"extension\" : { \"escaped\" : \"\\u0061\", \"number\" : 1e3 } }\r\n".to_owned(),
         json!({"type":"response.metadata","headers":{"x-codex-turn-state":"synthetic-state"},"metadata":{"type":"safety_buffering","use_cases":["cyber"],"reasons":["user_risk"],"future":true}}).to_string(),
         format!("{{\"type\":\"future.deep\",\"extension\":{}0{}}}", "[".repeat(140), "]".repeat(140)),
+        json!({"type":"future.large","extension":"z".repeat(64 * 1024)}).to_string(),
         "future non-JSON text".to_owned(), "[DONE]".to_owned(),
         r#"{"type":42,"future":true}"#.to_owned(),
     ];
@@ -400,16 +446,67 @@ async fn websocket_messages_preserve_text_and_metadata_despite_unrecognized_json
             .canonical_facts()
             .iter()
             .any(|event| matches!(event, GatewayEvent::Completed(_)));
-        if let Some(raw) = event
-            .wire_event()
-            .and_then(|wire| wire.raw_websocket_message())
+        if let Some(wire) = event.wire_event()
+            && let Some(raw) = wire.raw_websocket_message()
         {
+            if let Ok(value) = serde_json::from_str::<Value>(raw) {
+                assert_eq!(wire.data(), &value);
+            } else {
+                assert!(!wire.has_json_data());
+            }
             delivered.push(raw.to_owned());
         }
     }
     server.await.unwrap();
     assert!(completed);
     assert_eq!(&delivered[1..delivered.len() - 1], messages);
+}
+
+#[tokio::test]
+async fn http_preserves_raw_frames_and_delivers_unterminated_completion_once() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let upstream = MockServer::start().await;
+    let created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tail\",\"model\":\"gpt-5.4\"}}\n\n";
+    let future =
+        "id: 7\r\ndata: { \"type\": \"future.event\", \"extension\": \"\\u0061\" }\r\n\r\n";
+    let completed = r#"data: {"type":"response.completed","response":{"id":"resp_tail","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#;
+    let limits =
+        r#"data: {"type":"codex\u002erate_limits","rate_limits":{"primary":{"used_percent":50}}}"#;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("{created}{future}{limits}\n\n{completed}"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut stream = provider_with_base_url(&store, upstream.uri())
+        .execute(
+            planned_request("openai", http_generate_operation()),
+            context("req_tail", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let mut delivered = Vec::new();
+    let mut completions = 0;
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        completions += event
+            .canonical_facts()
+            .iter()
+            .filter(|fact| matches!(fact, GatewayEvent::Completed(_)))
+            .count();
+        if let Some(raw) = event.wire_event().and_then(|wire| wire.raw_sse_frame()) {
+            delivered.push(raw.clone());
+        }
+    }
+    assert_eq!(
+        delivered,
+        [created.as_bytes(), future.as_bytes(), completed.as_bytes()]
+    );
+    assert_eq!(completions, 1);
 }
 
 #[tokio::test]
@@ -584,69 +681,5 @@ async fn responses_service_tiers_reach_each_upstream_on_both_transports() {
                 );
             }
         }
-    }
-}
-
-#[tokio::test]
-async fn automatic_recovery_uses_the_lowest_advertised_effort_only() {
-    for (levels, expected) in [
-        (Some(vec!["high", "minimal", "low"]), json!("minimal")),
-        (Some(vec!["medium", "low"]), json!("low")),
-        (Some(vec!["low", "none"]), json!("none")),
-        (Some(vec![]), Value::Null),
-        (None, json!("none")),
-    ] {
-        let store = Arc::new(MemoryAccountStore::default());
-        let id = "acct_provider_contract";
-        create_account(&store, id).await;
-        let levels = levels.map(|levels| {
-            levels
-                .into_iter()
-                .map(|effort| json!({"effort":effort}))
-                .collect::<Vec<_>>()
-        });
-        seed_account_catalog(
-            &store,
-            id,
-            0,
-            json!({"models":[
-                {"slug":"gpt-5.4","display_name":"target","supported_reasoning_levels":levels}
-            ]}),
-        )
-        .await;
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
-            )
-            .expect(2)
-            .mount(&server)
-            .await;
-        let provider = provider_with_catalog_and_base_url(&store, server.uri()).await;
-        let account = store.account(id).unwrap().id().clone();
-        for target in [
-            AccountProbeTarget::FreezeRecovery(account.clone()),
-            AccountProbeTarget::ConnectionTest(account),
-        ] {
-            let mut stream = Arc::clone(&provider)
-                .execute(
-                    planned_request("openai", http_generate_operation()),
-                    probe_context("req_model_quota_effort", target),
-                )
-                .await
-                .unwrap();
-            while let Some(event) = stream.next().await {
-                event.unwrap();
-            }
-        }
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(
-            captured_request_body(&requests[0])["reasoning"]["effort"],
-            expected
-        );
-        assert_eq!(
-            captured_request_body(&requests[1])["reasoning"]["effort"],
-            Value::Null
-        );
     }
 }

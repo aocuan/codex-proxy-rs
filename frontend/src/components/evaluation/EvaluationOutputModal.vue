@@ -184,7 +184,7 @@ useIntervalFn(() => {
       <p v-if="!item.judgment && item.status !== 'failed' && item.message" class="mb-4 text-z-sm text-z-warning-text">
         {{ item.message }}
       </p>
-      <ZButton v-if="statusError" variant="text" size="small" @click="refreshStatus">
+      <ZButton v-if="statusError" text size="small" @click="refreshStatus">
         状态刷新失败，重试
       </ZButton>
     </template>

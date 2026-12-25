@@ -4,6 +4,7 @@ import { computed } from 'vue'
 import { quotaLimitLabel } from '@/components/account-usage-window/presenter'
 import { t } from '@/i18n'
 import { formatProviderLabel } from '@/providers/catalog'
+import { actionColumn } from '@/utils/table'
 
 export interface AccountQuotaWindowEntry {
   key: string
@@ -28,7 +29,14 @@ const quotaGroupOrder = new Map([
 
 export const accountColumns = computed(() => (defineTableColumns<Account>([
   { key: 'expander', kind: 'expander', hideable: false },
-  { key: 'selection', kind: 'selection', hideable: false },
+  {
+    key: 'selection',
+    type: 'selection',
+    reserveSelection: true,
+    label: t('accounts.page.selectAccountOnCurrentPage'),
+    formatter: () => t('accounts.page.selectAccount'),
+    hideable: false,
+  },
   {
     key: 'identity',
     hideable: false,
@@ -52,6 +60,14 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
     formatter: value => formatProviderLabel(typeof value === 'string'
       ? value
       : null),
+  },
+  {
+    key: 'outboundProxy',
+    label: t('accounts.fields.proxy'),
+    kind: 'custom',
+    size: 'xs',
+    align: 'center',
+    defaultHidden: true,
   },
   {
     key: 'status',
@@ -78,6 +94,7 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
     label: t('accounts.fields.accountGrouping'),
     kind: 'status',
     size: 'sm',
+    sortable: true,
   },
   {
     key: 'lastUsedAt',
@@ -97,10 +114,7 @@ export const accountColumns = computed(() => (defineTableColumns<Account>([
     emptyText: '',
   },
   {
-    key: 'actions',
-    label: t('common.fields.actions'),
-    kind: 'actions',
-    size: 'lg',
+    ...actionColumn(3),
     hideable: false,
   },
 ])))

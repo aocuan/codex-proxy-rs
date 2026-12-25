@@ -5,13 +5,12 @@ import { ZButton, ZDialog, ZForm, ZIconButton, ZSegmented } from '@codex-proxy/u
 import { Copy, LayoutGrid, Settings2 } from '@lucide/vue'
 import { computed, useId, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
-import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { useCopyText } from '@/composables/useCopyText'
-import { isAuthorizationMode, providerAccounts } from '@/providers/accounts'
+import { providerAccounts } from '@/providers/accounts'
 import { providerIcon } from '@/providers/catalog'
+import { dialogBusyProps } from '@/utils/dialog'
 import { useAccountSettingsFormRules } from '../../composables/useAccountSettingsFormRules'
-import AccountIdentityCell from '../AccountIdentityCell.vue'
+import AccountIdentityCard from '../AccountIdentityCard.vue'
 import { accountCreateProvider } from './accountCreate'
 import AccountImportFields from './AccountImportFields.vue'
 import AccountOAuthFields from './AccountOAuthFields.vue'
@@ -33,7 +32,6 @@ const {
   showCreateModal: open,
   reauthorizingAccount: account,
   creatingAccount: saving,
-  agentName,
   authorization,
   authorizationCallback: callback,
   createForm: form,
@@ -83,15 +81,6 @@ const mode = computed({
       form.value.mode = value as AccountImportMode
   },
 })
-const importText = computed({
-  get: () => isAuthorizationMode(form.value.mode) || form.value.mode === 'api_key'
-    ? ''
-    : form.value.importTexts[form.value.mode],
-  set: (value: string) => {
-    if (!isAuthorizationMode(form.value.mode) && form.value.mode !== 'api_key')
-      form.value.importTexts[form.value.mode] = value
-  },
-})
 
 watch([
   open,
@@ -114,7 +103,7 @@ async function continueToImport() {
     :description="view.modal.description"
     :type="view.modal.type"
     :width="view.modal.width"
-    :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy"
+    v-bind="dialogBusyProps(busy)"
     @closed="clearCreate"
   >
     <template #icon>
@@ -124,38 +113,16 @@ async function continueToImport() {
     </template>
 
     <div class="grid gap-4">
-      <div
-        v-if="account"
-        class="flex flex-wrap items-center justify-between gap-4 rounded-z bg-z-fill-quaternary px-4 py-3.5"
-      >
-        <AccountIdentityCell
-          class="min-w-0 flex-1"
-          :account="account"
-          size="lg"
-        />
-        <div class="flex shrink-0 items-center gap-3">
-          <AccountPlanBadge
-            :upstream="account.upstream"
-            :authentication-kind="account.authenticationKind"
-            :plan-type="account.planType"
-            :plan-type-display="account.planTypeDisplay"
-            size="sm"
-          />
-          <ProviderIconGroup
-            :platform-icon="account.platformIcon" :provider="account.provider"
-            :authentication-kind="account.authenticationKind"
-          />
-          <ZIconButton
-            variant="solid"
-            size="small"
-            :aria-label="t('accounts.onboarding.copyAccount')"
-            :disabled="busy || !accountCopyValue"
-            @click="copyWithToast(accountCopyValue, { successText: t('accounts.onboarding.accountCopied') })"
-          >
-            <Copy class="size-3.5" />
-          </ZIconButton>
-        </div>
-      </div>
+      <AccountIdentityCard v-if="account" :account="account">
+        <ZIconButton
+          size="small"
+          :aria-label="t('accounts.onboarding.copyAccount')"
+          :disabled="busy || !accountCopyValue"
+          @click="copyWithToast(accountCopyValue, { successText: t('accounts.onboarding.accountCopied') })"
+        >
+          <Copy class="size-3.5" />
+        </ZIconButton>
+      </AccountIdentityCard>
 
       <ZForm v-if="view.configuring" ref="formElement" :model="form" :rules="settingsRules" :validate-on-rule-change="false" scroll-to-error focus-on-error novalidate @submit="continueToImport">
         <AccountSetupFields v-model="form" :disabled="busy" :groups="groups" :groups-loading="groupsLoading" />
@@ -170,9 +137,8 @@ async function continueToImport() {
           class="w-full"
         />
         <AccountOAuthFields
-          v-if="view.authorizing"
+          v-if="mode === 'oauth'"
           v-model="callback"
-          v-model:agent-name="agentName"
           :authorization="authorization"
           :panel-title="view.oauth.title"
           :panel-description="view.oauth.description"
@@ -184,7 +150,7 @@ async function continueToImport() {
         <AccountImportFields
           v-else-if="mode !== 'api_key'"
           :key="mode"
-          v-model="importText"
+          v-model="form.importTexts[mode]"
           :label="view.importInput.label"
           :placeholder="view.importInput.placeholder"
           :uploadable="view.importInput.uploadable"

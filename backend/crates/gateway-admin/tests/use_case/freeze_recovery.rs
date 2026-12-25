@@ -1,12 +1,8 @@
 //! 账号保护恢复编排：到期探测、快照参数与失败顺延
 
 use gateway_core::engine::probe::AccountProbeTarget;
-use gateway_core::provider_ports::{
-    ModelQuotaProbe, ProviderCooldownScope, ProviderScopedCooldown,
-};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as TimeDelta, Utc};
@@ -54,20 +50,26 @@ fn runtime_settings(enabled: bool, probe_enabled: bool) -> RuntimeSettings {
             key_queue_timeout_seconds: 30,
             account_queue_timeout_seconds: 30,
             switch_account_on_queue_failure: false,
+            max_same_account_retries: 3,
             max_retry_after_seconds: 240,
+            overload_wait_action: gateway_core::settings::OverloadWaitAction::SwitchAccount,
+            overload_retry_delays_seconds: vec![30, 60, 120],
             openai_guardian_reserved_concurrency: 0,
-            account_affinity: gateway_core::account::AccountAffinity::Relaxed,
+            account_affinity: gateway_core::account::AccountAffinity::Strict,
+            migrate_session_on_account_loss: true,
             max_account_rotations: 3,
             session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),
             quota_reset_window_weights: gateway_core::account::QuotaResetConfig::default(),
+            require_codex_client: false,
             min_codex_desktop_version: None,
             min_codex_cli_version: None,
             usage_retention_days: 31,
             ops_event_retention_days: 30,
             audit_retention_days: 90,
             prompt_rewrite_rules: Vec::new(),
+            session_error_protection: Default::default(),
             account_error_protection: gateway_core::account::AccountErrorProtection {
                 enabled,
                 probe_enabled,
@@ -89,6 +91,7 @@ fn runtime_settings(enabled: bool, probe_enabled: bool) -> RuntimeSettings {
             account_warmup_model: None,
             reset_credit_lead_minutes: 10,
             reset_credit_on_low_weekly_quota: false,
+            reset_credit_also_on_expiry: false,
             reset_credit_max_weekly_remaining_percent: None,
         },
     }
@@ -160,7 +163,6 @@ fn store_unavailable() -> AdminStoreError {
 /// 记录解冻与顺延调用，冻结快照由测试预置
 struct FreezeRuntimeStore {
     freezes: BTreeMap<String, AccountFreeze>,
-    pending: Mutex<Option<ProviderScopedCooldown>>,
     cleared: Mutex<Vec<String>>,
     extended: Mutex<Vec<(String, DateTime<Utc>)>>,
 }
@@ -169,7 +171,6 @@ impl FreezeRuntimeStore {
     fn new(freezes: BTreeMap<String, AccountFreeze>) -> Arc<Self> {
         Arc::new(Self {
             freezes,
-            pending: Mutex::default(),
             cleared: Mutex::new(Vec::new()),
             extended: Mutex::new(Vec::new()),
         })
@@ -207,28 +208,7 @@ impl AccountRuntimeStore for FreezeRuntimeStore {
         &self,
         _account_ids: &[String],
     ) -> AdminStoreResult<AccountRuntimeSnapshot> {
-        Ok(AccountRuntimeSnapshot {
-            model_cooldowns: BTreeMap::from([(
-                "acct_test".to_owned(),
-                self.pending_model_probes().await?,
-            )]),
-            ..Default::default()
-        })
-    }
-
-    async fn pending_model_probes(&self) -> AdminStoreResult<Vec<ProviderScopedCooldown>> {
-        Ok(self.pending.lock().unwrap().iter().cloned().collect())
-    }
-
-    async fn finish_model_probe(
-        &self,
-        expected: &ProviderScopedCooldown,
-        next: Option<ModelQuotaProbe>,
-    ) -> AdminStoreResult<bool> {
-        let mut current = self.pending.lock().unwrap();
-        assert_eq!(current.as_ref(), Some(expected));
-        *current = next.map(|probe| expected.clone().with_quota_probe(Some(probe)));
-        Ok(true)
+        Ok(AccountRuntimeSnapshot::default())
     }
 
     async fn active_freezes(&self) -> AdminStoreResult<BTreeMap<String, AccountFreeze>> {
@@ -474,115 +454,4 @@ async fn disabled_accounts_are_skipped() {
     assert!(runtime.cleared().is_empty());
     assert!(runtime.extended().is_empty());
     assert!(store.update_commands().is_empty());
-}
-
-struct ModelProbe(Option<gateway_core::error::GatewayErrorKind>);
-
-impl AccountProbe for ModelProbe {
-    fn probe(
-        &self,
-        request: AccountProbeRequest,
-        _: Option<Arc<gateway_core::routing::RuntimeSnapshot>>,
-    ) -> futures::future::BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
-        assert_eq!(request.target.account_id().as_str(), "acct_test");
-        assert!(matches!(
-            request.target,
-            AccountProbeTarget::FreezeRecovery(_)
-        ));
-        assert_eq!(request.upstream_model.as_str(), "snapshot-model");
-        Box::pin(async {
-            if let Some(kind) = self.0 {
-                return Err(gateway_core::error::GatewayError::new(kind, "probe failed").into());
-            }
-            Ok(AccountProbeResult {
-                text: vec!["OK".to_owned()],
-            })
-        })
-    }
-}
-
-#[tokio::test]
-async fn model_quota_recovery_is_independent_of_error_protection_and_never_switches_model() {
-    use gateway_core::error::GatewayErrorKind;
-    for (failure, expected) in [
-        (Some(GatewayErrorKind::QuotaExhausted), Some((1, 900))),
-        (Some(GatewayErrorKind::UpstreamUnavailable), Some((0, 60))),
-        (None, None),
-    ] {
-        let runtime = FreezeRuntimeStore::new(BTreeMap::new());
-        *runtime.pending.lock().unwrap() = Some(due_model_quota());
-        let (task, _) = recovery_task(
-            runtime_settings(false, false),
-            Arc::clone(&runtime),
-            Arc::new(ModelProbe(failure)),
-        )
-        .await;
-        let start = SystemTime::now();
-        run_cycle(task.as_ref()).await;
-        let next = runtime
-            .pending
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(ProviderScopedCooldown::quota_probe);
-        assert_eq!(
-            next.map(|probe| (
-                probe.step,
-                probe.at.duration_since(start).unwrap().as_secs()
-            )),
-            expected
-        );
-        assert!(runtime.cleared().is_empty());
-    }
-}
-
-fn due_model_quota() -> ProviderScopedCooldown {
-    ProviderScopedCooldown::new(
-        gateway_core::account::ProviderAccountId::new("acct_test").unwrap(),
-        gateway_core::account::CredentialRevision::new(1).unwrap(),
-        ProviderCooldownScope::upstream_model(
-            gateway_core::routing::UpstreamModelId::new("snapshot-model").unwrap(),
-        ),
-        SystemTime::UNIX_EPOCH,
-    )
-    .with_quota_probe(Some(ModelQuotaProbe::schedule(
-        SystemTime::UNIX_EPOCH,
-        0,
-        None,
-    )))
-}
-
-#[tokio::test]
-async fn manual_success_only_recovers_the_exact_model() {
-    use futures::StreamExt as _;
-    let runtime = FreezeRuntimeStore::new(BTreeMap::new());
-    let expected = due_model_quota();
-    *runtime.pending.lock().unwrap() = Some(expected.clone());
-    let services = AdminHarness::new()
-        .accounts(FakeAccountStore::new("openai", events()))
-        .account_runtime(Arc::clone(&runtime) as Arc<dyn AccountRuntimeStore>)
-        .provider(FakeProviderAdmin::new("openai", events()))
-        .probe(Arc::new(SuccessfulProbe))
-        .build()
-        .await;
-    for model in ["other-model", "snapshot-model"] {
-        let events = services
-            .accounts()
-            .test_connection(
-                AccountProbeTarget::ConnectionTest(expected.account_id().clone()),
-                gateway_core::routing::UpstreamModelId::new(model).unwrap(),
-            )
-            .await
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
-        assert!(matches!(
-            events.last(),
-            Some(gateway_admin::model::accounts::AccountConnectionTestEvent::Completed)
-        ));
-        assert_eq!(
-            runtime.pending.lock().unwrap().is_some(),
-            model == "other-model"
-        );
-    }
 }

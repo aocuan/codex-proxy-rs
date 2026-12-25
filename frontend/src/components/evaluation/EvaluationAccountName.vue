@@ -5,7 +5,7 @@ defineProps<{ accountId: string, name: string }>()
 </script>
 
 <template>
-  <ZPopover trigger="hover-click" placement="top" role="tooltip" class="min-w-0 max-w-full" :hover-delay="240">
+  <ZPopover :trigger="['hover', 'click']" placement="top" role="tooltip" class="min-w-0 max-w-full" :show-after="240">
     <template #reference="{ open, id }">
       <button
         type="button"

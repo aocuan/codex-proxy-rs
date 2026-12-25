@@ -71,7 +71,7 @@ watch(open, (value) => {
       <p v-if="draft.judge?.type === 'model' && judgeAccessMessage" class="m-0 text-z-sm text-z-warning-text wrap-anywhere sm:col-span-2" role="status">
         {{ judgeAccessMessage }}
       </p>
-      <ZButton v-if="draft.judge?.type === 'model' && judgeAccessError" size="small" variant="text" @click="judgeAccess.refresh">
+      <ZButton v-if="draft.judge?.type === 'model' && judgeAccessError" size="small" text @click="judgeAccess.refresh">
         重试授权检查
       </ZButton>
       <template v-if="draft.judge?.type === 'typesafe'">

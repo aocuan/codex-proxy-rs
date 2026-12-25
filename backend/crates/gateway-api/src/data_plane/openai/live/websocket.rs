@@ -22,8 +22,9 @@ use super::LiveErrorShape;
 use crate::{
     ApiState,
     data_plane::{
-        auth::{ClientKeyHeaders, authenticate_client, client_access_error_response},
+        auth::client_access_error_response,
         error::runtime_unavailable_response,
+        openai::authenticate_openai_client,
         openai::live::{
             filter_protocol_headers, live_error_response, offered_subprotocols,
             realtime_unsupported_response,
@@ -110,7 +111,7 @@ async fn open_sideband(
         return upgrade_required_response();
     };
     let service = state.data_plane();
-    let client = match authenticate_client(service, &headers, ClientKeyHeaders::Bearer).await {
+    let client = match authenticate_openai_client(service, &headers).await {
         Ok(client) => client,
         Err(error) => return client_access_error_response(error),
     };
@@ -127,6 +128,7 @@ async fn open_sideband(
         call_id: &call_id,
         client_api_key_id: client.policy().key_id(),
         account_scope: client.policy().account_scope(),
+        session_affinity_ttl: client.snapshot().session_affinity_ttl(),
         style,
         protocol_headers: filter_protocol_headers(&headers),
         subprotocols: offered_subprotocols(&headers),
@@ -183,24 +185,28 @@ fn serve_sideband(
 /// 保留到会话 TTL，官方 FramelessBidi 客户端会重连同一 call。
 async fn relay_sideband(
     mut client: WebSocket,
-    mut relay: LiveRelay,
+    relay: LiveRelay,
     connection_guard: Box<dyn ConnectionGuard>,
     cancellation: CancellationToken,
 ) {
     // guard 覆盖整个中继生命周期，drain 等待其释放。
     let _connection_guard = connection_guard;
+    let claim = relay.guard_cancellation().unwrap_or_default();
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => {},
-        () = relay_frames(&mut client, &mut relay) => {},
+        _ = claim.cancelled() => {},
+        () = relay_frames(&mut client, relay) => {},
     }
-    // 写入或关闭被取消时直接丢弃传输端，避免清理再次阻塞 guard 释放
-    drop(relay);
     drop(_connection_guard);
 }
 
-async fn relay_frames(client: &mut WebSocket, relay: &mut LiveRelay) {
-    let mut close_forwarded = false;
+async fn relay_frames(client: &mut WebSocket, mut relay: LiveRelay) {
+    // 上游异常断开时按正常关闭投影，避免泄露内部错误
+    let mut downstream_close = Some(CloseFrame {
+        code: 1000,
+        reason: "".into(),
+    });
     loop {
         tokio::select! {
             client_message = client.recv() => match client_message {
@@ -262,27 +268,21 @@ async fn relay_frames(client: &mut WebSocket, relay: &mut LiveRelay) {
                 }
                 Some(LiveFrame::Pong(_)) => {}
                 Some(LiveFrame::Close(close)) => {
-                    let _ = tokio::time::timeout(SIDEBAND_CLOSE_TIMEOUT, client.send(Message::Close(close.map(|close| CloseFrame {
+                    downstream_close = close.map(|close| CloseFrame {
                         code: close.code,
                         reason: close.reason.into(),
-                    })))).await;
-                    close_forwarded = true;
+                    });
                     break;
                 }
                 None => break,
             },
         }
     }
-    if !close_forwarded {
-        // 异常中断按观测到的方向投影为正常关闭；原因不透出给客户端。
-        let _ = tokio::time::timeout(
-            SIDEBAND_CLOSE_TIMEOUT,
-            client.send(Message::Close(Some(CloseFrame {
-                code: 1000,
-                reason: "".into(),
-            }))),
-        )
-        .await;
-    }
+    // 客户端收到关闭帧后可能立即重连，先释放旧连接的占用
     let _ = tokio::time::timeout(SIDEBAND_CLOSE_TIMEOUT, relay.close(None)).await;
+    let _ = tokio::time::timeout(
+        SIDEBAND_CLOSE_TIMEOUT,
+        client.send(Message::Close(downstream_close)),
+    )
+    .await;
 }

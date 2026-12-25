@@ -82,13 +82,30 @@ impl fmt::Debug for GrokSessionBinding {
     }
 }
 
-/// 下游租户与显式会话共同派生的账号亲和键
+/// 下游租户与会话标识或对话开头共同派生的账号亲和键
 #[derive(Clone, PartialEq, Eq)]
-pub struct GrokSessionAffinityKey([u8; 32]);
+pub struct GrokSessionAffinityKey {
+    digest: [u8; 32],
+    explicit: bool,
+}
 
 impl GrokSessionAffinityKey {
-    pub(crate) const fn from_digest(digest: [u8; 32]) -> Self {
-        Self(digest)
+    pub(super) const fn from_session(digest: [u8; 32]) -> Self {
+        Self {
+            digest,
+            explicit: true,
+        }
+    }
+
+    pub(super) const fn from_content(digest: [u8; 32]) -> Self {
+        Self {
+            digest,
+            explicit: false,
+        }
+    }
+
+    pub(crate) const fn is_explicit(&self) -> bool {
+        self.explicit
     }
 
     pub(crate) fn store_key(
@@ -98,7 +115,7 @@ impl GrokSessionAffinityKey {
         gateway_core::provider_ports::ProviderStoreError,
     > {
         gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(
-            self.0
+            self.digest
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
@@ -387,7 +404,7 @@ impl GrokSessionSelection {
         self
     }
 
-    /// 附着仅由显式客户端会话派生的账号亲和键
+    /// 保留账号亲和键的来源，供选号时区分显式会话和对话开头
     #[must_use]
     pub fn with_affinity(mut self, affinity: Option<GrokSessionAffinityKey>) -> Self {
         self.affinity = affinity;
@@ -506,7 +523,7 @@ pub enum GrokCredentialFailure {
         /// 已解析并脱敏的延迟；缺失时由 selector 使用短暂默认值
         retry_after: Option<Duration>,
     },
-    /// 上游声明指定模型的免费用量耗尽；selector 会收敛为账号级可恢复额度状态
+    /// 指定模型的免费用量耗尽，只冷却该账号上的目标模型
     ModelQuotaExhausted {
         upstream_model: UpstreamModelId,
         retry_after: Option<Duration>,
@@ -565,6 +582,8 @@ pub enum GrokSessionSelectorError {
     NoEligibleSession,
     #[error("native continuation owner is off duty")]
     OffDutyContinuation,
+    #[error("the original session account is unavailable and migration is disabled")]
+    SessionMigrationBlocked,
     /// 所有可用会话当前均被租出或处于限速间隔
     #[error("Grok Build session capacity is unavailable")]
     CapacityUnavailable {

@@ -73,7 +73,7 @@ fn backup_settings_report_secret_presence_without_serializing_the_secret() {
 }
 
 fn update_body() -> Value {
-    json!({
+    let mut body = json!({
         "configRevision": 7,
         "openaiWebsocketPool": {"maxAgeMs":3300000,"maxConnecting":8,"fastPathBudgetMs":800,"idleTimeoutMs":300000,"streamIdleTimeoutMs":300000},
         "openaiRequestSettings": {"requestCountry": {"mode":"follow_location"}, "oauthGuardianReviewModel":true,"residency": null, "accountRoutingOverride": null},
@@ -91,13 +91,16 @@ fn update_body() -> Value {
         "maxWaitingPerKey": 0,
         "maxWaitingPerAccount": 0,
         "openaiGuardianReservedConcurrency": 0,
-        "accountAffinity": "relaxed",
+        "accountAffinity": "strict",
         "maxAccountRotations": 3,
         "sessionAffinityTtlHours": 24,
         "keyQueueTimeoutSeconds": 30,
         "accountQueueTimeoutSeconds": 30,
         "switchAccountOnQueueFailure": false,
+        "maxSameAccountRetries": 3,
         "maxRetryAfterSeconds": 240,
+        "overloadWaitAction": "switch_account",
+        "overloadRetryDelaysSeconds": [30, 60, 120],
         "responsesMaxDecompressedBodyBytes": 67108864,
         "rotationStrategy": "round_robin",
         "smartScheduling": gateway_core::account::SmartSchedulingConfig::default(),
@@ -115,7 +118,13 @@ fn update_body() -> Value {
         "resetCreditOnLowWeeklyQuota": false,
         "resetCreditLeadMinutes": 10,
         "resetCreditMaxWeeklyRemainingPercent": null
-    })
+    });
+    body["resetCreditAlsoOnExpiry"] = json!(false);
+    body["sessionErrorProtection"] =
+        json!(gateway_core::account::SessionErrorProtection::default());
+    body["migrateSessionOnAccountLoss"] = json!(true);
+    body["requireCodexClient"] = json!(false);
+    body
 }
 
 #[tokio::test]
@@ -228,6 +237,12 @@ async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_t
         "threshold": 3, "windowSeconds": 120, "durationSeconds": 300,
         "probeEnabled": false, "probeModel": null
     });
+    let session = json!({
+        "enabled": true, "rules": policy["rules"].clone(),
+        "threshold": 2, "windowSeconds": 600, "durationSeconds": 3600,
+        "message": "请在 {remaining_seconds} 秒后重试"
+    });
+    body["sessionErrorProtection"] = session.clone();
     body["accountErrorProtection"] = policy.clone();
     let response = app(fixture.state())
         .oneshot(request(
@@ -242,6 +257,32 @@ async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_t
     assert_eq!(saved["data"]["accountErrorProtection"], policy);
     body["configRevision"] = saved["data"]["configRevision"].clone();
 
+    assert_eq!(saved["data"]["sessionErrorProtection"], session);
+    for (name, value) in [
+        ("message", json!("")),
+        ("message", json!("one\ntwo")),
+        ("message", json!("文".repeat(1025))),
+        ("rules", json!([])),
+        ("threshold", json!(1)),
+        ("probeEnabled", json!(true)),
+    ] {
+        let mut invalid = body.clone();
+        invalid["sessionErrorProtection"][name] = value;
+        let response = app(fixture.state())
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/settings/update",
+                Some(invalid),
+            ))
+            .await
+            .unwrap();
+        let expected = if name == "probeEnabled" {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(response.status(), expected, "{name}");
+    }
     let mut invalid_policies = Vec::new();
     let mut empty = policy.clone();
     empty["rules"] = json!([]);
@@ -272,6 +313,7 @@ async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_t
         .unwrap();
     let loaded = response_json(response).await;
     assert_eq!(loaded["data"]["accountErrorProtection"], policy);
+    assert_eq!(loaded["data"]["sessionErrorProtection"], session);
     assert_eq!(
         loaded["data"]["configRevision"],
         saved["data"]["configRevision"]
@@ -620,6 +662,7 @@ fn settings_service_contract_flattens_values_and_rejects_unknown_fields() {
 
     let current = super::test_runtime_settings();
     let mut record = serde_json::to_value(&current).unwrap();
+    assert_eq!(record["reset_credit_also_on_expiry"], false);
     assert_eq!(
         record["refresh_margin_seconds"],
         current.values.refresh_margin_seconds
@@ -644,6 +687,7 @@ fn settings_service_contract_flattens_values_and_rejects_unknown_fields() {
     for field in [
         "openai_request_settings",
         "reset_credit_on_low_weekly_quota",
+        "reset_credit_also_on_expiry",
     ] {
         let mut incomplete = wire.clone();
         incomplete.as_object_mut().unwrap().remove(field);
@@ -1000,14 +1044,21 @@ async fn settings_update_rejects_incomplete_and_unknown_fields_without_writing()
     let mut invalid = Vec::new();
     for field in [
         "refreshMarginSeconds",
+        "requireCodexClient",
         "codexPrivacyPolicy",
         "accountErrorProtection",
+        "sessionErrorProtection",
     ] {
         let mut missing = baseline.clone();
         missing.as_object_mut().unwrap().remove(field).unwrap();
         invalid.push(("missing", field, missing));
     }
-    for field in ["", "/codexPrivacyPolicy", "/accountErrorProtection"] {
+    for field in [
+        "",
+        "/codexPrivacyPolicy",
+        "/accountErrorProtection",
+        "/sessionErrorProtection",
+    ] {
         let mut unknown = baseline.clone();
         unknown.pointer_mut(field).unwrap()["unknownField"] = json!(true);
         invalid.push(("unknown", field, unknown));
@@ -1599,6 +1650,7 @@ async fn runtime_settings_reject_incomplete_and_stale_replacements() {
         ))
     };
     let initial = response_json(read().await.unwrap()).await["data"].clone();
+    assert_eq!(initial["resetCreditAlsoOnExpiry"], false);
     assert_eq!(
         initial["openaiRequestSettings"]["oauthGuardianReviewModel"],
         true
@@ -1614,16 +1666,22 @@ async fn runtime_settings_reject_incomplete_and_stale_replacements() {
     body["openaiRequestSettings"]["residency"] = json!("us");
     body["openaiRequestSettings"]["accountRoutingOverride"] = json!("us_cr");
     body["resetCreditOnLowWeeklyQuota"] = json!(true);
+    body["resetCreditAlsoOnExpiry"] = json!(true);
     let response = save(body.clone()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let saved = response_json(response).await["data"].clone();
     assert_eq!(saved["resetCreditOnLowWeeklyQuota"], true);
+    assert_eq!(saved["resetCreditAlsoOnExpiry"], true);
     assert_eq!(
         saved["openaiRequestSettings"],
         body["openaiRequestSettings"]
     );
 
-    for field in ["openaiRequestSettings", "resetCreditOnLowWeeklyQuota"] {
+    for field in [
+        "openaiRequestSettings",
+        "resetCreditOnLowWeeklyQuota",
+        "resetCreditAlsoOnExpiry",
+    ] {
         let mut incomplete = update_body();
         incomplete["configRevision"] = saved["configRevision"].clone();
         incomplete.as_object_mut().unwrap().remove(field);
@@ -1739,12 +1797,27 @@ async fn guardian_reservation_round_trips_and_rejects_invalid_values() {
 }
 
 #[tokio::test]
-async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_values() {
+async fn account_affinity_and_retry_limits_round_trip_and_reject_invalid_values() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     let mut body = update_body();
-    for (mode, rotations, ttl) in [("relaxed", 0, 1), ("preferred", 3, 24), ("strict", 31, 720)] {
+    for (mode, rotations, retries, ttl, action, delays) in [
+        ("strict", 0, 31, 1, "return_error", vec![231; 40]),
+        (
+            "preferred",
+            3,
+            2,
+            24,
+            "retry_same_account",
+            vec![0, 121, 121, 2121, u32::MAX],
+        ),
+        ("strict", 31, 0, 720, "switch_account", vec![]),
+    ] {
+        body["maxSameAccountRetries"] = json!(retries);
+        body["overloadWaitAction"] = json!(action);
+        body["overloadRetryDelaysSeconds"] = json!(delays);
         body["accountAffinity"] = json!(mode);
+        body["migrateSessionOnAccountLoss"] = json!(mode != "preferred");
         body["maxAccountRotations"] = json!(rotations);
         body["sessionAffinityTtlHours"] = json!(ttl);
         let response = app(fixture.state())
@@ -1758,6 +1831,16 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
         assert_eq!(response.status(), StatusCode::OK);
         let response = response_json(response).await;
         assert_eq!(response["data"]["accountAffinity"], mode);
+        assert_eq!(
+            response["data"]["migrateSessionOnAccountLoss"],
+            mode != "preferred"
+        );
+        assert_eq!(response["data"]["maxSameAccountRetries"], retries);
+        assert_eq!(response["data"]["overloadWaitAction"], action);
+        assert_eq!(
+            response["data"]["overloadRetryDelaysSeconds"],
+            json!(delays)
+        );
         assert_eq!(response["data"]["maxAccountRotations"], rotations);
         assert_eq!(response["data"]["sessionAffinityTtlHours"], ttl);
         body["configRevision"] = response["data"]["configRevision"].clone();
@@ -1766,13 +1849,54 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
     // 类型错误沿用 AdminJson 的 422，合法类型越界由字段校验返回 400
     for (field, value, expected_status) in [
         (
+            "migrateSessionOnAccountLoss",
+            json!("false"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
             "accountAffinity",
             json!("unknown"),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
+            "accountAffinity",
+            json!("relaxed"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
             "maxAccountRotations",
             json!(-1),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("maxSameAccountRetries", json!(32), StatusCode::BAD_REQUEST),
+        (
+            "overloadWaitAction",
+            json!("unknown"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "overloadRetryDelaysSeconds",
+            json!([-1]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "overloadRetryDelaysSeconds",
+            json!(["abc"]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "overloadRetryDelaysSeconds",
+            json!([1.5]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "maxSameAccountRetries",
+            json!(-1),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "maxSameAccountRetries",
+            json!(1.5),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         ("maxAccountRotations", json!(32), StatusCode::BAD_REQUEST),
@@ -1845,6 +1969,14 @@ fn reset_credit_weekly_threshold_accepts_unset_and_zero_to_one_hundred() {
             .is_none()
     );
     assert!(!request.values.reset_credit_on_low_weekly_quota);
+    assert!(!request.values.reset_credit_also_on_expiry);
+    let mut invalid = update_body();
+    invalid["resetCreditAlsoOnExpiry"] = json!(true);
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(invalid).unwrap();
+    assert_eq!(
+        request.validate().unwrap_err().field(),
+        "resetCreditAlsoOnExpiry"
+    );
     for value in [json!(null), json!(0), json!(70), json!(100)] {
         let mut body = update_body();
         body["resetCreditOnLowWeeklyQuota"] = json!(true);

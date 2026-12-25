@@ -78,7 +78,8 @@ impl ProviderAdmin for AntigravityAdmin {
             ..Default::default()
         }
     }
-    fn plan_type_display(&self, _plan: &str) -> Option<String> {
+    fn plan_type_display(&self, _: &str) -> Option<String> {
+        // 套餐名称只使用许可证观测，不从内部 tier ID 格式化猜测
         None
     }
     fn supported_pricing_bands(&self) -> &'static [&'static str] {
@@ -104,6 +105,15 @@ impl ProviderAdmin for AntigravityAdmin {
             pricing,
         ))
     }
+
+    fn quota_plan_fields(&self) -> Option<gateway_admin::ports::provider::QuotaPlanFields> {
+        Some(gateway_admin::ports::provider::QuotaPlanFields {
+            authentication: "oauth",
+            plan: &["tier", "id"],
+            display: Some(&["plan_description"]),
+        })
+    }
+
     fn provider_kind(&self) -> &ProviderKind {
         &self.kind
     }
@@ -152,10 +162,15 @@ impl ProviderAdmin for AntigravityAdmin {
         &self,
         configuration: &OpaqueProviderData,
     ) -> Option<DashboardWireProfile> {
-        Some(crate::profile::dashboard(
-            &crate::profile::Selection::parse(configuration).ok()?,
-            &self.release,
-        ))
+        use crate::profile::RequestProfileSelection;
+        Some(match RequestProfileSelection::parse(configuration).ok()? {
+            RequestProfileSelection::Preset(selection) => {
+                crate::profile::dashboard(&selection, &self.release)
+            }
+            RequestProfileSelection::Passthrough { .. } => {
+                DashboardWireProfile::passthrough("antigravity")
+            }
+        })
     }
     fn default_client_profile(&self) -> Option<OpaqueProviderData> {
         Some(crate::profile::Selection::default().configuration())

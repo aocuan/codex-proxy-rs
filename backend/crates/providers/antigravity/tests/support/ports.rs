@@ -209,6 +209,10 @@ impl OAuthPendingFlowPort for MemoryPorts {
 }
 
 impl ProviderSessionAffinityPort for MemoryPorts {
+    fn resources(&self) -> &dyn gateway_core::provider_ports::ProviderResourceStore {
+        unreachable!("this provider does not use pinned resources")
+    }
+
     fn load<'a>(
         &'a self,
         provider: &'a ProviderKind,
@@ -591,6 +595,11 @@ impl ProviderAccountStore for MemoryPorts {
             },
         )
         .with_account_facts(previous.enabled(), state, previous.quota(), reason, message)
+        .with_profile(
+            previous.email().map(str::to_owned),
+            previous.upstream_account_id().map(str::to_owned),
+            update.profile.plan_type,
+        )
         .with_refresh_schedule(update.has_refresh_token, update.next_refresh_at);
         loaded.credential = update.credential;
         Ok(CredentialCasOutcome::Updated(revision))
@@ -608,6 +617,7 @@ impl ProviderAccountStore for MemoryPorts {
         &self,
         observation: QuotaObservation,
     ) -> Result<QuotaWriteOutcome, StoreError> {
+        self.quota_writes.fetch_add(1, Ordering::SeqCst);
         let Some(account) = self.accounts.get(&observation.account_id) else {
             return Ok(QuotaWriteOutcome::Conflict);
         };

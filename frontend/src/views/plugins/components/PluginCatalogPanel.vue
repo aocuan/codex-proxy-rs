@@ -5,6 +5,8 @@ import { defineTableColumns, ZButton, ZCard, ZEmpty, ZIconButton, ZInput, ZPagin
 import { LayoutGrid, List, Puzzle, Search, Settings2 } from '@lucide/vue'
 import { computed, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useTablePageSize } from '@/composables/useTablePageSize'
+import { actionColumn } from '@/utils/table'
 import { PLUGIN_STATUS_LABELS } from '../constants'
 import { currentPluginInstance, pluginStatus, pluginStatusType } from '../utils/catalog'
 import PluginCapabilityTags from './PluginCapabilityTags.vue'
@@ -21,7 +23,7 @@ const search = shallowRef('')
 const status = shallowRef('all')
 const display = shallowRef('cards')
 const page = shallowRef(1)
-const pageSize = shallowRef(20)
+const pageSize = useTablePageSize('plugins', 20)
 const statusOptions = computed(() => ([
   {
     label: t('common.status.all'),
@@ -99,12 +101,7 @@ const columns = computed(() => (defineTableColumns<(typeof rows.value)[number]>(
     kind: 'custom',
     size: 'lg',
   },
-  {
-    key: 'actions',
-    label: t('common.fields.actions'),
-    kind: 'actions',
-    size: 'sm',
-  },
+  actionColumn(1),
 ])))
 </script>
 
@@ -153,7 +150,7 @@ const columns = computed(() => (defineTableColumns<(typeof rows.value)[number]>(
             <PluginCapabilityTags :metadata="plugin.artifact.metadata" />
             <div class="mt-5 flex flex-wrap items-center justify-between gap-3">
               <span class="text-z-xs text-z-text-secondary">{{ t('plugins.catalog.versions', { count: plugin.artifacts.length }) }}</span>
-              <ZIconButton class="ml-auto" :aria-label="t('plugins.catalog.manage', { displayName: plugin.artifact.metadata.displayName })" variant="solid" size="small" @click="$emit('manage', plugin)">
+              <ZIconButton class="ml-auto" :aria-label="t('plugins.catalog.manage', { displayName: plugin.artifact.metadata.displayName })" size="small" @click="$emit('manage', plugin)">
                 <Settings2 class="size-4" />
               </ZIconButton>
             </div>
@@ -191,7 +188,7 @@ const columns = computed(() => (defineTableColumns<(typeof rows.value)[number]>(
         {{ t('plugins.catalog.versions', { count: row.artifacts.length }) }}
       </template>
       <template #actions="{ row }">
-        <ZIconButton size="small" variant="solid" :aria-label="t('plugins.catalog.manage', { displayName: row.artifact.metadata.displayName })" @click="$emit('manage', row)">
+        <ZIconButton size="small" :aria-label="t('plugins.catalog.manage', { displayName: row.artifact.metadata.displayName })" @click="$emit('manage', row)">
           <Settings2 class="size-4" />
         </ZIconButton>
       </template>

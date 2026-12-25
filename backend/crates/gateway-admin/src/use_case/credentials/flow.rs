@@ -23,7 +23,7 @@ use crate::{
 
 use super::super::{
     commit_authorization, commit_credential_rotation, delete_credentials, map_provider_error,
-    map_store_error, pending_authorization, publish_committed,
+    map_store_error, pending_authorization, publish_account_changes, publish_committed,
     publish_credentials_and_observe_quota, required_credential, validate_authorization_commit,
     validate_prepared_import, validate_prepared_rotation,
 };
@@ -114,13 +114,6 @@ impl ProviderCredentials {
         &self,
         command: StartAuthorization,
     ) -> Result<AuthorizationStarted, AdminError> {
-        if command
-            .authentication_kind
-            .as_deref()
-            .is_some_and(|kind| !self.provider.authorization_kinds().contains(&kind))
-        {
-            return Err(AdminError::invalid("服务商不支持该授权方式"));
-        }
         let pending = pending_authorization(
             self.accounts.as_ref(),
             self.proxies.as_ref(),
@@ -185,13 +178,14 @@ impl ProviderCredentials {
             )
             .await;
         }
-        super::super::notify_account_facts_changed(
+        publish_account_changes(
             self.upstream_info.as_deref(),
             self.provider.as_ref(),
+            self.snapshot.as_ref(),
+            result.config_revision,
             AccountFactsChange::updated(std::slice::from_ref(&result.account_id)),
         )
-        .await;
-        publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
+        .await?;
         Ok(result)
     }
 
@@ -199,16 +193,15 @@ impl ProviderCredentials {
         &self,
         command: CredentialDeletion,
     ) -> Result<CredentialDeletionResult, AdminError> {
-        let result = delete_credentials(
+        delete_credentials(
             self.upstream_info.as_deref(),
             self.accounts.as_ref(),
             self.provider.as_ref(),
+            self.snapshot.as_ref(),
             command,
             "provider credential",
         )
-        .await?;
-        publish_committed(self.snapshot.as_ref(), result.config_revision).await?;
-        Ok(result)
+        .await
     }
 }
 

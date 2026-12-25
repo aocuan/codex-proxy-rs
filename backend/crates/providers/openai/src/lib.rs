@@ -14,8 +14,6 @@ mod session_transport;
 /// 持久账号使用的 API Key 认证种类，凭据与账号传输隔离共用
 pub(crate) const CODEX_AUTHENTICATION_KIND_API_KEY: &str = "api_key";
 
-pub(crate) const SIWC_RESOURCE: &str = "https://api.openai.com/v1";
-
 use std::sync::Arc;
 
 use gateway_admin::ports::provider::ProviderBundle;
@@ -49,7 +47,7 @@ pub use provider::{
 pub mod credential;
 pub mod transport;
 
-pub use transport::endpoints::{OFFICIAL_CODEX_BASE_PATH, OFFICIAL_CODEX_BASE_URL};
+pub use transport::endpoints::OFFICIAL_CODEX_BASE_URL;
 pub use transport::tls::{build_reqwest_client_with_custom_ca, ensure_rustls_provider};
 pub use transport::{
     CodexCanonicalDecoder, CodexCanonicalError, CodexRequestEncodeError, encode_generate_request,
@@ -100,7 +98,6 @@ pub async fn initialize(
     let session_identity = config
         .session_identity()
         .map_err(|_| OpenAiInitializeError::SessionIdentity)?;
-    let siwc_host_id = session_identity.siwc_host_id();
     let http = build_reqwest_client().map_err(|_| OpenAiInitializeError::Transport)?;
     let desktop_release = Arc::new(CodexDesktopReleaseService::new(
         profile.clone(),
@@ -154,6 +151,13 @@ pub async fn initialize(
         ports.cooldowns(),
         Arc::clone(&runtime_policy),
         config.timezone,
+    ));
+    let devices = Arc::new(crate::credential::CodexCredentialDevicesService::new(
+        repository.clone(),
+        profile.clone(),
+        http.clone(),
+        config.base_url().to_owned(),
+        Arc::clone(&runtime_policy),
     ));
     let profile_statistics = Arc::new(CodexCredentialProfileService::new(
         repository.clone(),
@@ -232,7 +236,6 @@ pub async fn initialize(
             profile.clone(),
             Arc::clone(&runtime_policy),
         )
-        .with_siwc_host_id(siwc_host_id)
         .with_oauth_client_id(config.oauth_client_id()),
     );
     let admin = Arc::new(OpenAiAdminProvider::new(
@@ -242,6 +245,7 @@ pub async fn initialize(
         OpenAiAdminServices {
             credentials: credential_admin,
             oauth: oauth_admin,
+            devices,
             profile_statistics,
             quota: Arc::clone(&quota),
             catalog: Arc::clone(&catalog),
@@ -288,10 +292,6 @@ pub enum OpenAiInitializeError {
     CookiePolicy,
     #[error("OpenAI token client could not initialize")]
     TokenClient,
-    #[error("OpenAI credential administration could not initialize")]
-    CredentialAdmin,
-    #[error("OpenAI credential refresh could not initialize")]
-    Refresh,
     #[error("OpenAI Desktop release service could not initialize")]
     DesktopRelease,
     #[error("OpenAI worker plan is invalid")]

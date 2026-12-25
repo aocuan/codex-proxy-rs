@@ -34,7 +34,9 @@ use crate::{
     ApiState,
     data_plane::middleware::{RequestInput, invoke_request, request_parts},
     data_plane::{
-        auth::{ClientKeyHeaders, authenticate_client, client_access_error_response},
+        auth::{
+            ClientKeyHeaders, authenticate_client, client_access_error_response, provider_denial,
+        },
         error::runtime_unavailable_response,
         service::DataPlaneService,
     },
@@ -201,7 +203,7 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
         let payload = match event {
             ConnectionEvent::Text(payload) => payload,
             ConnectionEvent::Binary => {
-                connection.close_policy(TEXT_FRAMES_ONLY, None).await;
+                connection.close_policy(TEXT_FRAMES_ONLY).await;
                 break;
             }
             ConnectionEvent::Expired => {
@@ -215,7 +217,11 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
             break;
         }
         let correlation_id = Arc::<str>::from(service.next_request_id());
-        if !is_response_create(&payload) {
+        let create = protocol::parse_create_body(&payload);
+        // 无法构造完整对象时保留原有的轻量分类，避免把创建帧误当成控制消息
+        if matches!(create, Err(ResponseCreateFrameError::UnsupportedType))
+            || (create.is_err() && !is_response_create(&payload))
+        {
             if send_control(
                 &mut connection,
                 &response_control,
@@ -233,7 +239,9 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
         let original_headers = raw_headers.clone();
         let request_headers = OpenAiRequestHeaders::from_headers(&original_headers)
             .with_downstream_websocket_connection_id(connection.id().to_owned());
-        let decoded = match decode_response_create_with_context(&payload, &request_headers) {
+        let decoded = match create
+            .and_then(|body| protocol::decode_response_create_body(body, &request_headers))
+        {
             Ok(decoded) => decoded,
             Err(error) => {
                 trace_rejected_request(
@@ -274,8 +282,9 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
         let preparation = async {
             // 握手的显式改写可继承，Key 策略与宿主设置仍在每轮执行前刷新
             let mut client = client.clone();
-            if let Some(settings) = client.request_settings() {
-                let current = execution.request_settings().ok_or_else(|| {
+            let current = execution.request_settings();
+            if let Some(settings) = client.request_settings().or(current.as_ref()) {
+                let current = current.as_ref().ok_or_else(|| {
                     gateway_core::error::GatewayError::new(
                         gateway_core::error::GatewayErrorKind::Internal,
                         "Gateway configuration is unavailable.",
@@ -287,6 +296,11 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
                         "Request settings are invalid.",
                     )
                 })?;
+                let snapshot = rebased.snapshot();
+                if !Arc::ptr_eq(client.snapshot(), &snapshot) {
+                    client =
+                        client.with_provider_denial(provider_denial(&snapshot, &original_headers)?);
+                }
                 client = client.with_request_settings(rebased);
             }
             execution.prepare_execution(client).await

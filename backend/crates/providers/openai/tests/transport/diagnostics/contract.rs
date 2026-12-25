@@ -77,29 +77,24 @@ fn flex_capacity_rejection_should_be_terminal_even_before_payload_send() {
 }
 
 #[test]
-fn rate_limits_share_replay_rules_and_require_an_unambiguous_send() {
-    for body in [
-        r#"{"error":{"code":"rate_limit_exceeded","type":"rate_limit_error"}}"#,
-        r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","type":"usage_limit_reached"}}"#,
+fn rate_limit_replay_requires_an_unambiguous_send() {
+    for (phase, safe) in [
+        (CodexUpstreamSendPhase::BeforePayload, true),
+        (CodexUpstreamSendPhase::AfterPayload, true),
+        (CodexUpstreamSendPhase::Ambiguous, false),
     ] {
-        for (phase, safe) in [
-            (CodexUpstreamSendPhase::BeforePayload, true),
-            (CodexUpstreamSendPhase::AfterPayload, true),
-            (CodexUpstreamSendPhase::Ambiguous, false),
-        ] {
-            let failure = CodexUpstreamFailure::from_response(
-                reqwest::StatusCode::TOO_MANY_REQUESTS,
-                body,
-                Some(53),
-                &CodexUpstreamDiagnostics::default(),
-                None,
-                &[],
-                &[],
-                phase,
-            );
-            assert_eq!(failure.category(), CodexFailureCategory::RateLimited);
-            assert_eq!(failure.replay_is_safe(), safe);
-        }
+        let failure = CodexUpstreamFailure::from_response(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"rate_limit_exceeded","type":"rate_limit_error"}}"#,
+            Some(53),
+            &CodexUpstreamDiagnostics::default(),
+            None,
+            &[],
+            &[],
+            phase,
+        );
+        assert_eq!(failure.category(), CodexFailureCategory::RateLimited);
+        assert_eq!(failure.replay_is_safe(), safe);
     }
 }
 
@@ -125,6 +120,32 @@ fn turn_rate_limit_does_not_grant_proxy_replay_or_account_cooldown() {
     }
     assert_eq!(
         classify(429, r#"{"error":{"message":"turn_rate_limit_exceeded"}}"#),
+        CodexFailureCategory::RateLimited
+    );
+}
+
+#[test]
+fn tool_rate_limit_does_not_grant_proxy_replay_or_account_cooldown() {
+    for phase in [
+        CodexUpstreamSendPhase::BeforePayload,
+        CodexUpstreamSendPhase::AfterPayload,
+        CodexUpstreamSendPhase::Ambiguous,
+    ] {
+        let failure = CodexUpstreamFailure::from_response(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"You've exceeded the rate limit for the 'web_search_image' tool. Please try again after 60.3943 seconds.","type":"rate_limit_error","param":"tools","code":"tool_rate_limit_exceeded"}}"#,
+            None,
+            &CodexUpstreamDiagnostics::default(),
+            None,
+            &[],
+            &[],
+            phase,
+        );
+        assert_eq!(failure.category(), CodexFailureCategory::ToolRateLimited);
+        assert!(!failure.replay_is_safe());
+    }
+    assert_eq!(
+        classify(429, r#"{"error":{"message":"tool_rate_limit_exceeded"}}"#),
         CodexFailureCategory::RateLimited
     );
 }

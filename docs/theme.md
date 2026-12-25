@@ -32,7 +32,7 @@ Vue 组件通过 CSS Variables 和 Tailwind CSS 4 使用主题，无需 Ant Desi
 - **沿用已有设计**：参考原页面和同类实现，复用布局、控件、操作位置与状态展示。只有现有结构无法承载需求时才调整，并说明具体问题
 - **按作用范围摆放操作**，例如单行操作沿用表格已有的行操作区，整表操作沿用列表工具栏。同层内容沿用相邻区域的对齐边线，同组控件保持一致的间距，换行后仍能看出标签、控件与操作的对应关系
 - **页面文案言简意赅**，控件含义清楚就省去说明。必要的限制、失败原因和操作后果就近简述，用法和示例放在文档中
-- **界面文案省去句号和分号**：标题、标签、按钮、帮助、空状态、提示和错误文案使用短语或短句。多个要点拆成字段、短行或列表。URL、版本号、小数、代码、原始日志和用户输入保留原样
+- **界面文案结尾不加句号**。标题、标签、按钮、帮助、空状态、提示和错误文案使用短语或短句，省去分号。必要时可在文案中间用句号分隔完整句子，多个要点可拆成字段、短行或列表。URL、版本号、小数、代码、原始日志和用户输入保留原样
 - **按内容选择提示方式**：Tooltip 用于短名称或单句补充，Popover 用于需要阅读、多段说明或含链接的内容，复用项目现有组件
   帮助入口需可识别、可通过键盘和触屏打开，图标提供可访问名称，不依赖悬停才能读到必要内容
 - **避免大字报**：不堆叠超大标题、口号、整屏介绍、重复副标题或大段说明卡片，页面尽快进入数据、筛选和操作
@@ -43,7 +43,7 @@ Vue 组件通过 CSS Variables 和 Tailwind CSS 4 使用主题，无需 Ant Desi
 | 场景 | 参考入口 | 关注点 |
 | --- | --- | --- |
 | 页面头部 | `@codex-proxy/ui` 的 `ZPageHeader`、[系统概览](../frontend/src/views/dashboard/components/DashboardOverview.vue) | 简短标题、必要的统计范围或状态、就近操作 |
-| 内容与指标 | `@codex-proxy/ui` 的 `ZCard`、[用量概览卡片](../frontend/src/views/usage/components/UsageSummaryCards.vue) | 可选说明、紧凑摘要、数值与辅助信息的主次 |
+| 内容与指标 | `@codex-proxy/ui` 的 `ZCard`、[指标卡](../frontend/src/components/SummaryCard.vue)、[指标网格](../frontend/src/styles/index.css) | 概览、账号管理和分析统计共用 `metric-grid`，按 `@container/page` 的可用宽度切换一列、两列或四列 |
 | 表单帮助 | [API Key 账号字段](../frontend/src/providers/openai/accounts/ApiKeyFields.vue) | 直接命名字段，在对应位置提供短提示和示例 |
 | 详细规则 | [自动审批并发帮助](../frontend/src/views/settings/components/GuardianReviewCard.vue) | 标签旁帮助图标打开 Popover，页面保留短提示，浮层补充规则和示例 |
 | 账号与用量展示 | [账号额度窗口](../frontend/src/components/account-usage-window/index.vue)、[共用用量表格](../frontend/src/components/usage-records-table/index.vue) | 复用后端展示字段和共享 presenter，管理端与 Key 页保持同一展示口径 |
@@ -52,7 +52,7 @@ Vue 组件通过 CSS Variables 和 Tailwind CSS 4 使用主题，无需 Ant Desi
 
 ## 语言与字体
 
-应用使用 Vue I18n Composition API，语言标识为 `en`、`zh-Hans`、`zh-Hant`。资源按领域存放在 `frontend/src/i18n/locales/`，使用 `领域.功能.用途` 的语义 key，例如 `accounts.connectionTest.description`，三种语言保持相同 key 和具名参数
+应用使用 Vue I18n Composition API，语言标识为 `en`、`ja`、`zh-Hans`、`zh-Hant`。资源按领域存放在 `frontend/src/i18n/locales/`，使用 `领域.功能.用途` 的语义 key，例如 `accounts.connectionTest.description`，各语言保持相同 key 和具名参数
 
 优先使用浏览器本地保存的有效语言，其他情况使用简体中文
 
@@ -60,8 +60,10 @@ Vue 组件通过 CSS Variables 和 Tailwind CSS 4 使用主题，无需 Ant Desi
 
 - 标签、帮助、ARIA、通知和图表显式取消息；列定义、选项和展示投影使用响应式计算，不把翻译结果存进业务数据
 - 完整句子使用具名参数，含组件的消息使用 `I18nT`；数量使用 Vue I18n 复数规则，不拆词拼接
-- 专业缩写在三种语言中保留原样及规范大小写，例如 `TTFT`、`RPM`、`TPM`、`API`、`HTTP`、`WS`、`RC`，直接显示时不翻译或展开，必要的全称和解释放入帮助提示
+- 专业缩写在各语言中保留原样及规范大小写，例如 `TTFT`、`RPM`、`TPM`、`API`、`HTTP`、`WS`、`RC`，直接显示时不翻译或展开，必要的全称和解释放入帮助提示
 - 英文使用句首大写和美式拼写，统一 Account、Proxy、Usage、Rate limit、API key、TTFT 等术语，协议标识和用户值保留原样
+- 英文按钮和标签用短语，省去上下文已说明的对象，保留统计口径、单位和操作后果。切到英文检查窄屏与侧栏展开时的布局，确保关键数值和操作名称完整可读
+- 日语使用简短自然的界面用语，按钮使用「保存」「キャンセル」等短语，提示使用敬体。检查窄屏下的按钮、开关和表格列宽
 - 繁体中文只转换简体原文的字形，保持措辞与语序，不替换地区用词，例如 `数据 → 數據`、`设置 → 設置`
 - 只翻译应用拥有的文本，具体后端错误、上游诊断、日志和独立插件内容保留原文；固定错误码在请求层映射，业务分类码优先保留后端公开的具体原因，无原因时使用本地兜底文案
 - 侧边栏语言图标展开就地选项，选择后切换并收起；品牌区固定显示 `Codex Proxy`、`Rust build` 和版本号
@@ -93,7 +95,8 @@ flowchart LR
 | 样式 | `@codex-proxy/ui/styles.css` | 基线、组件样式与完整工具类样式 |
 | Tailwind 合同 | `@codex-proxy/ui/tailwind.css` | 公开 Token 名称，供应用自己的 Tailwind 构建使用 |
 | 状态 | [`stores/modules/theme.ts`](../frontend/src/stores/modules/theme.ts) | 持久化配置、系统明暗偏好、切换动作与动画 |
-| 编辑器状态 | [`useThemeEditor.ts`](../frontend/src/views/theme/composables/useThemeEditor.ts) | 草稿、修改计数、恢复与保存 |
+| 主题编辑器 | `@codex-proxy/ui/theme-editor` | 编辑面板、修改计数、草稿恢复、预览画板与缩放 |
+| 宿主接入 | [`AppearanceSettingsSection.vue`](../frontend/src/views/theme/components/AppearanceSettingsSection.vue) | 读取已保存配置、挂载管理端预览、保存并应用 |
 
 `codex-proxy-ui` 的组件与主题不依赖宿主 Store、路由或 API。应用通过上述公开入口消费；插件页面把 UI、Vue 和 Tailwind CSS 4 样式编译进包内静态资源，不借用宿主运行时模块。
 插件页面的标题与副标题由宿主呈现，内容区只渲染业务；主题变化通过宿主桥同步，接入方式见
@@ -246,7 +249,7 @@ Token 直接覆盖时不会自动重算同组件的其他状态；需要保持�
 | Scrollbar | `--z-scrollbar-thumb-bg / hover-bg` |
 | BrandMark | `--z-brand-mark-bg`、`--z-brand-mark-color` |
 
-管理端侧栏由 UI 库的 `ZSidebar` 提供容器、折叠展示、两级导航与选中状态。应用提供菜单数据、品牌和底部操作插槽，在 `select` 中执行路由或插件导航；移动端遮罩与模态焦点由宿主布局持有
+管理端的 `AppSidebar` 用 `ZAside` 组合品牌、可滚动的 `ZMenu` 和底部操作区。菜单负责选中与子菜单展开状态，应用在 `select` 中执行路由或插件导航。移动端遮罩与模态焦点由宿主布局持有
 
 组件状态由 UI 库的 Component 派生层统一生成，页面不维护混色系数：
 
@@ -364,7 +367,10 @@ UI 构建插件 `CodexProxyUI({ themePrefix: 'z' })` 同时配置变量生成与
 
 ## 主题编辑器
 
-主题编辑器位于一级路由 `/theme`，采用一屏工作台：左侧编辑，右侧预览，顶部保留全局操作。桌面端高度固定为
+管理端 `/theme` 与组件库 Playground 共用 `ZThemeEditor`。组件用 `v-model` 更新草稿，按 `baseline` 计算修改数并支持整份撤销。
+管理端通过插槽接入保存操作、节日效果和仪表盘。Playground 在同一画板内展示示例应用和组件，导出当前草稿对应的 TypeScript 代码。
+
+编辑区宽度达到 760px 时，左侧 370px 面板独立滚动，右侧画板支持拖拽和缩放。管理端桌面高度固定为
 `100dvh - 3rem`，切换编辑层级或预览类型时不改变外框高度。窄屏头部操作允许自然换行；手机端通过预览与编辑按钮
 切换 Token 面板和实时画板，复用相同草稿、预览类型及缩放状态
 
@@ -395,20 +401,20 @@ Alias 算法，避免主题配置逐渐退化成一份无法维护的完整 CSS 
 2. 修改计数按模式、材质、主题色、Seed、组件值和 Token override 分项统计
 3. “撤销草稿”恢复到最近一次已保存配置
 4. 单项恢复采用当前预设的尺寸和当前全局设置派生的组件样式。手动改回相同值时同步清除该项的自定义覆盖
-5. “保存并应用”先规范化草稿，再原子更新 Theme Store
+5. “保存并应用”由 Theme Store 校验并规范化草稿，成功后更新保存基线
 
 Store 在其他入口发生变化时更新保存基线；没有未保存修改才同步替换当前草稿，避免覆盖正在编辑的内容
 
 ### 隔离预览
 
-[`ThemePreviewScope.vue`](../frontend/src/views/theme/components/theme-preview-canvas/ThemePreviewScope.vue) 创建开放 Shadow Root，复制应用
+`ZThemeEditor` 在预览区创建开放 Shadow Root，复制应用
 样式，并把预览内容 Teleport 到影子根中。预览读取草稿模式，选择跟随系统时直接响应系统外观变化。
 画布和操作控件先显示，选中的预览内容异步加载，就绪前画布留空，资源加载完成后同步影子根样式
 
 - **首页画板**通过 `views/dashboard/components/DashboardOverview.vue` 展示固定样本，请求和刷新由真实概览页管理
 - **组件概览**直接使用卡片、表单、提示、进度条、表格和菜单等组件，预览对应的背景、圆角和阴影
-- 画板固定为 `1600 × 1808`，使用 CSS `zoom` 重排，不使用 `transform: scale()` 长期缩放文字
-- 空白区域可拖拽，滚轮以指针为锚点缩放，并提供缩小、100%、放大和适应画板操作
+- 管理端画板为 `1600 × 1808`，Playground 画板为 `1440 × 910`，使用 CSS `zoom` 重排，不使用 `transform: scale()` 长期缩放文字
+- 拖动画板任意位置都可平移，预览内容不接收点击或键盘焦点。滚轮以指针为锚点缩放，并提供缩小、100%、放大和适应画板操作
 - 编辑面板和组件概览统一使用 `ZScrollbar`，滚动条空闲时自动隐藏
 
 ## 样式与命名约定
@@ -452,7 +458,7 @@ utility / arbitrary variant；Vue Transition、跨浏览器 Range、动态富文
 - 表格斑马纹使用 `table-row-stripe-bg`；选中行悬停使用 `table-row-selected-hover-bg`，不被普通 Hover 覆盖
 - 结构化浮层头部使用 `popover-header-bg`，明暗模式分别检查它与表格背景的区分
 - Card 和选项默认不增加装饰性边框；键盘焦点必须保留可见反馈
-- 帮助与说明图标常态、Hover 和 Active 均保持透明背景，按钮使用 `variant="link"`，保留键盘焦点反馈；已有说明浮层时不重复显示原生 `title` 提示
+- 帮助与说明图标常态、Hover 和 Active 均保持透明背景，说明按钮使用 `link`，文字右侧放置说明图标，悬停不显示下划线，保留键盘焦点反馈；已有说明浮层时不重复显示原生 `title` 提示
 - 默认阴影保持中性，柔光阴影从环境底色提取少量色温。`shadowStrength` 只调节投影强弱
 
 ## 扩展指南

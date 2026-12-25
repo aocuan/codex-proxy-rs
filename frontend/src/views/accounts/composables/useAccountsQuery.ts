@@ -34,6 +34,7 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
   })
 
   const query = usePagedQuery({
+    tableId: 'accounts',
     initialPageSize: 20,
     load: async ({ page, pageSize }, requestOptions) => {
       try {
@@ -90,9 +91,7 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     const since = lastVisibleCheck - 10 * 60_000
     const now = Date.now()
     lastVisibleCheck = now
-    // 到达探测时间仍需等待后台确认，沿用可见页面的低频回读
     const shouldRefresh = query.items.value.some(account => account.scheduleDuty
-      || account.quota.modelRateLimits?.some(limit => limit.recoveryProbeRequired && Date.parse(limit.until) <= now)
       || account.quota.windows.some((window) => {
         if (!window.resetAt || (!window.limitReached && (window.usedPercent ?? 0) <= 0))
           return false
@@ -114,6 +113,15 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
   function handleSortChange(nextSort: TableSort | undefined) {
     sort.value = nextSort
     void query.reloadFromStart()
+  }
+
+  function refreshScheduling(accountIds: string[], enabled: boolean) {
+    // 先同步已保存的开关，实际可用状态、筛选和概览由列表回读校准
+    const updated = new Set(accountIds)
+    query.items.value = query.items.value.map(account => updated.has(account.id)
+      ? { ...account, enabled }
+      : account)
+    return query.execute({ background: true })
   }
 
   async function replaceAccount(updated: Account) {
@@ -178,9 +186,6 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
   })
 
   return {
-    page: query.page,
-    pageSize: query.pageSize,
-    totalAccounts: query.total,
     loading: query.loading,
     error: refreshError,
     refreshing,
@@ -198,6 +203,7 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     sort,
     accountSummary,
     accountPagination,
+    refreshScheduling,
     replaceAccount,
     handlePageChange,
     handlePageSizeChange,

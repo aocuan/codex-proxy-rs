@@ -85,7 +85,7 @@ watch([
         {{ title }}
       </h3>
       <span v-if="metadata" class="text-z-xs text-z-text-secondary wrap-anywhere">{{ metadata }}</span>
-      <ZButton class="ml-auto" size="small" variant="text" :disabled="loading" @click="copyText(errorText, { successText: '错误信息已复制' })">
+      <ZButton class="ml-auto" size="small" text :disabled="loading" @click="copyText(errorText, { successText: '错误信息已复制' })">
         <template #icon>
           <Copy class="size-3.5" aria-hidden="true" />
         </template>
@@ -105,7 +105,7 @@ watch([
       <p class="mt-3 mb-0 text-z-sm text-z-warning-text">
         原始报错读取失败：{{ error }}
       </p>
-      <ZButton size="small" variant="text" @click="load">
+      <ZButton size="small" text @click="load">
         <template #icon>
           <RefreshCw class="size-3.5" aria-hidden="true" />
         </template>
@@ -115,7 +115,7 @@ watch([
     <pre v-else-if="detail?.errorDetails" class="mt-3 mb-0 max-h-80 overflow-auto font-mono text-z-xs whitespace-pre-wrap wrap-anywhere">{{ detail.errorDetails }}</pre>
     <div v-else-if="requestId" class="mt-3 flex flex-wrap items-center gap-2 text-z-xs text-z-text-secondary">
       <span>未找到原始报错，可能尚未写入、未记录或已清理</span>
-      <ZButton size="small" variant="text" @click="load">
+      <ZButton size="small" text @click="load">
         <template #icon>
           <RefreshCw class="size-3.5" aria-hidden="true" />
         </template>

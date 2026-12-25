@@ -282,6 +282,7 @@ impl ProviderAdmin for XaiAdminProvider {
     ) -> Result<gateway_core::account::OpaqueProviderData, ProviderAdminError> {
         crate::profile::selection::object(&serde_json::json!({
             "defaults": crate::profile::selection::GrokClientProfileSelection::default(),
+            "passthroughConfiguration": {"mode":"passthrough"},
         }))
         .map_err(|_| ProviderAdminError::new(ProviderAdminErrorKind::Invalid))
     }
@@ -290,7 +291,7 @@ impl ProviderAdmin for XaiAdminProvider {
         &self,
         configuration: &gateway_core::account::OpaqueProviderData,
     ) -> Result<gateway_core::account::OpaqueProviderData, ProviderAdminError> {
-        crate::profile::selection::GrokClientProfileSelection::parse(configuration)
+        crate::profile::selection::RequestProfileSelection::parse(configuration)
             .and_then(|selection| {
                 selection.preview(&self.wire_profile, &self.cli_release.snapshot())
             })
@@ -301,8 +302,12 @@ impl ProviderAdmin for XaiAdminProvider {
         &self,
         configuration: &gateway_core::account::OpaqueProviderData,
     ) -> Option<DashboardWireProfile> {
-        use crate::profile::selection::{GrokClientProfileSelection, VersionMode};
-        let selection = GrokClientProfileSelection::parse(configuration).ok()?;
+        use crate::profile::selection::{RequestProfileSelection, VersionMode};
+        let RequestProfileSelection::Grok(selection) =
+            RequestProfileSelection::parse(configuration).ok()?
+        else {
+            return Some(DashboardWireProfile::passthrough("xai"));
+        };
         let profile = selection.resolve(&self.wire_profile).ok()?;
         let mut view = self.dashboard_wire_profile()?;
         view.user_agent = profile.user_agent();
@@ -346,6 +351,15 @@ impl ProviderAdmin for XaiAdminProvider {
     fn pricing_catalog(&self) -> gateway_admin::model::pricing::ProviderPricingCatalog {
         crate::billing::pricing_catalog()
     }
+
+    fn quota_plan_fields(&self) -> Option<gateway_admin::ports::provider::QuotaPlanFields> {
+        Some(gateway_admin::ports::provider::QuotaPlanFields {
+            authentication: crate::credential::XAI_AUTHENTICATION_KIND_OAUTH,
+            plan: &["subscriptionTier"],
+            display: None,
+        })
+    }
+
     fn provider_kind(&self) -> &ProviderKind {
         &self.provider_kind
     }

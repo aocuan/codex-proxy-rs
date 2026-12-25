@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { SystemRestartPlan, SystemUpdateChannel } from '@/api'
 
-import { ZButton, ZConfirmDialog, ZDialog, ZMarkdown, ZPopover, ZScrollbar, ZSegmented, ZSkeleton } from '@codex-proxy/ui'
+import { ZButton, ZConfirmDialog, ZDialog, ZLink, ZMarkdown, ZPopover, ZScrollbar, ZSegmented, ZSkeleton } from '@codex-proxy/ui'
 import {
   ArrowUpCircle,
   Circle,
@@ -22,6 +22,7 @@ import { useRequestState } from '@/composables/useRequestState'
 import { normalizeSystemVersion, useSystemUpdate } from '@/layout/composables/useSystemUpdate'
 import { systemUpdateChannelLabels } from '@/layout/constants/system-update-channels'
 import { notification as ZNotification } from '@/plugins/notification'
+import { dialogBusyProps } from '@/utils/dialog'
 import { formatVersionLabel } from '@/utils/format'
 import { errorMessage } from '@/utils/operation'
 import {
@@ -253,7 +254,7 @@ watch(
     :description="t('systemUpdate.description')"
     type="success"
     width="48rem"
-    :show-close="!restarting" :close-on-click-modal="!restarting" :close-on-press-escape="!restarting"
+    v-bind="dialogBusyProps(restarting)"
   >
     <template #icon>
       <ArrowUpCircle class="size-4.5 text-z-success" />
@@ -293,17 +294,19 @@ watch(
               <p class="m-0 truncate text-z-xs leading-none font-heavy text-z-text-quaternary">
                 {{ item.label }}
               </p>
-              <a
+              <ZLink
                 v-if="item.releaseUrl"
+                type="primary"
+                underline="never"
                 :href="item.releaseUrl"
                 target="_blank"
                 rel="noreferrer"
                 :class="{ invisible: checking || changingChannel }"
-                class="inline-flex shrink-0 items-center gap-1 text-z-xs leading-none font-bold text-z-link transition-colors hover:text-z-link-hover"
+                class="shrink-0 text-z-xs leading-none font-bold!"
               >
                 {{ t('systemUpdate.releasePage') }}
                 <ExternalLink class="size-3" />
-              </a>
+              </ZLink>
             </div>
             <p
               class="mt-2 mb-0 h-[1em] truncate font-mono text-z leading-none font-bold text-z-text"
@@ -348,7 +351,7 @@ watch(
         </div>
         <ZPopover v-if="lastFailedOperation" placement="bottom-start" class="justify-self-start">
           <template #reference>
-            <ZButton variant="text" size="small">
+            <ZButton text size="small">
               <template #icon>
                 <History class="size-3.5" />
               </template>
@@ -360,7 +363,7 @@ watch(
               <span v-if="lastFailedOperation.targetVersion" :title="lastFailedOperation.targetVersion">{{ t('systemUpdate.targetVersion', { version: formatVersionLabel(lastFailedOperation.targetVersion) }) }}</span>
               <span v-if="lastFailedOperation.finishedAt">{{ lastFailedOperation.finishedAtDisplay }}</span>
             </div>
-            <p class="m-0 wrap-anywhere text-z-text-secondary">
+            <p class="wrap-anywhere text-z-text-secondary">
               {{ lastFailedOperation.error || lastFailedOperation.message || t('common.errors.operation') }}
             </p>
           </div>
@@ -460,22 +463,22 @@ watch(
         />
         <ZPopover placement="top-start">
           <template #reference>
-            <ZButton variant="link" size="small" square :aria-label="t('systemUpdate.channels.help')">
+            <ZButton link size="small" square :aria-label="t('systemUpdate.channels.help')">
               <CircleHelp class="size-4" />
             </ZButton>
           </template>
           <div class="grid w-72 gap-2 p-3 text-z-sm text-z-text-secondary">
-            <p v-for="channel in availableChannels" :key="channel" class="m-0">
+            <p v-for="channel in availableChannels" :key="channel">
               <strong class="font-heavy text-z-text">{{ channelLabels[channel].label }}</strong>
               · {{ channelLabels[channel].description }}
             </p>
-            <p class="m-0 text-z-text-quaternary">
+            <p class="text-z-text-quaternary">
               {{ t('systemUpdate.channels.description') }}
             </p>
           </div>
         </ZPopover>
       </div>
-      <ZPopover :disabled="version?.restartSupported !== false" placement="top" trigger="hover-click">
+      <ZPopover :disabled="version?.restartSupported !== false" placement="top" :trigger="['hover', 'click']">
         <template #reference>
           <span class="inline-flex" :tabindex="version?.restartSupported === false ? 0 : undefined">
             <ZButton
@@ -492,7 +495,7 @@ watch(
             </ZButton>
           </span>
         </template>
-        <p class="m-0 max-w-64 px-3 py-2 text-z-sm text-z-text-secondary">
+        <p class="max-w-64 px-3 py-2 text-z-sm text-z-text-secondary">
           {{ t('systemUpdate.restart.unsupported') }}
         </p>
       </ZPopover>

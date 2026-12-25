@@ -1,6 +1,6 @@
-import type { ProtectionDraft } from '../components/error-protection/policy'
+import type { ProtectionDraft, SessionProtectionDraft } from '../components/error-protection/policy'
 import type { rotationOptions } from '../constants'
-import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, PromptRewriteRule, ProviderRequestProfiles, QuotaResetConfig, SmartSchedulingConfig } from '@/api'
+import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, OverloadWaitAction, PromptRewriteRule, ProviderRequestProfiles, QuotaResetConfig, SmartSchedulingConfig } from '@/api'
 import { cloneDeep, isEqual } from 'es-toolkit'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { detectRequestLocation, getSettings, updateSettings } from '@/api'
@@ -14,6 +14,7 @@ import { normalizeRequestLocation } from '@/utils/location'
 import { errorMessage } from '@/utils/operation'
 import { trimProtectionText } from '../components/error-protection/policy'
 
+export type ResetCreditMode = 'expiry' | 'weekly' | 'combined'
 type RotationStrategy = (typeof rotationOptions.value)[number]['value']
 
 const MIB = 1024 * 1024
@@ -60,7 +61,9 @@ export function useSettingsForm() {
     maxConcurrentPerAccount: null as number | null,
     openaiGuardianReservedConcurrency: null as number | null,
     accountAffinity: '' as AccountAffinity | '',
+    migrateSessionOnAccountLoss: true,
     maxAccountRotations: null as number | null,
+    maxSameAccountRetries: null as number | null,
     sessionAffinityTtlHours: null as number | null,
     maxWaitingPerKey: null as number | null,
     maxWaitingPerAccount: null as number | null,
@@ -68,9 +71,12 @@ export function useSettingsForm() {
     accountQueueTimeoutSeconds: null as number | null,
     switchAccountOnQueueFailure: false,
     maxRetryAfterSeconds: null as number | null,
+    overloadWaitAction: 'switch_account' as OverloadWaitAction,
+    overloadRetryDelaysSeconds: [] as string[],
     responsesMaxDecompressedBodyMiB: null as number | null,
 
     rotationStrategy: '' as RotationStrategy | '',
+    requireCodexClient: false,
     minCodexDesktopVersion: '',
     minCodexCliVersion: '',
     usageRetentionDays: 31 as number | null,
@@ -87,10 +93,18 @@ export function useSettingsForm() {
       probeEnabled: true,
       probeModel: '',
     } as ProtectionDraft,
+    sessionErrorProtection: {
+      enabled: false,
+      rules: [],
+      threshold: 3,
+      windowSeconds: 600,
+      durationSeconds: 3600,
+      message: 'This session is frozen. Try again in {remaining_seconds} seconds',
+    } as SessionProtectionDraft,
     accountWarmupEnabled: false,
     accountWarmupCron: [] as string[],
     accountWarmupModel: '',
-    resetCreditOnLowWeeklyQuota: false,
+    resetCreditMode: 'expiry' as ResetCreditMode,
     resetCreditLeadMinutes: 10 as number | null,
     resetCreditMaxWeeklyRemainingPercent: null as number | null,
   })
@@ -111,7 +125,7 @@ export function useSettingsForm() {
     mappings.value = initial.mappings
   }
 
-  function numericModel(key: 'resetCreditMaxWeeklyRemainingPercent' | 'resetCreditLeadMinutes' | 'refreshMarginSeconds' | 'refreshConcurrency' | 'maxConcurrentPerAccount' | 'openaiGuardianReservedConcurrency' | 'maxAccountRotations' | 'sessionAffinityTtlHours' | 'maxWaitingPerKey' | 'maxWaitingPerAccount' | 'keyQueueTimeoutSeconds' | 'accountQueueTimeoutSeconds' | 'maxRetryAfterSeconds' | 'responsesMaxDecompressedBodyMiB' | 'usageRetentionDays') {
+  function numericModel(key: 'resetCreditMaxWeeklyRemainingPercent' | 'resetCreditLeadMinutes' | 'refreshMarginSeconds' | 'refreshConcurrency' | 'maxConcurrentPerAccount' | 'openaiGuardianReservedConcurrency' | 'maxAccountRotations' | 'maxSameAccountRetries' | 'sessionAffinityTtlHours' | 'maxWaitingPerKey' | 'maxWaitingPerAccount' | 'keyQueueTimeoutSeconds' | 'accountQueueTimeoutSeconds' | 'maxRetryAfterSeconds' | 'responsesMaxDecompressedBodyMiB' | 'usageRetentionDays') {
     return computed({
       get: () => (form[key] === null
         ? ''
@@ -134,6 +148,7 @@ export function useSettingsForm() {
   const maxConcurrentPerAccountValue = numericModel('maxConcurrentPerAccount')
   const openaiGuardianReservedConcurrencyValue = numericModel('openaiGuardianReservedConcurrency')
   const maxAccountRotationsValue = numericModel('maxAccountRotations')
+  const maxSameAccountRetriesValue = numericModel('maxSameAccountRetries')
   const sessionAffinityTtlHoursValue = numericModel('sessionAffinityTtlHours')
   const maxWaitingPerKeyValue = numericModel('maxWaitingPerKey')
   const maxWaitingPerAccountValue = numericModel('maxWaitingPerAccount')
@@ -162,7 +177,9 @@ export function useSettingsForm() {
     form.maxConcurrentPerAccount = data.maxConcurrentPerAccount
     form.openaiGuardianReservedConcurrency = data.openaiGuardianReservedConcurrency
     form.accountAffinity = data.accountAffinity
+    form.migrateSessionOnAccountLoss = data.migrateSessionOnAccountLoss
     form.maxAccountRotations = data.maxAccountRotations
+    form.maxSameAccountRetries = data.maxSameAccountRetries
     form.sessionAffinityTtlHours = data.sessionAffinityTtlHours
     form.maxWaitingPerKey = data.maxWaitingPerKey
     form.maxWaitingPerAccount = data.maxWaitingPerAccount
@@ -170,6 +187,8 @@ export function useSettingsForm() {
     form.accountQueueTimeoutSeconds = data.accountQueueTimeoutSeconds
     form.switchAccountOnQueueFailure = data.switchAccountOnQueueFailure
     form.maxRetryAfterSeconds = data.maxRetryAfterSeconds
+    form.overloadWaitAction = data.overloadWaitAction
+    form.overloadRetryDelaysSeconds = data.overloadRetryDelaysSeconds.map(String)
     form.responsesMaxDecompressedBodyMiB = data.responsesMaxDecompressedBodyBytes / MIB
 
     form.smartScheduling = { ...data.smartScheduling }
@@ -177,6 +196,7 @@ export function useSettingsForm() {
     quotaResetWindowWeightsDefaults.value = { ...data.quotaResetWindowWeightsDefaults }
     smartSchedulingDefaults.value = { ...data.smartSchedulingDefaults }
     form.rotationStrategy = data.rotationStrategy
+    form.requireCodexClient = data.requireCodexClient
     form.minCodexDesktopVersion = data.minCodexDesktopVersion ?? ''
     form.providerRequestProfiles = cloneDeep(data.providerRequestProfiles)
     form.minCodexCliVersion = data.minCodexCliVersion ?? ''
@@ -184,6 +204,7 @@ export function useSettingsForm() {
     form.opsEventRetentionDays = data.opsEventRetentionDays
     form.auditRetentionDays = data.auditRetentionDays
     form.promptRewriteRules = cloneDeep(data.promptRewriteRules ?? [])
+    form.sessionErrorProtection = cloneDeep(data.sessionErrorProtection)
     form.accountErrorProtection = {
       ...cloneDeep(data.accountErrorProtection),
       probeModel: data.accountErrorProtection.probeModel ?? '',
@@ -193,7 +214,9 @@ export function useSettingsForm() {
       ? data.accountWarmupCron.split(';')
       : []
     form.accountWarmupModel = data.accountWarmupModel ?? ''
-    form.resetCreditOnLowWeeklyQuota = data.resetCreditOnLowWeeklyQuota
+    form.resetCreditMode = data.resetCreditAlsoOnExpiry
+      ? 'combined'
+      : data.resetCreditOnLowWeeklyQuota ? 'weekly' : 'expiry'
     form.resetCreditLeadMinutes = data.resetCreditLeadMinutes
     form.resetCreditMaxWeeklyRemainingPercent = data.resetCreditMaxWeeklyRemainingPercent
     mappings.value = Object.entries(data.modelMappings).map(([requestedModel, upstreamModel]) => ({
@@ -275,7 +298,7 @@ export function useSettingsForm() {
     const savedSettings = saved.value
     if (saving.value || loading.value || detectingLocation.value || !savedSettings)
       return
-    const { refreshMarginSeconds, refreshConcurrency, maxConcurrentPerAccount, openaiGuardianReservedConcurrency, accountAffinity, maxAccountRotations, sessionAffinityTtlHours, rotationStrategy, maxWaitingPerKey, maxWaitingPerAccount, keyQueueTimeoutSeconds, accountQueueTimeoutSeconds, maxRetryAfterSeconds, responsesMaxDecompressedBodyMiB } = form
+    const { refreshMarginSeconds, refreshConcurrency, maxConcurrentPerAccount, openaiGuardianReservedConcurrency, accountAffinity, maxAccountRotations, maxSameAccountRetries, sessionAffinityTtlHours, rotationStrategy, maxWaitingPerKey, maxWaitingPerAccount, keyQueueTimeoutSeconds, accountQueueTimeoutSeconds, maxRetryAfterSeconds, responsesMaxDecompressedBodyMiB } = form
     const { resetCreditMaxWeeklyRemainingPercent, resetCreditLeadMinutes, usageRetentionDays } = form
     // 关闭时保留已保存的自定义值，未完成的草稿不阻止停止覆盖。
     const requestLocation = form.requestLocationEnabled
@@ -324,7 +347,9 @@ export function useSettingsForm() {
         maxConcurrentPerAccount: maxConcurrentPerAccount!,
         openaiGuardianReservedConcurrency: openaiGuardianReservedConcurrency!,
         accountAffinity: accountAffinity as AccountAffinity,
+        migrateSessionOnAccountLoss: form.migrateSessionOnAccountLoss,
         maxAccountRotations: maxAccountRotations!,
+        maxSameAccountRetries: maxSameAccountRetries!,
         sessionAffinityTtlHours: sessionAffinityTtlHours!,
         maxWaitingPerKey: maxWaitingPerKey!,
         maxWaitingPerAccount: maxWaitingPerAccount!,
@@ -332,16 +357,26 @@ export function useSettingsForm() {
         accountQueueTimeoutSeconds: accountQueueTimeoutSeconds!,
         switchAccountOnQueueFailure: form.switchAccountOnQueueFailure,
         maxRetryAfterSeconds: maxRetryAfterSeconds!,
+        overloadWaitAction: form.overloadWaitAction,
+        overloadRetryDelaysSeconds: form.overloadRetryDelaysSeconds.map(Number),
         responsesMaxDecompressedBodyBytes: responsesMaxDecompressedBodyMiB! * MIB,
         rotationStrategy: rotationStrategy as RotationStrategy,
         smartScheduling: { ...smartScheduling },
         quotaResetWindowWeights: { ...quotaResetWindowWeights },
+        requireCodexClient: form.requireCodexClient,
         minCodexDesktopVersion: form.minCodexDesktopVersion.trim() || null,
         minCodexCliVersion: form.minCodexCliVersion.trim() || null,
         usageRetentionDays: usageRetentionDays!,
         opsEventRetentionDays: form.opsEventRetentionDays,
         auditRetentionDays: form.auditRetentionDays,
         promptRewriteRules: form.promptRewriteRules,
+        sessionErrorProtection: {
+          ...cloneDeep(form.sessionErrorProtection),
+          threshold: form.sessionErrorProtection.threshold!,
+          windowSeconds: form.sessionErrorProtection.windowSeconds!,
+          durationSeconds: form.sessionErrorProtection.durationSeconds!,
+          message: trimProtectionText(form.sessionErrorProtection.message),
+        },
         accountErrorProtection: {
           ...cloneDeep(form.accountErrorProtection),
           threshold: form.accountErrorProtection.threshold!,
@@ -352,8 +387,11 @@ export function useSettingsForm() {
         accountWarmupEnabled: form.accountWarmupEnabled,
         accountWarmupCron: form.accountWarmupCron.join(';'),
         accountWarmupModel: form.accountWarmupModel.trim() || null,
-        resetCreditOnLowWeeklyQuota: form.resetCreditOnLowWeeklyQuota,
-        resetCreditLeadMinutes: (form.resetCreditOnLowWeeklyQuota ? savedSettings.form.resetCreditLeadMinutes : resetCreditLeadMinutes)!,
+        resetCreditOnLowWeeklyQuota: form.resetCreditMode !== 'expiry',
+        resetCreditAlsoOnExpiry: form.resetCreditMode === 'combined',
+        resetCreditLeadMinutes: (form.resetCreditMode === 'weekly'
+          ? savedSettings.form.resetCreditLeadMinutes
+          : resetCreditLeadMinutes)!,
         resetCreditMaxWeeklyRemainingPercent,
       })
       applySettings(result)
@@ -391,6 +429,7 @@ export function useSettingsForm() {
     maxConcurrentPerAccountValue,
     openaiGuardianReservedConcurrencyValue,
     maxAccountRotationsValue,
+    maxSameAccountRetriesValue,
     sessionAffinityTtlHoursValue,
     maxWaitingPerKeyValue,
     maxWaitingPerAccountValue,

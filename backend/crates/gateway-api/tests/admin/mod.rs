@@ -1295,7 +1295,7 @@ impl AccountStore for UnusedStore {
     async fn list_accounts(
         &self,
         query: AccountListQuery,
-        _: AccountRuntimeSnapshot,
+        _: gateway_admin::ports::store::AccountListContext<'_>,
     ) -> AdminStoreResult<AccountPage> {
         if let Some(account) = self.account.lock().expect("account").as_ref() {
             let status = account.projection.status;
@@ -1817,6 +1817,23 @@ impl UnusedProvider {
 
 #[async_trait]
 impl ProviderAdmin for UnusedProvider {
+    fn compare_replay(
+        &self,
+        before: &gateway_admin::model::observability::ReplayAttempt,
+        first: &gateway_admin::model::observability::ReplayAttempt,
+    ) -> gateway_admin::model::observability::ReplayComparison {
+        use gateway_admin::model::observability::{ReplayComparison, ReplayHistory};
+        assert_eq!(before.provider_kind, self.kind);
+        assert_eq!(first.provider_kind, self.kind);
+        ReplayComparison {
+            cache_key_equal: Some(
+                before.unique_event("test.evidence").unwrap()
+                    == first.unique_event("test.evidence").unwrap(),
+            ),
+            history: Some(ReplayHistory::ToolResult),
+        }
+    }
+
     fn plan_type_display(&self, plan_type: &str) -> Option<String> {
         if self.kind.as_str() == "antigravity" {
             return None;
@@ -2100,26 +2117,33 @@ fn test_runtime_settings() -> RuntimeSettings {
             key_queue_timeout_seconds: 30,
             account_queue_timeout_seconds: 30,
             switch_account_on_queue_failure: false,
+            max_same_account_retries: 3,
             max_retry_after_seconds: 240,
+            overload_wait_action: gateway_core::settings::OverloadWaitAction::SwitchAccount,
+            overload_retry_delays_seconds: vec![30, 60, 120],
             openai_guardian_reserved_concurrency: 0,
-            account_affinity: gateway_core::account::AccountAffinity::Relaxed,
+            account_affinity: gateway_core::account::AccountAffinity::Strict,
+            migrate_session_on_account_loss: true,
             max_account_rotations: 3,
             session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),
             quota_reset_window_weights: gateway_core::account::QuotaResetConfig::default(),
+            require_codex_client: false,
             min_codex_desktop_version: None,
             min_codex_cli_version: None,
             usage_retention_days: 31,
             ops_event_retention_days: 30,
             audit_retention_days: 90,
             prompt_rewrite_rules: Vec::new(),
+            session_error_protection: Default::default(),
             account_error_protection: Default::default(),
             account_warmup_enabled: false,
             account_warmup_cron: "0 8 * * *".to_owned(),
             account_warmup_model: None,
             reset_credit_lead_minutes: 10,
             reset_credit_on_low_weekly_quota: false,
+            reset_credit_also_on_expiry: false,
             reset_credit_max_weekly_remaining_percent: None,
         },
     }

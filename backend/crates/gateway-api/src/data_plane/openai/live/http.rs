@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::{BytesMut, buf::BufMut};
-use gateway_core::engine::execution::StartedExecution;
+use gateway_core::engine::execution::{ClientTransport, StartedExecution};
 use gateway_core::event::ProviderEvent;
 use gateway_core::live::LiveHangupRequest;
 use gateway_core::operation::Operation;
@@ -25,9 +25,10 @@ use super::{
 use crate::{
     ApiState,
     data_plane::{
-        auth::{ClientKeyHeaders, authenticate_client, client_access_error_response},
+        auth::client_access_error_response,
         error::{engine_error_response, gateway_error_response},
         middleware::PendingExecution,
+        openai::authenticate_openai_client,
         with_model_request_id,
     },
 };
@@ -40,7 +41,7 @@ pub(crate) async fn live_call(
     request: Request,
 ) -> Response {
     let service = state.data_plane();
-    let client = match authenticate_client(service, &headers, ClientKeyHeaders::Bearer).await {
+    let client = match authenticate_openai_client(service, &headers).await {
         Ok(client) => client,
         Err(error) => return client_access_error_response(error),
     };
@@ -81,7 +82,7 @@ pub(crate) async fn live_call(
         Ok(operation) => operation,
         Err(response) => return *response,
     };
-    let (client_ip, user_agent) = request_client_context(
+    let origin = request_client_context(
         &headers,
         connect_info.map(|Extension(ConnectInfo(address))| address),
     );
@@ -95,9 +96,9 @@ pub(crate) async fn live_call(
             prepared,
             Operation::ProviderHttp(operation),
             Some(upstream_model_id),
-            client_ip,
-            user_agent,
+            origin,
             uri.path().to_owned(),
+            ClientTransport::HttpJson,
         )
         .await
     {
@@ -114,7 +115,7 @@ pub(crate) async fn hangup(
     body: Bytes,
 ) -> Response {
     let service = state.data_plane();
-    let client = match authenticate_client(service, &headers, ClientKeyHeaders::Bearer).await {
+    let client = match authenticate_openai_client(service, &headers).await {
         Ok(client) => client,
         Err(error) => return client_access_error_response(error),
     };

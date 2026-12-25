@@ -9,7 +9,6 @@ export {
   startAccountOAuth,
   stopAccountImportTask,
 } from './credentials'
-
 export type {
   AccountImportParam,
   AccountImportResponse,
@@ -22,12 +21,17 @@ export type {
   ImportItemStatus,
 } from './credentials'
 
+export { getAccountDevices, signOutAccountDevices } from './devices'
+
+export type { AccountDevice, AccountDevices, DeviceSignOut, DeviceSignOutResult } from './devices'
+
 export {
   batchUpdateAccounts,
   deleteAccounts,
   getAccountConcurrency,
   getAccountDetail,
   getAccounts,
+  MAX_ACCOUNT_BATCH_UPDATE,
   recoverAccount,
   updateAccount,
 } from './management'
@@ -110,6 +114,7 @@ export type {
   AccountModelAccess,
   AccountModelUsage,
   AccountProtectionRule,
+  AccountProxySummary,
   AccountQuota,
   AccountQuotaBucketSettings,
   AccountQuotaCredits,

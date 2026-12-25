@@ -7,11 +7,13 @@ use axum::{
 use gateway_core::engine::{
     authentication::ClientAuthenticationRequest, execution::AuthenticatedClient,
 };
-use gateway_core::policy::{ClientVersionRejection, CodexClientKind, CodexClientVersion};
+use gateway_core::error::{GatewayError, GatewayErrorKind};
+use gateway_core::policy::{CodexClientKind, CodexClientVersion};
+use gateway_core::routing::{ProviderKind, RuntimeSnapshot};
 
 use super::{
     error::{
-        client_version_rejection_response, missing_client_api_key_response,
+        client_version_rejection_error, gateway_error_response, missing_client_api_key_response,
         runtime_unavailable_response,
     },
     service::DataPlaneService,
@@ -32,22 +34,16 @@ pub enum ClientApiKeyAuthError {
     RuntimeUnavailable,
 }
 
-/// Client API Key 或最低版本准入失败
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Client API Key 鉴权或客户端准入失败
+#[derive(Debug, Clone)]
 pub enum ClientAccessError {
     Authentication(ClientApiKeyAuthError),
-    Version(ClientVersionRejection),
+    Rejected(GatewayError),
 }
 
 impl From<ClientApiKeyAuthError> for ClientAccessError {
     fn from(error: ClientApiKeyAuthError) -> Self {
         Self::Authentication(error)
-    }
-}
-
-impl From<ClientVersionRejection> for ClientAccessError {
-    fn from(error: ClientVersionRejection) -> Self {
-        Self::Version(error)
     }
 }
 
@@ -84,6 +80,7 @@ impl ClientApiKeyAuthError {
     }
 }
 
+/// 模型入口可跨平台，未确定上游时只记录 OpenAI 的准入限制
 pub(crate) async fn authenticate_client(
     service: &DataPlaneService,
     headers: &HeaderMap,
@@ -91,13 +88,69 @@ pub(crate) async fn authenticate_client(
 ) -> Result<AuthenticatedClient, ClientAccessError> {
     let request = client_authentication_request(headers, accepted)?;
     let client = service.authenticate(request).await?;
-    if let Some(identified) = identify_codex_client(headers) {
-        client
-            .snapshot()
-            .min_codex_client_versions()
-            .enforce(identified.kind(), identified.version())?;
+    let denial =
+        provider_denial(client.snapshot(), headers).map_err(ClientAccessError::Rejected)?;
+    if let Some((provider, error)) = &denial {
+        let providers = client.policy().account_scope().provider_kinds();
+        // GenAI 只按原生协议能力选路，不能仅因 Key 绑定了 OpenAI 就在入口拦截
+        if !matches!(accepted, ClientKeyHeaders::GenAi)
+            && providers.len() == 1
+            && providers.contains(provider)
+        {
+            return Err(ClientAccessError::Rejected(error.clone()));
+        }
+    }
+    Ok(client.with_provider_denial(denial))
+}
+
+pub(super) fn provider_denial(
+    snapshot: &RuntimeSnapshot,
+    headers: &HeaderMap,
+) -> Result<Option<(ProviderKind, GatewayError)>, GatewayError> {
+    openai_client_rejection(snapshot, headers)
+        .map(|error| Ok((super::openai::provider_kind()?, error)))
+        .transpose()
+}
+
+/// 固定平台的端点在解析正文、升级连接或访问原生服务前完成校验
+pub(crate) async fn authenticate_provider_client(
+    service: &DataPlaneService,
+    headers: &HeaderMap,
+    provider: &str,
+) -> Result<AuthenticatedClient, ClientAccessError> {
+    let request = client_authentication_request(headers, ClientKeyHeaders::Bearer)?;
+    let client = service.authenticate(request).await?;
+    if provider == super::openai::PROVIDER
+        && let Some(error) = openai_client_rejection(client.snapshot(), headers)
+    {
+        return Err(ClientAccessError::Rejected(error));
     }
     Ok(client)
+}
+
+fn openai_client_rejection(
+    snapshot: &RuntimeSnapshot,
+    headers: &HeaderMap,
+) -> Option<GatewayError> {
+    let versions = snapshot.min_codex_client_versions();
+    let required = snapshot.settings().require_codex_client();
+    if !required && versions.desktop().is_none() && versions.cli().is_none() {
+        return None;
+    }
+    match identify_codex_client(headers) {
+        Some(identified) => versions
+            .enforce(identified.kind(), identified.version())
+            .err()
+            .map(client_version_rejection_error),
+        None if required => Some(
+            GatewayError::new(
+                GatewayErrorKind::PolicyDenied,
+                "OpenAI requests require a recognized Codex client.",
+            )
+            .with_client_access_error("permission_error", "codex_client_required"),
+        ),
+        None => None,
+    }
 }
 
 /// 复用数据面入口认证计划，但不记录 Key 使用事实或执行推理准入
@@ -130,8 +183,8 @@ fn client_authentication_request(
     } else {
         let header = match accepted {
             ClientKeyHeaders::Bearer => None,
-            ClientKeyHeaders::Anthropic => Some("x-api-key"),
-            ClientKeyHeaders::GenAi => Some("x-goog-api-key"),
+            ClientKeyHeaders::Anthropic => Some(gateway_protocol::anthropic::API_KEY_HEADER),
+            ClientKeyHeaders::GenAi => Some(gateway_protocol::genai::API_KEY_HEADER),
         };
         let key = header
             .and_then(|name| headers.get(name))
@@ -154,37 +207,24 @@ fn client_authentication_request(
 }
 
 pub(crate) fn client_access_error_response(error: ClientAccessError) -> Response {
-    let code = match &error {
-        ClientAccessError::Authentication(error) => error.reason(),
-        ClientAccessError::Version(error) if error.current().is_some() => "client_version_too_old",
-        ClientAccessError::Version(_) => "client_version_unavailable",
-    };
-    let mut response = match error {
+    match error {
         ClientAccessError::Authentication(error) => {
             log_client_api_key_auth_failure(error);
-            if error == ClientApiKeyAuthError::RuntimeUnavailable {
+            let mut response = if error == ClientApiKeyAuthError::RuntimeUnavailable {
                 runtime_unavailable_response().into_response()
             } else {
                 missing_client_api_key_response().into_response()
-            }
+            };
+            response
+                .extensions_mut()
+                .insert(crate::client_error::AccessRejection(error.reason()));
+            response
         }
-        ClientAccessError::Version(error) => {
-            tracing::info!(
-                client = error.kind().as_str(),
-                current_version = error.current().map(ToString::to_string),
-                min_version = %error.min(),
-                "Codex client version requirement rejected request"
-            );
-            client_version_rejection_response(&error).into_response()
-        }
-    };
-    response
-        .extensions_mut()
-        .insert(crate::client_error::AccessRejection(code));
-    response
+        ClientAccessError::Rejected(error) => gateway_error_response(&error),
+    }
 }
 
-/// 识别 Desktop 应用或 CLI/Core；未知客户端及未提供应用版本的手机远程客户端返回 `None`
+/// 识别 Desktop、CLI/Core 和手机远控，仅未知客户端返回 `None`
 #[must_use]
 pub fn identify_codex_client(headers: &HeaderMap) -> Option<IdentifiedCodexClient> {
     const MAXIMUM_HEADER_LENGTH: usize = 4096;
@@ -204,14 +244,29 @@ pub fn identify_codex_client(headers: &HeaderMap) -> Option<IdentifiedCodexClien
 
     let ascii_header = |name: &'static str| headers.get(name).and_then(|value| value.to_str().ok());
     let raw_user_agent = ascii_header("user-agent");
-    // HeaderValue::to_str 只接受 ASCII，可以按字节截取搜索范围
-    let user_agent = raw_user_agent.map(|ua| &ua[..ua.len().min(MAXIMUM_HEADER_LENGTH)]);
-    let is_desktop = ascii_header("originator")
-        .is_some_and(|value| value.eq_ignore_ascii_case("Codex Desktop"))
-        || user_agent.is_some_and(|value| contains_ascii_case_insensitive(value, "Codex Desktop"));
-    if is_desktop {
+    // 截断时舍弃不完整的产品名或版本，避免把前缀当成完整标识
+    let user_agent = raw_user_agent.map(|ua| {
+        let Some((prefix, tail)) = ua.split_at_checked(MAXIMUM_HEADER_LENGTH) else {
+            return ua;
+        };
+        if tail.is_empty() || tail.starts_with(product_separator) || tail.starts_with('/') {
+            prefix
+        } else {
+            prefix.trim_end_matches(|ch| ch != '/' && !product_separator(ch))
+        }
+    });
+    let mut desktop_products = user_agent
+        .into_iter()
+        .flat_map(desktop_product_suffixes)
+        .peekable();
+    if ascii_header("originator").is_some_and(|value| value.eq_ignore_ascii_case("Codex Desktop"))
+        || desktop_products.peek().is_some()
+    {
         let version_header = headers.get("version");
-        let user_agent_version = user_agent.and_then(desktop_version_from_user_agent);
+        // 空候选也代表已提供应用版本，不能被手机远控的缺失版本规则放行
+        let user_agent_version = desktop_products
+            .find_map(|suffix| suffix.strip_prefix(';'))
+            .and_then(|value| value.trim_start().split([')', ' ', ';', ',']).next());
         if user_agent_version.is_none()
             && let Some(ua) = raw_user_agent.filter(|ua| ua.len() <= MAXIMUM_HEADER_LENGTH)
             && let Some(client) = user_agent_client_name(ua)
@@ -227,7 +282,10 @@ pub fn identify_codex_client(headers: &HeaderMap) -> Option<IdentifiedCodexClien
                 });
             }
             if version_header.is_none() && is_chatgpt_remote_client(client) {
-                return None;
+                return Some(IdentifiedCodexClient {
+                    kind: CodexClientKind::ChatGptRemote,
+                    version: None,
+                });
             }
         }
         let version = match version_header.and_then(|value| value.to_str().ok()) {
@@ -241,9 +299,7 @@ pub fn identify_codex_client(headers: &HeaderMap) -> Option<IdentifiedCodexClien
     }
 
     let user_agent = user_agent?;
-    for product in user_agent.split(|character: char| {
-        character.is_ascii_whitespace() || matches!(character, '(' | ')' | ';' | ',' | '[' | ']')
-    }) {
+    for product in user_agent.split(product_separator) {
         let (name, version) = product
             .split_once('/')
             .map_or((product, None), |(name, version)| (name, Some(version)));
@@ -260,14 +316,27 @@ pub fn identify_codex_client(headers: &HeaderMap) -> Option<IdentifiedCodexClien
     None
 }
 
-fn desktop_version_from_user_agent(user_agent: &str) -> Option<&str> {
-    let marker = "Codex Desktop;";
-    let start = find_ascii_case_insensitive(user_agent, marker)? + marker.len();
-    // 空候选也代表已提供应用版本，不能被手机远程的缺失版本规则放行
-    user_agent[start..]
-        .trim_start()
-        .split([')', ' ', ';', ','])
-        .next()
+fn product_separator(character: char) -> bool {
+    character.is_ascii_whitespace() || matches!(character, '(' | ')' | ';' | ',' | '[' | ']')
+}
+
+// Desktop 产品名本身含空格，先匹配完整名称再区分 Core 前缀和应用版本后缀
+fn desktop_product_suffixes(user_agent: &str) -> impl Iterator<Item = &str> {
+    const NAME: &str = "Codex Desktop";
+    user_agent
+        .as_bytes()
+        .windows(NAME.len())
+        .enumerate()
+        .filter_map(|(start, name)| {
+            if !name.eq_ignore_ascii_case(NAME.as_bytes())
+                || (start != 0 && !user_agent[..start].ends_with(product_separator))
+            {
+                return None;
+            }
+            let suffix = &user_agent[start + NAME.len()..];
+            (suffix.is_empty() || suffix.starts_with('/') || suffix.starts_with(product_separator))
+                .then_some(suffix)
+        })
 }
 
 fn desktop_core_version(user_agent: &str) -> Option<&str> {
@@ -293,17 +362,6 @@ fn is_chatgpt_remote_client(name: &str) -> bool {
     name.strip_prefix("codex_chatgpt_")
         .and_then(|value| value.strip_suffix("_remote"))
         .is_some_and(|platform| !platform.is_empty())
-}
-
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    find_ascii_case_insensitive(haystack, needle).is_some()
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn log_client_api_key_auth_failure(error: ClientApiKeyAuthError) {

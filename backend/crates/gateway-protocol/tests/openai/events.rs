@@ -4,8 +4,8 @@ use gateway_protocol::openai::events::{
     RateLimitKeySource, RateLimitWindow, TokenUsage, billable_usage_is_complete, extract_sse_usage,
     extract_usage, is_codex_quota_header_name, is_rate_limit_header_name,
     parse_image_rate_limit_headers, parse_rate_limit_headers, parse_rate_limits_event,
-    rate_limits_to_header_pairs, retry_after_seconds_from_body, upstream_no_more_retry,
-    upstream_no_more_retry_from_body,
+    parse_rate_limits_event_raw, rate_limits_to_header_pairs, retry_after_seconds_from_body,
+    upstream_no_more_retry, upstream_no_more_retry_from_body,
 };
 use serde_json::json;
 
@@ -615,37 +615,57 @@ fn parse_rate_limit_headers_should_preserve_dynamic_limit_and_account_metadata()
 }
 
 #[test]
-fn image_headers_assign_generic_windows_to_the_active_limit_only_without_its_own_headers() {
-    let headers = [
-        ("x-codex-active-limit", "imagegen_premium"),
-        ("x-codex-primary-used-percent", "0"),
-        ("x-codex-primary-window-minutes", "1440"),
-        ("x-codex-primary-reset-at", "1900000000"),
-        ("x-codex-secondary-used-percent", "0"),
-        ("x-codex-secondary-window-minutes", "0"),
-        ("x-codex-secondary-reset-at", ""),
-    ]
-    .map(|(name, value)| (name.to_owned(), value.to_owned()));
+fn image_headers_keep_codex_windows_for_non_image_active_limits() {
+    for active in ["premium", "other"] {
+        let headers = [
+            ("x-codex-active-limit", active),
+            ("x-codex-primary-used-percent", "17"),
+            ("x-codex-primary-window-minutes", "10080"),
+            ("x-codex-primary-reset-at", "1900604800"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
 
-    let parsed = parse_image_rate_limit_headers(&headers).expect("image rate-limit headers");
-    let image = parsed.limits.get("imagegen_premium").expect("image limit");
-    assert_eq!(image.limit_id, "imagegen_premium");
-    assert_eq!(image.key_source, RateLimitKeySource::LimitId);
-    assert_eq!(
-        image.primary,
-        Some(RateLimitWindow {
-            used_percent: 0.0,
-            window_minutes: Some(1440),
-            reset_at: Some(1_900_000_000),
-        })
-    );
-    assert!(!parsed.limits.contains_key("codex"));
-    let mut headers = rate_limits_to_header_pairs(&parsed);
-    headers.push(("x-codex-primary-used-percent".to_owned(), "89".to_owned()));
-    let separate =
-        parse_image_rate_limit_headers(&headers).expect("separate image and core limits");
-    assert_eq!(separate.limits["imagegen_premium"], *image);
-    assert_eq!(separate.limits["codex"].primary.unwrap().used_percent, 89.0);
+        let parsed = parse_image_rate_limit_headers(&headers).expect("weekly quota");
+        assert_eq!(parsed.active_limit.as_deref(), Some(active));
+        assert!(!parsed.limits.contains_key(active));
+        assert_eq!(parsed.limits["codex"].primary.unwrap().used_percent, 17.0);
+    }
+}
+
+#[test]
+fn image_headers_reassign_codex_windows_only_when_image_headers_are_missing() {
+    for active in ["image_gen", "imagegen_premium"] {
+        let headers = [
+            ("x-codex-active-limit", active),
+            ("x-codex-primary-used-percent", "0"),
+            ("x-codex-primary-window-minutes", "1440"),
+            ("x-codex-primary-reset-at", "1900000000"),
+            ("x-codex-secondary-used-percent", "0"),
+            ("x-codex-secondary-window-minutes", "0"),
+            ("x-codex-secondary-reset-at", ""),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+
+        let parsed = parse_image_rate_limit_headers(&headers).expect("image rate-limit headers");
+        let image = parsed.limits.get(active).expect("image limit");
+        assert_eq!(image.limit_id, active);
+        assert_eq!(image.key_source, RateLimitKeySource::LimitId);
+        assert_eq!(
+            image.primary,
+            Some(RateLimitWindow {
+                used_percent: 0.0,
+                window_minutes: Some(1440),
+                reset_at: Some(1_900_000_000),
+            })
+        );
+        assert!(!parsed.limits.contains_key("codex"));
+        let mut headers = rate_limits_to_header_pairs(&parsed);
+        headers.push(("x-codex-primary-used-percent".to_owned(), "89".to_owned()));
+        let separate =
+            parse_image_rate_limit_headers(&headers).expect("separate image and core limits");
+        assert_eq!(separate.limits[active], *image);
+        assert_eq!(separate.limits["codex"].primary.unwrap().used_percent, 89.0);
+    }
 }
 
 #[test]
@@ -778,6 +798,18 @@ fn parse_rate_limits_event_should_preserve_name_keyed_additional_limit() {
         })
     );
     assert!(!parsed.limits.contains_key("codex"));
+}
+
+#[test]
+fn raw_rate_limits_accept_escaped_types_and_ignore_mentions_in_output() {
+    let raw = r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":50}}}"#;
+    let expected = parse_rate_limits_event_raw(raw).unwrap();
+    let escaped = raw.replace("codex.rate_limits", r"codex\u002erate_limits");
+    assert_eq!(parse_rate_limits_event_raw(&escaped), Some(expected));
+    for delta in ["normal output", "codex.rate_limits"] {
+        let event = json!({"type":"response.output_text.delta","delta":delta});
+        assert_eq!(parse_rate_limits_event_raw(&event.to_string()), None);
+    }
 }
 
 #[test]

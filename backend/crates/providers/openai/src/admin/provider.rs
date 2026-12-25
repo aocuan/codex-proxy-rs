@@ -32,7 +32,7 @@ use gateway_admin::model::accounts::AccountRecord;
 use gateway_admin::model::observability::{
     CalculatedBillingBreakdown, CurrencyCost, DashboardDesktopRelease, DashboardWireAttribute,
     DashboardWireProfile, DashboardWireTarget, DecimalAmount, DesktopReleaseStatus,
-    ProviderBillingInput,
+    ProviderBillingInput, ReplayAttempt, ReplayComparison,
 };
 use gateway_admin::model::provider_credentials::{
     AuthorizationMutationTarget, AuthorizationOwnerBinding, AuthorizationStarted,
@@ -46,7 +46,9 @@ use gateway_admin::model::provider_credentials::{
     QuotaLocalUsageAttribution,
 };
 use gateway_admin::model::quota_forecast::QuotaForecastObservation;
-use gateway_admin::ports::provider::{ProviderAdmin, ProviderAdminError, ProviderAdminErrorKind};
+use gateway_admin::ports::provider::{
+    PrivacyPolicyAdmin, ProviderAdmin, ProviderAdminError, ProviderAdminErrorKind,
+};
 use gateway_core::account::{
     CredentialRevision, LoadedCredential, NewProviderAccount, OpaqueProviderData,
     PlaintextCredential, ProviderAccount, ProviderAccountId, ProviderAccountStore,
@@ -54,6 +56,10 @@ use gateway_core::account::{
 use gateway_core::metering::Money;
 use gateway_core::operation::{GenerateRequest, Operation, ProtocolPayload, RawJsonPayload};
 use gateway_core::routing::{ProviderKind, UpstreamModelId};
+use gateway_core::settings::privacy::{
+    CodexPrivacyPolicy, CompiledPrivacyPolicy, PrivacyError, PrivacyPolicyCompiler,
+    PrivacyPreviewRequest, PrivacyPreviewResult,
+};
 use gateway_protocol::openai::OPENAI_PROTOCOL;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Map, Value};
@@ -67,6 +73,7 @@ pub(crate) struct OpenAiAdminProvider {
     accounts: Arc<dyn ProviderAccountStore>,
     credentials: Arc<CodexCredentialAdminService>,
     oauth: Arc<dyn CodexOAuthAdmin>,
+    devices: Arc<crate::credential::CodexCredentialDevicesService>,
     profile_statistics: Arc<CodexCredentialProfileService>,
     quota: Arc<CodexCredentialQuotaService>,
     catalog: Arc<CodexCredentialCatalogService>,
@@ -77,6 +84,7 @@ pub(crate) struct OpenAiAdminProvider {
 pub(crate) struct OpenAiAdminServices {
     pub(crate) credentials: Arc<CodexCredentialAdminService>,
     pub(crate) oauth: Arc<dyn CodexOAuthAdmin>,
+    pub(crate) devices: Arc<crate::credential::CodexCredentialDevicesService>,
     pub(crate) profile_statistics: Arc<CodexCredentialProfileService>,
     pub(crate) quota: Arc<CodexCredentialQuotaService>,
     pub(crate) catalog: Arc<CodexCredentialCatalogService>,
@@ -98,6 +106,7 @@ impl OpenAiAdminProvider {
             accounts,
             credentials: services.credentials,
             oauth: services.oauth,
+            devices: services.devices,
             profile_statistics: services.profile_statistics,
             quota: services.quota,
             catalog: services.catalog,
@@ -150,6 +159,27 @@ impl OpenAiAdminProvider {
     }
 }
 
+#[derive(Debug)]
+struct CodexPrivacy;
+
+impl PrivacyPolicyCompiler for CodexPrivacy {
+    fn compile(
+        &self,
+        policy: &CodexPrivacyPolicy,
+    ) -> Result<Arc<dyn CompiledPrivacyPolicy>, PrivacyError> {
+        crate::transport::privacy::compile(policy)
+    }
+}
+
+impl PrivacyPolicyAdmin for CodexPrivacy {
+    fn preview(
+        &self,
+        request: PrivacyPreviewRequest,
+    ) -> Result<PrivacyPreviewResult, PrivacyError> {
+        crate::transport::privacy::preview(request)
+    }
+}
+
 #[async_trait]
 impl ProviderAdmin for OpenAiAdminProvider {
     async fn probe_turn_state(
@@ -179,6 +209,10 @@ impl ProviderAdmin for OpenAiAdminProvider {
         .await
     }
 
+    fn compare_replay(&self, before: &ReplayAttempt, first: &ReplayAttempt) -> ReplayComparison {
+        super::replay::compare(before, first)
+    }
+
     fn is_direct_account(&self, authentication_kind: &str) -> bool {
         crate::credential::is_direct_account_kind(authentication_kind)
     }
@@ -189,24 +223,12 @@ impl ProviderAdmin for OpenAiAdminProvider {
         })
     }
 
-    fn compile_privacy_policy(
-        &self,
-        policy: &gateway_core::settings::privacy::CodexPrivacyPolicy,
-    ) -> Result<
-        Arc<dyn gateway_core::settings::privacy::CompiledPrivacyPolicy>,
-        gateway_core::settings::privacy::PrivacyError,
-    > {
-        crate::transport::privacy::compile(policy)
+    fn privacy_policy(&self) -> Option<Arc<dyn PrivacyPolicyAdmin>> {
+        Some(Arc::new(CodexPrivacy))
     }
 
-    fn preview_privacy_policy(
-        &self,
-        request: gateway_core::settings::privacy::PrivacyPreviewRequest,
-    ) -> Result<
-        gateway_core::settings::privacy::PrivacyPreviewResult,
-        gateway_core::settings::privacy::PrivacyError,
-    > {
-        crate::transport::privacy::preview(request)
+    fn supports_installation_seed(&self) -> bool {
+        true
     }
 
     fn cached_daybreak_tiers(
@@ -231,10 +253,9 @@ impl ProviderAdmin for OpenAiAdminProvider {
     ) -> gateway_admin::model::accounts::ProviderAccountCapabilities {
         let oauth = authentication_kind == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH;
         gateway_admin::model::accounts::ProviderAccountCapabilities {
-            credential_refresh: self.authorization_kinds().contains(&authentication_kind),
-            reauthorize: self.authorization_kinds().contains(&authentication_kind),
+            credential_refresh: oauth,
+            reauthorize: oauth,
             credential_export: oauth
-                || authentication_kind == crate::credential::SIWC
                 || authentication_kind == crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY,
             model_catalog_download: oauth,
             turn_state_probe: oauth,
@@ -243,6 +264,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             quota: oauth,
             quota_refresh: oauth,
             quota_forecast: oauth,
+            devices: oauth,
             profile: oauth,
             subscription: oauth,
             avatar: oauth,
@@ -313,6 +335,14 @@ impl ProviderAdmin for OpenAiAdminProvider {
     ) -> Result<Option<gateway_core::account::OpaqueProviderData>, ProviderAdminError> {
         crate::profile::identity::merge_batch_key_profile(current, update, installation_seed)
             .map_err(map_client_profile_error)
+    }
+
+    fn quota_plan_fields(&self) -> Option<gateway_admin::ports::provider::QuotaPlanFields> {
+        Some(gateway_admin::ports::provider::QuotaPlanFields {
+            authentication: crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH,
+            plan: &["plan_type"],
+            display: None,
+        })
     }
 
     fn provider_kind(&self) -> &ProviderKind {
@@ -409,7 +439,14 @@ impl ProviderAdmin for OpenAiAdminProvider {
         use crate::profile::selection::{ClientKind, ClientPlatform, VersionMode};
         let selection = RequestProfileSelection::parse(configuration).ok()?;
         let profile = selection.resolve(&self.profile).ok()?;
-        let custom = selection.version_mode() == VersionMode::Fixed;
+        if profile.passthrough {
+            return Some(DashboardWireProfile::passthrough(
+                self.provider_kind.as_str(),
+            ));
+        }
+        let custom = selection
+            .preset()
+            .is_none_or(|preset| preset.version_mode == VersionMode::Fixed);
         let release = selection.preset().and_then(|selection| {
             let (checked_at, error) = self.profile.client_release_status(
                 selection.client,
@@ -585,13 +622,6 @@ impl ProviderAdmin for OpenAiAdminProvider {
         })
     }
 
-    fn authorization_kinds(&self) -> &[&str] {
-        &[
-            crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH,
-            crate::credential::SIWC,
-        ]
-    }
-
     async fn start_authorization(
         &self,
         pending: gateway_admin::model::provider_credentials::PendingAuthorizationMutation,
@@ -600,7 +630,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             return Err(provider_admin_error(ProviderAdminErrorKind::Invalid));
         }
         if let gateway_admin::model::provider_credentials::AuthorizationMutationTarget::Reauthorize { account_id } = pending.target()
-            && !self.authorization_kinds().contains(&self.account(account_id).await?.authentication_kind()) {
+            && self.account(account_id).await?.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH {
             return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
         }
         let started = self
@@ -715,9 +745,6 @@ impl ProviderAdmin for OpenAiAdminProvider {
             return prepared_rotation(prepared, command.account.provider_kind)
                 .map(PreparedCredentialRotation::preserving_credential_state);
         }
-        if current.account.authentication_kind() == crate::credential::SIWC {
-            return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
-        }
         let mut secret = rotation_secret(command.provider_material)?;
         if secret.id_token.is_none() {
             let runtime = CodexCredentialCodec::decode(&current.credential)
@@ -739,9 +766,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
         &self,
         command: PrepareCredentialRefresh,
     ) -> Result<PreparedCredentialRotation, ProviderAdminError> {
-        if !self
-            .authorization_kinds()
-            .contains(&command.account.authentication_kind.as_str())
+        if command.account.authentication_kind != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
         {
             return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
         }
@@ -792,9 +817,8 @@ impl ProviderAdmin for OpenAiAdminProvider {
                 serde_json::to_value(data.configuration())
                     .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Internal))?
             }
-            crate::credential::CodexCredentialData::Siwc(_)
-            | crate::credential::CodexCredentialData::OAuth(_) => {
-                serde_json::json!({"transport": data.transport()})
+            crate::credential::CodexCredentialData::OAuth(data) => {
+                serde_json::json!({"transport": data.transport})
             }
         };
         let object = value
@@ -816,7 +840,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             rolling_usage: _,
         } = request;
         let mut account = self.account(&account_id).await?;
-        if account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH {
+        if account.authentication_kind() == crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY {
             if refresh {
                 return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
             }
@@ -873,8 +897,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
                     bearer_token: authentication.secret,
                 }))
             }
-            crate::credential::CodexRuntimeAuthentication::OAuth(_)
-            | crate::credential::CodexRuntimeAuthentication::Siwc(_) => Ok(None),
+            crate::credential::CodexRuntimeAuthentication::OAuth(_) => Ok(None),
         }
     }
 
@@ -933,6 +956,23 @@ impl ProviderAdmin for OpenAiAdminProvider {
                 })
             })
             .map_err(map_profile_statistics_error)
+    }
+
+    async fn devices(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<gateway_admin::model::account_devices::AccountDevices, ProviderAdminError> {
+        self.devices.list(account_id).await
+    }
+
+    async fn sign_out_devices(
+        &self,
+        account_id: &ProviderAccountId,
+        version: &str,
+        operation: gateway_admin::model::account_devices::DeviceSignOut,
+    ) -> Result<gateway_admin::model::account_devices::DeviceSignOutResult, ProviderAdminError>
+    {
+        self.devices.sign_out(account_id, version, operation).await
     }
 
     async fn profile_statistics(
@@ -1173,7 +1213,7 @@ impl OpenAiAdminProvider {
             .zip(&identities)
             .filter(|(request, _)| {
                 request.account.authentication_kind
-                    == crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                    != crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY
             })
             .filter_map(|(_, identity)| identity.as_ref().ok().map(|(id, _)| id.clone()))
             .collect::<Vec<_>>();
@@ -1197,7 +1237,7 @@ impl OpenAiAdminProvider {
             .map(|(request, identity)| {
                 let (id, revision) = identity?;
                 let snapshot = if request.account.authentication_kind
-                    != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
+                    == crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY
                 {
                     return Ok(empty_quota());
                 } else {

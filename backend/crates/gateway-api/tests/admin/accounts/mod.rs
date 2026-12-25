@@ -1,5 +1,6 @@
 //! 账号管理 HTTP 测试入口，以及订阅、资料与筛选投影测试
 
+mod devices;
 mod handlers;
 mod import_tasks;
 mod presenter;
@@ -776,40 +777,6 @@ mod actions {
             invalid["connection"][field] = json!("unsupported");
             assert!(serde_json::from_value::<UpdateAccountRequest>(invalid).is_err());
         }
-    }
-
-    #[test]
-    fn authorization_kind_is_selected_only_at_start() {
-        let request: StartAccountAuthorizationRequest = serde_json::from_value(json!({
-            "provider": "openai", "name": "local", "authenticationKind": "siwc", "agentName": "Studio"
-        }))
-        .unwrap();
-        request.validate().unwrap();
-        assert_eq!(request.authentication_kind.as_deref(), Some("siwc"));
-        assert_eq!(request.agent_name.as_deref(), Some("Studio"));
-        assert_eq!(request.name, "local");
-        for name in ["  ", "bad\nname", &"x".repeat(513)] {
-            let invalid: StartAccountAuthorizationRequest = serde_json::from_value(json!({
-                "provider": "openai", "name": "", "authenticationKind": "siwc", "agentName": name
-            }))
-            .unwrap();
-            assert_eq!(invalid.validate().unwrap_err().field(), "agentName");
-        }
-        let invalid: StartAccountAuthorizationRequest = serde_json::from_value(json!({
-            "provider": "openai", "name": "", "authenticationKind": ""
-        }))
-        .unwrap();
-        assert_eq!(
-            invalid.validate().unwrap_err().field(),
-            "authenticationKind"
-        );
-        assert!(
-            serde_json::from_value::<CompleteAccountAuthorizationRequest>(json!({
-                "provider": "openai", "flowId": "flow", "callbackUrl": "http://localhost/",
-                "authenticationKind": "siwc"
-            }))
-            .is_err()
-        );
     }
 
     #[test]

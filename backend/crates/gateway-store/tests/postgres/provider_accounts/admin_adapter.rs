@@ -277,7 +277,10 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
                         status: Some(status),
                         sort: None,
                     },
-                    runtime.clone(),
+                    gateway_admin::ports::store::AccountListContext {
+                        runtime: runtime.clone(),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();
@@ -561,7 +564,10 @@ async fn account_capacity_should_resolve_limits_for_list_and_detail() {
                         status: None,
                         sort: None,
                     },
-                    runtime.clone(),
+                    gateway_admin::ports::store::AccountListContext {
+                        runtime: runtime.clone(),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();
@@ -644,6 +650,131 @@ async fn account_search_matches_only_name_and_email_literal_substrings() {
         if expected == 1 {
             assert_eq!(page.items[0].account.id, "acct_searchable");
         }
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn directory_orders_by_creation_plan_and_group_names_before_paging() {
+    use gateway_admin::ports::{
+        provider::{AccountPlan, AccountPlanSort, ProviderAdminRegistry, QuotaPlanFields},
+        store::AccountListContext,
+    };
+
+    struct Plans(ProviderAdminRegistry);
+    impl AccountPlanSort for Plans {
+        fn quota_fields(&self) -> BTreeMap<String, QuotaPlanFields> {
+            BTreeMap::from([(
+                "openai".to_owned(),
+                QuotaPlanFields {
+                    authentication: "oauth",
+                    plan: &["plan_type"],
+                    display: None,
+                },
+            )])
+        }
+
+        fn label(&self, plan: AccountPlan) -> String {
+            self.0.label(plan)
+        }
+    }
+
+    let Some(database) = TestDatabase::create("account_directory_order").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let store = admin_account_store(&database.pool);
+    let plans = Plans(ProviderAdminRegistry::new([]).unwrap());
+    let start = Utc::now() - TimeDelta::minutes(1);
+    // ID 与入库时间顺序相反，最后两个账号模拟同一批导入
+    for (id, seconds, auth, plan, observed) in [
+        ("z", 1, "oauth", None, "free"),
+        ("y", 2, "api_key", None, "free"),
+        ("x", 3, "oauth", Some("free"), "plus"),
+        ("b", 4, "oauth", Some("unknown"), "free"),
+        ("a", 4, "oauth", Some("plus"), "free"),
+    ] {
+        let mut item = account(id, id);
+        item.authentication_kind = auth.into();
+        item.plan_type = plan.map(str::to_owned);
+        repository.insert_provider_account(item).await.unwrap();
+        sqlx::query(
+            "update provider_accounts
+                set created_at = $2, provider_quota_json = jsonb_build_object('plan_type', $3::text),
+                    quota_observed_at = updated_at
+              where id = $1",
+        )
+        .bind(id)
+        .bind(start + TimeDelta::seconds(seconds))
+        .bind(observed)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    }
+    // 分组 ID 与名称顺序相反，最早入库的 z 同时属于两个分组，b 未分组
+    let alpha = format!("grp_{}", "2".repeat(32));
+    let beta = format!("grp_{}", "1".repeat(32));
+    sqlx::query(
+        "insert into account_groups (id, name, color, enabled, created_at, updated_at)
+         values ($1, 'alpha', '#2563EBFF', true, now(), now()),
+                ($2, 'Beta', '#16A34AFF', false, now(), now())",
+    )
+    .bind(&alpha)
+    .bind(&beta)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into account_group_accounts (account_group_id, provider_account_id, created_at)
+         values ($1, 'z', now()), ($2, 'z', now()), ($1, 'y', now()),
+                ($1, 'x', now()), ($2, 'a', now())",
+    )
+    .bind(&alpha)
+    .bind(&beta)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+
+    let plan = AccountSortField::PlanType;
+    let groups = AccountSortField::Groups;
+    for (sort, expected) in [
+        (None, ["z", "y", "x", "a", "b"]),
+        (Some((plan, SortDirection::Asc)), ["y", "z", "x", "b", "a"]),
+        (Some((plan, SortDirection::Desc)), ["a", "b", "x", "z", "y"]),
+        (
+            Some((groups, SortDirection::Asc)),
+            ["b", "y", "x", "z", "a"],
+        ),
+        (
+            Some((groups, SortDirection::Desc)),
+            ["a", "z", "x", "y", "b"],
+        ),
+    ] {
+        let mut actual = Vec::new();
+        for page in 1..=3 {
+            let result = store
+                .list_accounts(
+                    AccountListQuery {
+                        account_ids: None,
+                        page,
+                        page_size: PageSize::new(2).unwrap(),
+                        provider_kind: None,
+                        group_filter: None,
+                        search: None,
+                        status: None,
+                        sort: sort.map(|(field, direction)| AccountSort { field, direction }),
+                    },
+                    AccountListContext {
+                        plan_sort: Some(&plans),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.total, 5);
+            actual.extend(result.items.into_iter().map(|item| item.account.id));
+        }
+        assert_eq!(actual, expected, "{sort:?}");
     }
     database.close().await;
 }

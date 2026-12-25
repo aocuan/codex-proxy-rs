@@ -24,6 +24,7 @@ async fn google_api_key_authenticates_native_endpoints_without_changing_wire() {
             ProviderEvent::wire(ProtocolWireEvent::raw_json(GENAI_PROTOCOL, raw.clone()).unwrap())
         };
         let execution = Arc::new(Execution {
+            client: Some(super::models::client()),
             session: Mutex::new(Some(Session::new(vec![event]))),
             ..Default::default()
         });
@@ -181,6 +182,7 @@ async fn native_tool_call_and_client_replay_keep_the_original_wire() {
         "stream": false,
         "headers": {"user-agent": "fixture-client/1.0", "x-goog-api-client": "fixture-transport/1.0"},
         "opaque_request_headers": [
+            ["user-agent", STANDARD.encode("fixture-client/1.0")],
             ["x-goog-api-client", STANDARD.encode("fixture-transport/1.0")],
             ["x-goog-user-project", STANDARD.encode("untrusted")]
         ]

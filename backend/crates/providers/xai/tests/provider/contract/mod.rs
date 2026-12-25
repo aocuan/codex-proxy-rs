@@ -1999,34 +1999,66 @@ async fn rate_limit_wording_on_http_400_stays_request_scoped() {
 }
 
 #[tokio::test]
-async fn model_capacity_on_http_400_cools_scope_and_allows_replay() {
-    let selector = StubSelector::success();
-    let transport = StubInferenceTransport::error(
-        GrokInferenceTransportError::new(
-            GrokInferenceTransportErrorKind::RateLimited,
-            UpstreamSendState::Sent,
-        )
-        .with_status(400)
-        .with_upstream_code(OpaqueUpstreamValue::new("model_capacity")),
+async fn capacity_and_empty_output_on_http_400_keep_distinct_feedback_and_allow_replay() {
+    let capacity = GrokInferenceTransportError::new(
+        GrokInferenceTransportErrorKind::RateLimited,
+        UpstreamSendState::Sent,
+    )
+    .with_upstream_code(OpaqueUpstreamValue::new("model_capacity"));
+    let empty = GrokInferenceTransportError::new(
+        GrokInferenceTransportErrorKind::Unavailable,
+        UpstreamSendState::Sent,
+    )
+    .with_diagnostic(
+        gateway_core::error::ProviderDiagnostic::new("上游未返回模型响应")
+            .with_classification("upstream", "empty_upstream"),
     );
-    let provider = provider(selector.clone(), transport).await;
-    let mut stream = provider
-        .execute(
-            provider_request("xai"),
-            context(CancellationToken::new(), None),
-        )
-        .await
-        .expect("stream");
-    let error = next_provider_error(&mut stream).await;
+    let empty_message = GrokInferenceTransportError::new(
+        GrokInferenceTransportErrorKind::Unavailable,
+        UpstreamSendState::Sent,
+    )
+    .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+        "Empty model output",
+        None,
+        None,
+    ));
+    for (failure, kind, feedback) in [
+        (
+            capacity,
+            ProviderErrorKind::RateLimited,
+            GrokCredentialFailure::ModelCapacity {
+                upstream_model: UpstreamModelId::new(MODEL).unwrap(),
+            },
+        ),
+        (
+            empty,
+            ProviderErrorKind::Unavailable,
+            GrokCredentialFailure::EmptyUpstream,
+        ),
+        (
+            empty_message,
+            ProviderErrorKind::Unavailable,
+            GrokCredentialFailure::EmptyUpstream,
+        ),
+    ] {
+        let selector = StubSelector::success();
+        let transport = StubInferenceTransport::error(failure.with_status(400));
+        let provider = provider(selector.clone(), transport.clone()).await;
+        let mut stream = provider
+            .execute(
+                provider_request("xai"),
+                context(CancellationToken::new(), None),
+            )
+            .await
+            .expect("stream");
+        let error = next_provider_error(&mut stream).await;
 
-    assert_eq!(error.kind(), ProviderErrorKind::RateLimited);
-    assert!(error.replay_is_safe());
-    assert_eq!(
-        selector.feedback.lock().expect("feedback").as_slice(),
-        &[GrokCredentialFailure::ModelCapacity {
-            upstream_model: UpstreamModelId::new("grok-4.5").expect("model"),
-        }]
-    );
+        assert_eq!(error.kind(), kind);
+        assert!(error.replay_is_safe());
+        assert_eq!(selector.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(selector.feedback.lock().unwrap().as_slice(), &[feedback]);
+    }
 }
 
 #[tokio::test]
@@ -2799,8 +2831,10 @@ async fn missing_catalog_feature_metadata_keeps_build_responses_routable() {
 
 #[tokio::test]
 async fn configured_request_profile_reaches_inference_headers() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use provider_xai::profile::selection::{GrokClientProfileSelection, VersionMode};
-    let transport = StubInferenceTransport::success();
+    let transport =
+        StubInferenceTransport::sequence([InferenceMode::Success, InferenceMode::Success]);
     let provider = provider(StubSelector::success(), transport.clone()).await;
     let selection = GrokClientProfileSelection {
         version_mode: VersionMode::Fixed,
@@ -2810,48 +2844,76 @@ async fn configured_request_profile_reaches_inference_headers() {
         target_arch: "arm64".to_owned(),
         ..Default::default()
     };
-    let resolved = provider
-        .resolve_request_profile(&selection.document().unwrap())
-        .unwrap();
-    let context = AttemptContext::new(
-        gateway_core::engine::RequestAttemptContext::new(
-            ModelRequestId::new("req_profile").unwrap(),
-            ClientApiKeyId::new("key_profile").unwrap(),
-        )
-        .with_request_profile(Some(resolved))
-        .with_prompt_rewrite_rules(
-            gateway_core::settings::prompt_rewrite::CompiledPromptRewrite::new(
-                serde_json::from_value(
-                    json!([{"name":"客户端规则","matchMode":"regex", "pattern":"(?i)Old", "replacement":"Updated"}]),
-                )
-                .unwrap(),
+    let pass =
+        gateway_core::account::OpaqueProviderData::new(object(json!({"mode":"passthrough"})));
+    for configuration in [selection.document().unwrap(), pass] {
+        let resolved = provider.resolve_request_profile(&configuration).unwrap();
+        let context = AttemptContext::new(
+            gateway_core::engine::RequestAttemptContext::new(
+                ModelRequestId::new("req_profile").unwrap(),
+                ClientApiKeyId::new("key_profile").unwrap(),
             )
-            .unwrap()
-            .for_provider(&ProviderKind::new("xai").unwrap()),
-        ),
-        NonZeroU32::new(1).unwrap(),
-        SystemTime::now() + Duration::from_secs(30),
-        selection_policy(),
-        AccountAttemptContext::new(BTreeSet::new(), None, None),
-        None,
-        CancellationToken::new(),
-    );
-    let payload = ProtocolPayload::from_json_bytes(
-        "openai",
-        bytes::Bytes::from_static(
-            br#"{"model":"client-model","instructions":"Old rule","input":"hello"}"#,
-        ),
-    )
-    .unwrap();
-    let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
-    let events = provider
-        .execute(provider_request_with_operation("xai", operation), context)
-        .await
+            .with_request_profile(Some(resolved))
+            .with_prompt_rewrite_rules(
+                gateway_core::settings::prompt_rewrite::CompiledPromptRewrite::new(
+                    serde_json::from_value(
+                        json!([{"name":"客户端规则","matchMode":"regex", "pattern":"(?i)Old", "replacement":"Updated"}]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .for_provider(&ProviderKind::new("xai").unwrap()),
+            ),
+            NonZeroU32::new(1).unwrap(),
+            SystemTime::now() + Duration::from_secs(30),
+            selection_policy(),
+            AccountAttemptContext::new(BTreeSet::new(), None, None),
+            None,
+            CancellationToken::new(),
+        );
+        let payload = ProtocolPayload::from_json_bytes(
+            "openai",
+            bytes::Bytes::from_static(
+                br#"{"model":"client-model","instructions":"Old rule","input":"hello"}"#,
+            ),
+        )
         .unwrap()
-        .collect::<Vec<_>>()
-        .await;
-    assert!(events.iter().all(Result::is_ok));
+        .with_context(object(json!({"opaque_request_headers":[
+            ["user-agent",STANDARD.encode("incoming/1.0")],
+            ["x-grok-client-identifier",STANDARD.encode("incoming")],
+            ["x-grok-client-version",STANDARD.encode("1.0")],
+            ["x-grok-user-id",STANDARD.encode("foreign-account")]
+        ]})));
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+        let events = provider
+            .clone()
+            .execute(provider_request_with_operation("xai", operation), context)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().all(Result::is_ok));
+    }
     let requests = transport.requests.lock().unwrap();
+    let forwarded = requests[1].headers();
+    for (name, value) in [
+        ("user-agent", "incoming/1.0"),
+        ("x-grok-client-identifier", "incoming"),
+        ("x-grok-client-version", "1.0"),
+    ] {
+        let values: Vec<_> = forwarded
+            .iter()
+            .filter(|h| h.name() == name)
+            .map(|h| h.value().as_ref())
+            .collect();
+        assert_eq!(values, [value.as_bytes()]);
+    }
+    assert!(!forwarded.iter().any(|h| h.name() == "x-grok-client-mode"));
+    assert!(
+        !forwarded
+            .iter()
+            .any(|h| h.name() == "x-grok-user-id" && h.value().as_ref() == b"foreign-account")
+    );
     let sent: Value = serde_json::from_slice(requests[0].body()).unwrap();
     assert_eq!(sent["instructions"], "Updated rule");
     let headers = requests[0].headers();
@@ -3090,7 +3152,7 @@ async fn replay_attempts_require_client_history_before_selection_even_with_old_c
         ContinuationAttempt::ReplayOwner,
         ContinuationAttempt::ReplayAny,
         ContinuationAttempt::RotateForClientReplay(
-            gateway_core::engine::ClientReplayTrigger::UpstreamCapacity,
+            gateway_core::engine::ClientReplayTrigger::RetryAfterExceeded,
         ),
     ] {
         let selector = StubSelector::success();

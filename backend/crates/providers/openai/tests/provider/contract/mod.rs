@@ -11,6 +11,7 @@ mod correlation;
 mod error_details;
 mod guardian_model;
 mod image_model_access;
+mod images;
 mod messages;
 mod model_account_eligibility;
 mod outbound;
@@ -102,7 +103,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::support::{
     MemoryAccountStore, MemoryCooldownPort, MemorySessionAffinity, MemorySessionExclusions,
-    TestLeaseCoordinator, account_policy, catalog_cache, profile, secret, seed_account_catalog,
+    TestLeaseCoordinator, account_policy, catalog_cache, profile, secret,
 };
 use crate::transport::accept_codex_test_websocket;
 
@@ -774,6 +775,63 @@ const OFFICIAL_FIXTURE: &[u8] =
     include_bytes!("../../transport/fixtures/official_models_snapshot.json");
 
 #[tokio::test]
+async fn cache_breakpoints_are_omitted_only_at_codex_oauth_input_boundaries() {
+    let marker = json!({"mode":"explicit"});
+    let original = json!({
+        "model":"gpt-5.4","stream":true,"store":false,
+        "prompt_cache_options":{"ttl":"1h"},
+        "client_metadata":{"extension":{"prompt_cache_breakpoint":marker}},
+        "tools":[{"type":"function","name":"echo","parameters":{
+            "type":"object","properties":{"prompt_cache_breakpoint":{"type":"boolean"}}
+        }}],
+        "input":[
+            {"role":"user","prompt_cache_breakpoint":marker,"content":[
+                {"type":"input_text","text":"one","prompt_cache_breakpoint":marker},
+                {"type":"input_text","prompt_cache_breakpoint":null,"text":"two",
+                 "extension":{"prompt_cache_breakpoint":marker}}
+            ]},
+            {"type":"function_call","call_id":"call_1","name":"echo","arguments":"{\"prompt_cache_breakpoint\":true}"},
+            {"type":"function_call_output","call_id":"call_1","output":[
+                {"type":"input_text","text":"{\"ok\":true}","prompt_cache_breakpoint":marker},
+                {"type":"input_image","image_url":"data:image/png;base64,AA=="},
+                {"type":"input_text","text":"result","extension":{"keep":true}}
+            ]},
+            {"type":"message","role":"user","content":"literal","prompt_cache_breakpoint":marker},
+            {"type":"future_item","output":{"prompt_cache_breakpoint":marker},"content":[null,"literal"]},
+            "opaque"
+        ]
+    });
+    let mut oauth_input = original["input"].clone();
+    for path in ["/0", "/0/content/0", "/0/content/1", "/2/output/0", "/3"] {
+        oauth_input
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("prompt_cache_breakpoint");
+    }
+    for api_key in [false, true] {
+        for websocket in [false, true] {
+            let sent =
+                capture_downstream_request(original.clone(), api_key, websocket, false).await;
+            let expected = if api_key {
+                &original["input"]
+            } else {
+                &oauth_input
+            };
+            assert_eq!(sent["input"].to_string(), expected.to_string());
+            for path in [
+                "/tools",
+                "/client_metadata/extension",
+                "/prompt_cache_options",
+            ] {
+                assert_eq!(sent.pointer(path), original.pointer(path));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn replay_compatibility_should_remove_only_reasoning_status_on_both_transports() {
     let call_id = format!("call_{}", "x".repeat(102));
     let input = json!([
@@ -1147,6 +1205,7 @@ fn wire_profile() -> CodexWireProfileState {
         os_version: "6.8".to_owned(),
         arch: "x86_64".to_owned(),
         terminal: "provider-contract".to_owned(),
+        passthrough: false,
         exact_user_agent: None,
         installation_seed: None,
         residency: None,
@@ -1509,7 +1568,10 @@ fn planned_request_with_presentation(
     ProviderRequest::new(operation, plan.candidates()[0].clone())
 }
 
-fn planned_provider_endpoint_request(provider_name: &str, operation: Operation) -> ProviderRequest {
+pub(super) fn planned_provider_endpoint_request(
+    provider_name: &str,
+    operation: Operation,
+) -> ProviderRequest {
     let provider = ProviderKind::new(provider_name).expect("provider");
     let account_scope = Arc::new(FrozenAccountScope::new(
         Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([(
@@ -1772,7 +1834,15 @@ fn context_with_pricing(
     )
 }
 
-fn context_for_request(
+pub(super) fn context_with_session_ttl(ttl: Duration) -> AttemptContext {
+    session_binding::context_with_affinity_policy(
+        "req_affinity_ttl",
+        contract_account_scope(),
+        account_policy().with_session_affinity_ttl(ttl),
+    )
+}
+
+pub(super) fn context_for_request(
     request: RequestAttemptContext,
     cancellation: CancellationToken,
 ) -> AttemptContext {
@@ -2237,7 +2307,8 @@ async fn paused_chunked_sse_server(
     let (first_chunk_sender, first_chunk_sent) = oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept chunked SSE request");
-        read_http_request(&mut stream).await;
+        // 读完正文再正常结束 SSE，避免关闭时因未读请求数据触发连接重置
+        crate::transport::read_http_request_with_body(&mut stream).await;
         stream
             .write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
@@ -2300,14 +2371,15 @@ async fn read_http_request(stream: &mut TcpStream) {
 }
 
 async fn write_http_chunk(stream: &mut TcpStream, body: &str) {
+    write_http_chunk_bytes(stream, body.as_bytes()).await;
+}
+
+async fn write_http_chunk_bytes(stream: &mut TcpStream, body: &[u8]) {
     stream
         .write_all(format!("{:X}\r\n", body.len()).as_bytes())
         .await
         .expect("write HTTP chunk size");
-    stream
-        .write_all(body.as_bytes())
-        .await
-        .expect("write HTTP chunk body");
+    stream.write_all(body).await.expect("write HTTP chunk body");
     stream
         .write_all(b"\r\n")
         .await
@@ -2795,6 +2867,8 @@ async fn exhausted_account_pool_returns_usage_limit_before_http_or_websocket_net
         assert_eq!(error.upstream_status(), None);
         let gateway = gateway_core::error::GatewayError::from_provider(&error);
         assert_eq!(gateway.kind().as_str(), "account_pool_quota_exhausted");
+        assert_eq!(gateway.quota_reset_at(), None);
+        assert_eq!(gateway.retry_after(), None);
         assert_eq!(
             gateway.diagnostic().map(|diagnostic| diagnostic.as_str()),
             Some("网关可选账号的额度均已用完")
@@ -5204,6 +5278,31 @@ async fn repeated_websocket_failures_exhaust_budget_then_use_http_and_report_htt
             ));
         }
     }
+    // 持续请求只刷新空闲时间，不能推迟临时降级的恢复期限
+    tokio::time::pause();
+    for (elapsed, transport, expected) in [
+        (240, AttemptTransport::Default, "http_sse"),
+        (60, AttemptTransport::Fallback, "http_sse"),
+        (0, AttemptTransport::Retry(NonZeroU32::MIN), "http_sse"),
+        (0, AttemptTransport::Default, "websocket"),
+    ] {
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        let operation = Operation::Generate(generate_with_persisted_session_context(
+            "acct_websocket_close",
+            "conversation-repeated-close",
+            "repeated-close",
+            "turn",
+        ));
+        let stream = Arc::clone(&provider)
+            .execute(
+                planned_request("openai", operation),
+                context("req_retry_after_cooldown", CancellationToken::new())
+                    .with_transport(transport),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().transport().as_str(), expected);
+    }
     server.await.expect("server");
 }
 
@@ -5735,6 +5834,8 @@ async fn oversized_websocket_http_response_continues_with_client_tool_history_re
         ("session_id".to_owned(), json!("large-ws-http-session")),
         ("store".to_owned(), json!(false)),
     ]);
+    let mut first_body = body.clone();
+    first_body["input"][0]["content"][0]["prompt_cache_breakpoint"] = json!({"type":"auto"});
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let http_address = *server.address();
@@ -5761,7 +5862,7 @@ async fn oversized_websocket_http_response_continues_with_client_tool_history_re
     let provider = provider_with_base_url(&store, base_url);
     let mut first = Arc::clone(&provider)
         .execute(
-            planned_request("openai", ws_operation(body.clone(), "ws_first", None)),
+            planned_request("openai", ws_operation(first_body, "ws_first", None)),
             context("req_large_ws_first", CancellationToken::new()),
         )
         .await
@@ -5827,7 +5928,12 @@ async fn oversized_websocket_http_response_continues_with_client_tool_history_re
             Some(ContinuationRecoveryDisposition::ClientReplayRequired)
         );
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let first_requests = server.received_requests().await.unwrap();
+    assert_eq!(first_requests.len(), 1);
+    assert_eq!(
+        captured_request_body(&first_requests[0])["input"],
+        body["input"]
+    );
 
     let input = body.get_mut("input").unwrap().as_array_mut().unwrap();
     input.extend(output.unwrap().as_array().unwrap().iter().cloned());
@@ -6507,7 +6613,7 @@ async fn runtime_routing_headers_override_request_identity_and_clear_when_unset(
 const KEY_INSTALLATION_SEED: &str = "3b11bc82-c666-417d-b9ff-2a34fd040385";
 
 #[tokio::test]
-async fn installation_seed_scopes_account_identity_while_cache_follows_client_key() {
+async fn installation_seed_changes_preserve_client_account_cache_identity() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_scope_same").await;
     create_account(&store, "acct_scope_new").await;
@@ -6645,13 +6751,14 @@ async fn installation_seed_scopes_account_identity_while_cache_follows_client_ke
             .len(),
         6
     );
-    for index in [1, 2, 5, 6, 7, 8] {
+    for index in [1, 5, 6, 7, 8] {
         assert_eq!(
             bodies[0]["prompt_cache_key"],
             bodies[index]["prompt_cache_key"]
         );
     }
-    assert_eq!(bodies[3]["prompt_cache_key"], bodies[4]["prompt_cache_key"]);
+    assert_ne!(bodies[0]["prompt_cache_key"], bodies[2]["prompt_cache_key"]);
+    assert_ne!(bodies[3]["prompt_cache_key"], bodies[4]["prompt_cache_key"]);
     assert_ne!(bodies[0]["prompt_cache_key"], bodies[3]["prompt_cache_key"]);
 }
 
@@ -6898,6 +7005,8 @@ async fn cross_account_scope_removes_only_account_bound_body_fields() {
             "authorization": "client-extension-value",
             "conversation": "upstream-account-handle",
             "conversation_id": "client-correlation",
+            "session_id": "client-session",
+            "x-client-request-id": "client-correlation",
             "installation_id": "client-installation",
             "client_metadata": ["future", "shape"],
             "future_field": {"keep": true}
@@ -6916,6 +7025,11 @@ async fn cross_account_scope_removes_only_account_bound_body_fields() {
         body["conversation_id"].as_str().unwrap(),
         "client-correlation",
     );
+    assert_eq!(body["x-client-request-id"], body["conversation_id"]);
+    assert_eq!(
+        request.headers["x-client-request-id"],
+        body["conversation_id"].as_str().unwrap()
+    );
     assert_eq!(
         body.get("client_metadata"),
         Some(&json!(["future", "shape"]))
@@ -6928,7 +7042,7 @@ async fn cross_account_scope_removes_only_account_bound_body_fields() {
 }
 
 #[tokio::test]
-async fn cross_account_full_replay_should_preserve_the_complete_transcript() {
+async fn cross_account_full_replay_only_omits_unreferenced_encrypted_reasoning() {
     let transcript = json!([
         {
             "type": "reasoning",
@@ -6936,6 +7050,12 @@ async fn cross_account_full_replay_should_preserve_the_complete_transcript() {
             "encrypted_content": "reasoning-ciphertext",
             "summary": []
         },
+        {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"plain"}]},
+        {"type":"reasoning","summary":[],"encrypted_content":""},
+        {"type":"reasoning","id":"rs_linked","summary":[],"encrypted_content":"linked"},
+        {"type":"item_reference","id":"rs_linked"},
+        {"type":"reasoning","id":"rs_implicit","summary":[],"encrypted_content":"linked"},
+        {"id":"rs_implicit"},
         {
             "type": "compaction",
             "id": "compaction-item-id",
@@ -6971,7 +7091,10 @@ async fn cross_account_full_replay_should_preserve_the_complete_transcript() {
     .await;
     let body: Value = captured_request_body(&request);
 
-    assert_eq!(body.get("input"), Some(&transcript));
+    assert_eq!(
+        body["input"].as_array().unwrap(),
+        &transcript.as_array().unwrap()[1..]
+    );
 }
 
 #[tokio::test]
@@ -7275,10 +7398,295 @@ async fn missing_affinity_continuation_should_require_client_replay_without_an_u
     assert!(requests.is_empty());
 }
 
+fn assert_input_fingerprints(evidence: &Value, input: &Value) {
+    use gateway_core::diagnostics::body_fingerprint;
+    let items = input.as_array().map_or(&[][..], Vec::as_slice);
+    let fingerprint = |value: &Value| body_fingerprint(&serde_json::to_vec(value).unwrap());
+    assert_eq!(evidence["fingerprint"], fingerprint(input));
+    assert_eq!(
+        evidence["itemHashes"],
+        json!(items.iter().take(64).map(fingerprint).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        evidence["blockHashes"],
+        json!(
+            items
+                .chunks(16)
+                .take(32)
+                .map(|block| body_fingerprint(&serde_json::to_vec(block).unwrap()))
+                .collect::<Vec<_>>()
+        )
+    );
+}
+
+#[tokio::test]
+async fn request_evidence_matches_each_stage_after_normalization() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let build_history = |len: usize, breakpoint_at: usize| {
+        let mut items = (0..len)
+            .map(|index| {
+                json!({
+                    "role": "user",
+                    "content": format!("中文\n{index}\""),
+                    "extension": [null, 9007199254740993_u64]
+                })
+            })
+            .collect::<Vec<_>>();
+        items[breakpoint_at]["prompt_cache_breakpoint"] = json!({"mode": "explicit"});
+        Value::Array(items)
+    };
+
+    for (input, expect_changed) in [
+        (json!("private-input"), false),
+        (json!([]), false),
+        (build_history(15, 14), true),
+        (build_history(16, 15), true),
+        (build_history(33, 20), true),
+        (build_history(82, 81), true),
+    ] {
+        let trace = gateway_core::diagnostics::TraceContext::new("req_evidence");
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            Map::from_iter([
+                ("model".to_owned(), json!("gpt-5.4")),
+                ("input".to_owned(), input.clone()),
+            ]),
+        )
+        .unwrap()
+        .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))]));
+        let request = RequestAttemptContext::new(
+            ModelRequestId::new("req_evidence").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_trace(trace.clone());
+        let mut stream = provider_with_base_url(&store, server.uri())
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(GenerateRequest::from_protocol_payload(payload)),
+                ),
+                context_for_request(request, CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        let sent = captured_request_body(server.received_requests().await.unwrap().last().unwrap());
+        if expect_changed {
+            assert_ne!(sent["input"], input);
+        }
+        let snapshot = trace.snapshot().unwrap();
+        for (stage, expected) in [
+            ("provider.request.input", &input),
+            ("provider.request.outbound", &sent["input"]),
+        ] {
+            let event = snapshot["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["stage"] == stage)
+                .unwrap();
+            assert_input_fingerprints(&event["data"]["input"], expected);
+        }
+    }
+
+    // 跨账号切换移除未引用的加密 reasoning 后，移位项与后续完整块摘要仍与实际出站一致
+    let mut switched_history = (0..50)
+        .map(|index| json!({"role": "user", "content": format!("turn-{index}")}))
+        .collect::<Vec<_>>();
+    switched_history.insert(
+        2,
+        json!({
+            "type": "reasoning",
+            "id": "rs_unreferenced",
+            "summary": [],
+            "encrypted_content": "switched-ciphertext"
+        }),
+    );
+    let switched_input = Value::Array(switched_history);
+    let switched_trace = gateway_core::diagnostics::TraceContext::new("req_switched_evidence");
+    let switched_payload = ProtocolPayload::json_object(
+        "openai",
+        Map::from_iter([
+            ("model".to_owned(), json!("gpt-5.4")),
+            ("input".to_owned(), switched_input.clone()),
+        ]),
+    )
+    .unwrap()
+    .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))]));
+    let switched_owner = ProviderAccountStateOwner::new(
+        ProviderKind::new("openai").unwrap(),
+        ProviderAccountId::new("acct_previous_owner").unwrap(),
+    );
+    let switched_ctx = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_switched_evidence").unwrap(),
+            ClientApiKeyId::new("key_openai_contract").unwrap(),
+        )
+        .with_trace(switched_trace.clone()),
+        NonZeroU32::new(1).unwrap(),
+        SystemTime::now() + Duration::from_secs(30),
+        account_policy(),
+        AccountAttemptContext::new(BTreeSet::new(), None, Some(switched_owner))
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let switched_operation =
+        Operation::Generate(GenerateRequest::from_protocol_payload(switched_payload));
+    let mut stream = provider_with_base_url(&store, server.uri())
+        .execute(planned_request("openai", switched_operation), switched_ctx)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    let switched_sent =
+        captured_request_body(server.received_requests().await.unwrap().last().unwrap());
+    assert_eq!(switched_sent["input"].as_array().unwrap().len(), 50);
+    let switched_snapshot = switched_trace.snapshot().unwrap();
+    for (stage, expected) in [
+        ("provider.request.input", &switched_input),
+        ("provider.request.outbound", &switched_sent["input"]),
+    ] {
+        let event = switched_snapshot["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["stage"] == stage)
+            .unwrap();
+        assert_input_fingerprints(&event["data"]["input"], expected);
+    }
+
+    // 连接池增量续接裁掉历史前缀后，入站与出站阶段分别对应完整输入和增量尾部
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_base = format!("http://{}", listener.local_addr().unwrap());
+    let ws_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_codex_test_websocket(stream).await;
+        let first_msg = socket.next().await.unwrap().unwrap();
+        let first_frame: Value = serde_json::from_str(first_msg.to_text().unwrap()).unwrap();
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": {"id": "resp_ws_turn_1", "model": "gpt-5.4", "status": "completed", "output": []}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let second_msg = socket.next().await.unwrap().unwrap();
+        let second_frame: Value = serde_json::from_str(second_msg.to_text().unwrap()).unwrap();
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": {"id": "resp_ws_turn_2", "model": "gpt-5.4", "status": "completed", "output": []}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        (first_frame, second_frame)
+    });
+    let ws_provider = provider_with_base_url(&store, ws_base);
+    let full_items = (0..36)
+        .map(|index| json!({"role": "user", "content": format!("ws-item-{index}")}))
+        .collect::<Vec<_>>();
+    let session_state = ProviderSessionState::new(
+        "openai",
+        Map::from_iter([
+            ("account_id".to_owned(), json!("acct_provider_contract")),
+            ("conversation_id".to_owned(), json!("conv_ws_evidence")),
+            ("continuation_scope".to_owned(), json!("persisted")),
+        ]),
+    )
+    .unwrap();
+    for (req_id, turn_items, trace) in [
+        (
+            "req_ws_turn_1",
+            Value::Array(full_items[..16].to_vec()),
+            gateway_core::diagnostics::TraceContext::new("req_ws_turn_1"),
+        ),
+        (
+            "req_ws_turn_2",
+            Value::Array(full_items.clone()),
+            gateway_core::diagnostics::TraceContext::new("req_ws_turn_2"),
+        ),
+    ] {
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            Map::from_iter([
+                ("model".to_owned(), json!("gpt-5.4")),
+                ("stream".to_owned(), json!(true)),
+                ("store".to_owned(), json!(false)),
+                ("input".to_owned(), turn_items.clone()),
+            ]),
+        )
+        .unwrap();
+        let operation = Operation::Generate(
+            GenerateRequest::from_protocol_payload(payload)
+                .with_provider_session_state(session_state.clone()),
+        );
+        let ctx = context_for_request(
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            )
+            .with_trace(trace.clone()),
+            CancellationToken::new(),
+        );
+        let mut stream = Arc::clone(&ws_provider)
+            .execute(planned_request("openai", operation), ctx)
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        if req_id == "req_ws_turn_2" {
+            let (_, second_frame) = ws_server.await.unwrap();
+            assert_eq!(second_frame["previous_response_id"], "resp_ws_turn_1");
+            assert_eq!(second_frame["input"].as_array().unwrap(), &full_items[16..]);
+            let snapshot = trace.snapshot().unwrap();
+            for (stage, expected) in [
+                ("provider.request.input", &turn_items),
+                ("provider.request.outbound", &second_frame["input"]),
+            ] {
+                let event = snapshot["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|event| event["stage"] == stage)
+                    .unwrap();
+                assert_input_fingerprints(&event["data"]["input"], expected);
+            }
+            break;
+        }
+    }
+}
+
 #[tokio::test]
 async fn missing_affinity_full_request_should_preserve_client_turn_state() {
     let trace = gateway_core::diagnostics::TraceContext::new("req_unknown_turn_state");
-    let input = json!((0..520).map(|index| json!({"role":"user", "content":format!("{index}:{}", "private-transcript".repeat(60))})).collect::<Vec<_>>());
+    let mut input = json!((0..520).map(|index| json!({"role":"user", "content":format!("{index}:{}", "private-transcript".repeat(60))})).collect::<Vec<_>>());
+    // 两项分别落在单项采样和分块采样范围外
+    for index in [65, 518] {
+        input[index] = json!({"type":"reasoning","summary":[],"encrypted_content":format!("private-cipher-{index}")});
+    }
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_unknown_turn_state").await;
     let server = MockServer::start().await;
@@ -7351,7 +7759,11 @@ async fn missing_affinity_full_request_should_preserve_client_turn_state() {
     let before = evidence("provider.request.input");
     let outbound = evidence("provider.request.outbound");
     assert_eq!(before["input"], outbound["input"]);
+    assert_input_fingerprints(&before["input"], &input);
     assert_eq!(before["input"]["omittedItems"], 8);
+    assert_eq!(outbound["input"]["itemKinds"][0], "message");
+    assert_eq!(outbound["input"]["reasoningItems"], 2);
+    assert_eq!(outbound["input"]["firstReasoningIndex"], 65);
     for field in ["instructions", "tools"] {
         assert_eq!(before["fields"][field], outbound["fields"][field]);
     }
@@ -7361,6 +7773,7 @@ async fn missing_affinity_full_request_should_preserve_client_turn_state() {
     assert_eq!(scope["before"]["turnState"], scope["after"]["turnState"]);
     for private in [
         "private-transcript",
+        "private-cipher",
         "private-instructions",
         "private_tool",
         "unowned-turn-state",
@@ -7611,41 +8024,6 @@ async fn account_selection_log_should_include_affinity_observation_fields() {
 }
 
 #[tokio::test]
-async fn relaxed_mode_skips_cache_preferences() {
-    let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, "acct_affinity").await;
-    let affinity = Arc::new(MemorySessionAffinity::default());
-    let generation = GenerateRequest::from_protocol_payload(
-        ProtocolPayload::json_object(
-            "openai",
-            Map::from_iter([
-                ("model".to_owned(), json!("gpt-5.4")),
-                ("input".to_owned(), json!("hello")),
-                ("prompt_cache_key".to_owned(), json!("raw-prompt-cache-key")),
-            ]),
-        )
-        .expect("OpenAI payload"),
-    );
-
-    let stream = provider_with_affinity(&store, Arc::clone(&affinity))
-        .execute(
-            planned_request("openai", Operation::Generate(generation)),
-            session_binding::context_with_affinity_policy(
-                "req_affinity_key",
-                contract_account_scope(),
-                account_policy()
-                    .with_account_affinity(gateway_core::account::AccountAffinity::Relaxed),
-            ),
-        )
-        .await
-        .expect("prepare provider stream");
-    drop(stream);
-
-    assert!(affinity.lookup_keys().is_empty());
-    assert_eq!(affinity.binding_count(), 0);
-}
-
-#[tokio::test]
 async fn subagent_requests_should_share_the_root_session_account_affinity_key() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_subagent_a").await;
@@ -7780,7 +8158,7 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(CAPTURE_COMPLETED_SSE),
         )
-        .expect(1)
+        .expect(3)
         .mount(&server)
         .await;
     let (provider, quota) = provider_and_quota_with_affinity_and_base_url_and_leases(
@@ -7797,11 +8175,12 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
             ("model".to_owned(), json!("gpt-5.4")),
             ("input".to_owned(), json!("first request")),
             ("session_id".to_owned(), json!(session_id)),
+            ("prompt_cache_key".to_owned(), json!(session_id)),
         ]),
     )
     .expect("OpenAI payload")
     .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))]));
-    let first = Arc::clone(&provider)
+    let mut first = Arc::clone(&provider)
         .execute(
             planned_request(
                 "openai",
@@ -7811,15 +8190,12 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
         )
         .await
         .expect("prepare first affinity request");
-    drop(first);
+    while let Some(event) = first.next().await {
+        event.expect("first affinity response");
+    }
     let affinity_keys = affinity.lookup_keys();
     assert!(!affinity_keys.is_empty());
     assert!(affinity_keys.iter().all(|key| key == &affinity_keys[0]));
-    affinity.seed_binding(
-        &ProviderKind::new("openai").expect("provider"),
-        &affinity_keys[0],
-        ProviderAccountId::new(first_account_id).expect("first account id"),
-    );
     assert_eq!(affinity.binding_count(), 1);
 
     create_account(&store, second_account_id).await;
@@ -7853,9 +8229,18 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
             ("model".to_owned(), json!("gpt-5.4")),
             (
                 "input".to_owned(),
-                json!([{"role": "user", "content": "second request"}]),
+                json!([
+                    {"type":"reasoning","summary":[],"encrypted_content":"first-cipher"},
+                    {"role":"user","content":"second request","prompt_cache_breakpoint":true},
+                    {"type":"reasoning","summary":[],"encrypted_content":"second-cipher"}
+                ]),
             ),
             ("session_id".to_owned(), json!(session_id)),
+            ("prompt_cache_key".to_owned(), json!(session_id)),
+            (
+                "client_metadata".to_owned(),
+                json!({"ws_request_header_oai_client_session":"old-client-session"}),
+            ),
         ]),
     )
     .expect("OpenAI payload")
@@ -7867,38 +8252,73 @@ async fn affinity_quota_switch_should_clear_old_turn_state_without_a_provider_st
             json!("state-created-by-exhausted-account"),
         ),
     ]));
-    let mut second = provider
-        .execute(
-            planned_request(
-                "openai",
-                Operation::Generate(GenerateRequest::from_protocol_payload(second_payload)),
-            ),
-            context("req_affinity_switch_second", CancellationToken::new()),
-        )
-        .await
-        .expect("prepare switched affinity request");
-    while let Some(event) = second.next().await {
-        event.expect("switched affinity response");
+    for request_id in ["req_affinity_switch_second", "req_affinity_switch_third"] {
+        let mut stream = Arc::clone(&provider)
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(GenerateRequest::from_protocol_payload(
+                        second_payload.clone(),
+                    )),
+                ),
+                context(request_id, CancellationToken::new()),
+            )
+            .await
+            .expect("prepare affinity request");
+        while let Some(event) = stream.next().await {
+            event.expect("affinity response");
+        }
     }
 
     let requests = server
         .received_requests()
         .await
         .expect("captured affinity requests");
-    assert_eq!(requests.len(), 1);
-    let second_request = &requests[0];
+    assert_eq!(requests.len(), 3);
+    let first_body = captured_request_body(&requests[0]);
+    assert_scoped_id(first_body["session_id"].as_str().unwrap(), session_id);
+    assert_eq!(first_body["prompt_cache_key"], first_body["session_id"]);
+    let second_request = &requests[1];
+    let body = captured_request_body(second_request);
     assert_eq!(
-        captured_request_body(second_request).get("input"),
+        body.get("input"),
         Some(&json!([{"role": "user", "content": "second request"}]))
+    );
+    assert!(
+        body["client_metadata"]
+            .get("ws_request_header_oai_client_session")
+            .is_none()
+    );
+    assert_ne!(body["prompt_cache_key"], first_body["prompt_cache_key"]);
+    assert_eq!(body["session_id"], body["prompt_cache_key"]);
+    assert_eq!(
+        second_request.headers["session-id"],
+        body["session_id"].as_str().unwrap()
+    );
+    assert_ne!(
+        second_request.headers["x-client-request-id"],
+        first_body["session_id"].as_str().unwrap()
     );
     assert!(captured_header_values(second_request, "x-codex-turn-state").is_empty());
     let expected_account_id = format!("chatgpt-{second_account_id}");
+    for request in &requests[1..] {
+        assert_eq!(request.headers["chatgpt-account-id"], expected_account_id);
+    }
+    // 下一次仍由 B 处理，沿用 B 首次请求的会话标识和缓存键
+    let third_body = captured_request_body(&requests[2]);
     assert_eq!(
-        second_request
-            .headers
-            .get("chatgpt-account-id")
-            .and_then(|value| value.to_str().ok()),
-        Some(expected_account_id.as_str())
+        third_body["input"],
+        json!([
+            {"type":"reasoning","summary":[],"encrypted_content":"first-cipher"},
+            {"role":"user","content":"second request"},
+            {"type":"reasoning","summary":[],"encrypted_content":"second-cipher"}
+        ])
+    );
+    assert_eq!(third_body["session_id"], body["session_id"]);
+    assert_eq!(third_body["prompt_cache_key"], body["prompt_cache_key"]);
+    assert_eq!(
+        third_body["client_metadata"]["ws_request_header_oai_client_session"],
+        "old-client-session"
     );
 }
 
@@ -8443,6 +8863,28 @@ async fn seed_service_tiers(store: &MemoryAccountStore, id: &str, model: &str, t
     .await;
 }
 
+async fn seed_account_catalog(store: &MemoryAccountStore, id: &str, protocol: u8, catalog: Value) {
+    use gateway_core::account::AccountCatalogObservation;
+    let account = store.account(id).unwrap();
+    let mut document = vec![protocol];
+    serde_json::to_writer(&mut document, &catalog).unwrap();
+    assert!(
+        store
+            .save_account_catalog(
+                &AccountCatalogObservation {
+                    account_id: account.id().clone(),
+                    revision: account.revision(),
+                    plan: account.plan_type().map(str::to_owned),
+                    etag: None,
+                    observed_at: SystemTime::now(),
+                },
+                &document
+            )
+            .await
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_transports() {
     for use_websocket in [false, true] {
@@ -8579,6 +9021,14 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             (FastMode::Enabled, None, None, None, None, Some(3_437_500)),
             (
                 FastMode::Enabled,
+                Some("ultrafast"),
+                Some(json!("ultrafast")),
+                None,
+                Some("default"),
+                Some(3_437_500),
+            ),
+            (
+                FastMode::Enabled,
                 None,
                 Some(json!("default")),
                 None,
@@ -8620,12 +9070,44 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             (
                 FastMode::Ultrafast,
                 Some("priority"),
+                None,
+                Some("default"),
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("priority"),
+                Some(json!("default")),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("priority"),
+                Some(Value::Null),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("priority"),
                 Some(json!("priority")),
                 None,
                 Some("priority"),
                 Some(6_875_000),
             ),
             (FastMode::Ultrafast, None, None, None, None, Some(3_437_500)),
+            (
+                FastMode::Ultrafast,
+                None,
+                Some(json!("priority")),
+                None,
+                Some("default"),
+                Some(3_437_500),
+            ),
         ];
         let guardian_cases = [
             ("reviewer", None, 3_437_500),
@@ -8933,9 +9415,13 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
                     .map(|value| value.to_str().unwrap()),
                 expected_hint.as_deref()
             );
+            // 显式 null 与缺失都不产生观测档位，但透传时正文应保留 null
+            let expected_field = expected_tier.map(|tier| json!(tier));
             assert_eq!(
                 outbound.get("service_tier"),
-                expected_tier.map(|tier| json!(tier)).as_ref()
+                expected_field
+                    .as_ref()
+                    .or(requested.as_ref().filter(|tier| tier.is_null()))
             );
             assert_eq!(operation, original);
             for (field, value) in body["client_metadata"]
@@ -9396,13 +9882,12 @@ async fn capacity_http_and_websocket_opening_rejections_use_bounded_business_ret
             assert_eq!(error.retry_after(), Some(Duration::from_secs(129600)));
             assert!(
                 matches!(error.pre_delivery_retry(), Some(PreDeliveryRetry::SameAccountTransientRetry {
-                    max_retries,
                     initial_delay,
                     max_delay,
                     jitter,
                     policy: gateway_core::error::TransientRetryPolicy::RetryThenRotateAccount,
-                }) if max_retries.get() == 3
-                    && initial_delay == Duration::from_millis(500)
+                    on_limit: gateway_core::error::RetryAfterLimitPolicy::UseOverloadAction,
+                }) if initial_delay == Duration::from_millis(500)
                     && max_delay == Duration::from_secs(8)
                     && jitter.is_zero())
             );
@@ -9442,6 +9927,11 @@ async fn request_rejections_should_not_retry_or_cool_down_entire_accounts() {
                 ),
                 (
                     "turn_rate_limit_exceeded",
+                    "rate_limit_error",
+                    ProviderErrorKind::RateLimited,
+                ),
+                (
+                    "tool_rate_limit_exceeded",
                     "rate_limit_error",
                     ProviderErrorKind::RateLimited,
                 ),
@@ -9553,6 +10043,94 @@ async fn request_rejections_should_not_retry_or_cool_down_entire_accounts() {
             let remaining = cooldown.until().duration_since(SystemTime::now()).unwrap();
             assert!(remaining > Duration::from_secs(295) && remaining <= Duration::from_secs(300));
         }
+    }
+}
+
+#[tokio::test]
+async fn search_tool_rate_limit_passes_through_without_cooling_down_account() {
+    use gateway_core::provider_ports::ProviderCooldownPort as _;
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = "acct_provider_contract";
+    create_account(&store, account_id).await;
+    let cooldowns = Arc::new(MemoryCooldownPort::new());
+    let server = MockServer::start().await;
+    let body = json!({
+        "error": {
+            "message": "You've exceeded the rate limit for the 'web_search_image' tool. Please try again after 60.3943 seconds.",
+            "type": "rate_limit_error",
+            "param": "tools",
+            "code": "tool_rate_limit_exceeded"
+        }
+    });
+    Mock::given(method("POST"))
+        .and(path("/codex/alpha/search"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(&body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (provider, _) = provider_with_cooldowns(&store, server.uri(), Arc::clone(&cooldowns));
+    let search_req = planned_provider_endpoint_request(
+        "openai",
+        Operation::Search(StandaloneSearchRequest::from_raw_json(
+            RawJsonPayload::new(
+                "openai",
+                Bytes::from_static(
+                    br#"{"model":"gpt-6.3-astra","commands":{"image_query":[{"q":"ref"}]}}"#,
+                ),
+            )
+            .unwrap(),
+        )),
+    );
+    let mut stream = Arc::clone(&provider)
+        .execute(
+            search_req,
+            context("req_search_tool_429", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let error = loop {
+        match stream.next().await {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => break error,
+            None => panic!("expected tool rate limit error"),
+        }
+    };
+    assert_eq!(error.kind(), ProviderErrorKind::RateLimited);
+    assert_eq!(
+        error.upstream_code().map(|code| code.as_str()),
+        Some("tool_rate_limit_exceeded")
+    );
+    assert!(error.retry_after().is_none());
+    assert!(!error.replay_is_safe());
+    assert!(error.retry_is_prohibited());
+    assert!(!provider_openai::openai_failure_affects_account_score(
+        &error
+    ));
+    let response = error.client_visible_upstream_response().unwrap();
+    assert_eq!(response.status(), 429);
+    assert_eq!(response.body().as_ref(), body.to_string().as_bytes());
+    let account = store.account(account_id).unwrap();
+    assert_eq!(account.credential_state(), CredentialState::Ready);
+    assert!(cooldowns.read(account.id()).await.unwrap().is_none());
+
+    // 紧随其后的正常对话请求必须能立即复用同一账号，不被 60 秒冷却拦下
+    let mut follow_up = provider
+        .execute(
+            planned_request("openai", http_generate_operation()),
+            context("req_after_search_tool_429", CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = follow_up.next().await {
+        event.unwrap();
     }
 }
 
@@ -11924,7 +12502,7 @@ async fn connection_limit_payload_survives_exhausted_retry_budget() {
     create_account(&store, "acct_provider_contract").await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let base_url = format!("http://{}", listener.local_addr().expect("address"));
-    let raw = r#"{ "type":"error", "status":400, "headers":{"x-request-id":"req-limit-final"}, "error":{"code":"websocket_connection_limit_reached","type":"invalid_request_error","message":"synthetic expired connection"}, "retry_after_seconds":99, "future":9007199254740993 }"#;
+    let raw = r#"{ "type":"error", "status":400, "headers":{"x-request-id":"req-limit-final","retry-after":"600"}, "error":{"code":"websocket_connection_limit_reached","type":"invalid_request_error","message":"synthetic expired connection"}, "retry_after_seconds":99, "future":9007199254740993 }"#;
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept WS");
         let mut ws = accept_codex_test_websocket(stream).await;
@@ -11940,9 +12518,11 @@ async fn connection_limit_payload_survives_exhausted_retry_budget() {
         );
     });
     let provider = provider_with_base_url_and_retry_budget(&store, base_url, 0);
-    let mut stream = provider
+    let operation =
+        || Operation::Generate(generate_with_session_context("session-limit", None, None));
+    let mut stream = Arc::clone(&provider)
         .execute(
-            planned_request("openai", generate_operation()),
+            planned_request("openai", operation()),
             context("req_limit_final", CancellationToken::new()),
         )
         .await
@@ -12001,6 +12581,19 @@ async fn connection_limit_payload_survives_exhausted_retry_budget() {
         observation.request_id().map(|id| id.as_str()),
         Some("req-limit-final")
     );
+    drop(stream);
+    tokio::time::pause();
+    for expected in ["http_sse", "websocket"] {
+        tokio::time::advance(Duration::from_mins(5)).await;
+        let stream = Arc::clone(&provider)
+            .execute(
+                planned_request("openai", operation()),
+                context("req_limit_later", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().transport().as_str(), expected);
+    }
 }
 
 #[tokio::test]
@@ -13043,9 +13636,9 @@ async fn late_quota_continuation_rejection_requires_client_replay_before_output(
 
 #[tokio::test]
 async fn native_queue_recovery_checks_an_immediate_spare_in_each_affinity_mode() {
-    use gateway_core::account::AccountAffinity::{Preferred, Relaxed, Strict};
+    use gateway_core::account::AccountAffinity::{Preferred, Strict};
     use gateway_core::concurrency::ConcurrencyQueuePolicy;
-    for mode in [Strict, Preferred, Relaxed] {
+    for mode in [Strict, Preferred] {
         let store = Arc::new(MemoryAccountStore::default());
         let owner = ProviderAccountId::new("acct_provider_contract").unwrap();
         create_account(&store, owner.as_str()).await;
@@ -13158,7 +13751,7 @@ async fn client_replay_rotation_without_session_identity_does_not_select_or_send
                 "client-previous",
                 "upstream-previous",
                 2,
-                ContinuationAttempt::RotateForClientReplay(ClientReplayTrigger::UpstreamCapacity),
+                ContinuationAttempt::RotateForClientReplay(ClientReplayTrigger::RetryAfterExceeded),
             ),
         )
         .await
@@ -13301,7 +13894,7 @@ async fn continuation_full_client_replay_selects_another_account() {
                 CancellationToken::new(),
             )
             .with_continuation_attempt(ContinuationAttempt::RotateForClientReplay(
-                ClientReplayTrigger::UpstreamCapacity,
+                ClientReplayTrigger::RetryAfterExceeded,
             ));
             error = Arc::clone(&provider)
                 .execute(
@@ -13448,11 +14041,11 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
         ]),
     )
     .unwrap();
-    for (index, (fast_mode, tier, cost)) in [
-        (FastMode::Default, "default", 2_525_000),
-        (FastMode::Enabled, "priority", 5_050_000),
-        (FastMode::Ultrafast, "ultrafast", 15_150_000),
-        (FastMode::Disabled, "default", 2_525_000),
+    for (index, (fast_mode, requested, tier, cost)) in [
+        (FastMode::Default, Some("default"), "default", 2_525_000),
+        (FastMode::Enabled, Some("default"), "priority", 5_050_000),
+        (FastMode::Ultrafast, None, "ultrafast", 15_150_000),
+        (FastMode::Disabled, Some("priority"), "default", 2_525_000),
     ]
     .into_iter()
     .enumerate()
@@ -13460,7 +14053,10 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
         let previous = index
             .checked_sub(1)
             .map(|index| format!("resp_fast_turn_{index}"));
-        let mut body = json!({"model":"gpt-6.1-sol","input":"next turn","service_tier":"default","store":false});
+        let mut body = json!({"model":"gpt-6.1-sol","input":"next turn","store":false});
+        if let Some(requested) = requested {
+            body["service_tier"] = json!(requested);
+        }
         if let Some(previous) = &previous {
             body["previous_response_id"] = json!(previous);
         }
@@ -14254,10 +14850,18 @@ async fn public_catalog_filters_each_api_account_before_union_and_preserves_rout
 
 fn assert_scoped_id(actual: &str, original: &str) {
     assert_ne!(actual, original);
-    assert!(
-        uuid::Uuid::parse_str(actual).is_ok(),
-        "scoped ID must retain UUID format"
-    );
+    if let Ok(original) = uuid::Uuid::parse_str(original)
+        && original.get_version() == Some(uuid::Version::SortRand)
+    {
+        let actual = uuid::Uuid::parse_str(actual).expect("scoped UUIDv7");
+        assert_eq!(actual.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(actual.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(actual.get_timestamp(), original.get_timestamp());
+    } else {
+        assert_eq!(actual.len(), 64, "opaque IDs use a fixed length string");
+        assert!(actual.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(uuid::Uuid::parse_str(actual).is_err());
+    }
 }
 
 fn assert_scoped_search_body(actual: &[u8], original: &[u8]) {

@@ -37,13 +37,14 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
   const providerQuery = shallowRef('')
   let tableParams = snapshot()
   const table = useStablePagedQuery({
+    tableId: 'usage-records',
     initialPageSize: 10,
     load: (pagination, requestOptions) => getUsageRecords({
       ...pagination,
       ...tableParams,
     }, requestOptions),
   })
-  const { currentPage, pageSize, loading, error, items: records, total: totalRecords } = table
+  const { currentPage, pageSize, loading, items: records, total: totalRecords } = table
   const refreshingList = shallowRef(false)
   const scopedParams = () => ({
     ...options.timeRangeParams.value,
@@ -143,14 +144,11 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
   })
 
   return {
-    currentPage,
-    pageSize,
     filterField,
     filterValue,
     providerQuery,
     usagePagination,
     loading,
-    error,
     records,
     ...insights,
     refreshingList,

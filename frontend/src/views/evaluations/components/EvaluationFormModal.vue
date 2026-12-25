@@ -183,7 +183,7 @@ watch(ticketProbe, (probe) => {
         <p v-if="!ticketProbe && accessMessage" class="mt-2 mb-0 text-z-sm text-z-warning-text wrap-anywhere" role="status">
           {{ accessMessage }}
         </p>
-        <ZButton v-if="!ticketProbe && accessError" size="small" variant="text" @click="access.refresh">
+        <ZButton v-if="!ticketProbe && accessError" size="small" text @click="access.refresh">
           重试授权检查
         </ZButton>
       </ZFormItem>
@@ -216,7 +216,7 @@ watch(ticketProbe, (probe) => {
       </ZFormItem>
       <div v-if="isPlan && ticketProbe" class="flex flex-wrap items-center gap-2 text-z-sm text-z-text-secondary">
         <span>此处创建诊断计划，账号状态与自动分组由账号优选统一管理</span>
-        <ZButton size="small" variant="text" @click="open = false; emit('preference')">
+        <ZButton size="small" text @click="open = false; emit('preference')">
           <template #icon>
             <ListChecks class="size-3.5" aria-hidden="true" />
           </template>

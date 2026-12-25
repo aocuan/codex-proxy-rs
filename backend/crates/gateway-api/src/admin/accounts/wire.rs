@@ -211,6 +211,7 @@ fn parse_sort_field(value: &str) -> Option<AccountSortField> {
         "status" => Some(AccountSortField::Status),
         "planType" => Some(AccountSortField::PlanType),
         "usage" => Some(AccountSortField::Usage),
+        "groups" => Some(AccountSortField::Groups),
         "lastUsedAt" => Some(AccountSortField::LastUsedAt),
         "expiresAt" => Some(AccountSortField::ExpiresAt),
         _ => None,
@@ -285,6 +286,7 @@ pub struct AccountView {
     pub capabilities: AccountCapabilitiesView,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_endpoint: Option<String>,
+    pub outbound_proxy_summary: Option<gateway_admin::model::proxies::AccountProxySummary>,
     pub id: String,
     pub name: String,
     pub notes: Option<String>,
@@ -343,6 +345,7 @@ pub struct AccountCapabilitiesView {
     pub quota: bool,
     pub quota_refresh: bool,
     pub quota_forecast: bool,
+    pub devices: bool,
     pub profile: bool,
     pub subscription: bool,
     pub avatar: bool,
@@ -361,6 +364,7 @@ impl From<gateway_admin::model::accounts::ProviderAccountCapabilities> for Accou
             quota: value.quota,
             quota_refresh: value.quota_refresh,
             quota_forecast: value.quota_forecast,
+            devices: value.devices,
             profile: value.profile,
             subscription: value.subscription,
             avatar: value.avatar,
@@ -436,7 +440,6 @@ pub struct AccountQuotaView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountModelRateLimitView {
-    pub recovery_probe_required: bool,
     pub model: String,
     pub until: String,
     pub until_display: String,
@@ -1302,6 +1305,7 @@ pub struct AccountResetCreditAutomationRequest {
 pub struct AccountResetCreditAutomationData {
     pub enabled: bool,
     pub lead_minutes: u32,
+    pub also_on_expiry: bool,
     pub weekly_trigger_remaining_percent: Option<u32>,
     pub next_discovery_at_display: Option<String>,
     pub next_consume_at_display: Option<String>,
@@ -1323,6 +1327,7 @@ impl
         Self {
             enabled: status.enabled,
             lead_minutes: status.lead_minutes,
+            also_on_expiry: status.also_on_expiry,
             weekly_trigger_remaining_percent: status.weekly_trigger_remaining_percent,
             next_discovery_at_display: status
                 .next_discovery_at

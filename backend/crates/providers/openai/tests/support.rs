@@ -21,10 +21,10 @@ use gateway_core::policy::ClientApiKeyId;
 use gateway_core::provider_ports::{
     ProviderAccountAdmission, ProviderCatalogCacheKey, ProviderCatalogCachePort, ProviderCooldown,
     ProviderCooldownPort, ProviderCooldownScope, ProviderLeaseAcquisition, ProviderLeasePort,
-    ProviderLeaseRequest, ProviderRefreshPolicy, ProviderRuntimePolicyPort,
+    ProviderLeaseRequest, ProviderRefreshPolicy, ProviderResourceStore, ProviderRuntimePolicyPort,
     ProviderSchedulingLeaseRequest, ProviderSchedulingState, ProviderScopedCooldown,
     ProviderSessionAffinityKey, ProviderSessionAffinityPort, ProviderSessionBinding,
-    ProviderSessionExclusionPort, ProviderSessionExclusions, ProviderStoreError,
+    ProviderSessionExclusionPort, ProviderSessionExclusions, ProviderStoreError, ResourceUpdate,
 };
 use gateway_core::routing::ProviderKind;
 use provider_openai::credential::{
@@ -33,33 +33,6 @@ use provider_openai::credential::{
 };
 use secrecy::SecretString;
 use tokio::sync::oneshot;
-
-pub(crate) async fn seed_account_catalog(
-    store: &MemoryAccountStore,
-    id: &str,
-    protocol: u8,
-    catalog: serde_json::Value,
-) {
-    use gateway_core::account::AccountCatalogObservation;
-    let account = store.account(id).unwrap();
-    let mut document = vec![protocol];
-    serde_json::to_writer(&mut document, &catalog).unwrap();
-    assert!(
-        store
-            .save_account_catalog(
-                &AccountCatalogObservation {
-                    account_id: account.id().clone(),
-                    revision: account.revision(),
-                    plan: account.plan_type().map(str::to_owned),
-                    etag: None,
-                    observed_at: SystemTime::now(),
-                },
-                &document
-            )
-            .await
-            .unwrap()
-    );
-}
 
 pub(crate) fn quota_header_observations(
     headers: &[(String, String)],
@@ -175,59 +148,6 @@ impl MemoryAccountStore {
         self.create_account(account)
             .await
             .expect("seed test OAuth credential");
-    }
-
-    pub(crate) async fn seed_siwc(&self, id: &str) -> ProviderAccount {
-        self.seed_siwc_with_transport(
-            id,
-            provider_openai::credential::ResponsesTransport::PreferWebsocket,
-        )
-        .await
-    }
-
-    pub(crate) async fn seed_siwc_with_transport(
-        &self,
-        id: &str,
-        transport: provider_openai::credential::ResponsesTransport,
-    ) -> ProviderAccount {
-        let credential = provider_openai::credential::CodexCredentialCodec::encode_complete(
-            serde_json::from_value(serde_json::json!({
-                "installation_id": uuid::Uuid::new_v4().to_string(),
-                "transport": transport,
-                "client_id": "app_issued", "id_token": "test-identity",
-                "subject": format!("user-{id}"),
-                "access_token": format!("opaque-test-access-{id}"),
-                "refresh_token": format!("opaque-test-refresh-{id}"),
-                "schema_version": 2, "scopes": ["chatgpt.tokens.use.direct", "offline_access"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let account = ProviderAccount::new(
-            ProviderAccountId::new(id).unwrap(),
-            ProviderKind::new("openai").unwrap(),
-            id.to_owned(),
-            Some(format!("user-{id}")),
-            "siwc".to_owned(),
-            CredentialRevision::new(1).unwrap(),
-            Some(SystemTime::now() + Duration::from_secs(3600)),
-        )
-        .with_account_facts(
-            true,
-            CredentialState::Ready,
-            QuotaState::unknown(),
-            None,
-            None,
-        )
-        .with_refresh_schedule(true, None);
-        self.create_account(NewProviderAccount {
-            account: account.clone(),
-            credential,
-            model_access: None,
-        })
-        .await
-        .unwrap();
-        account
     }
 
     pub(crate) fn set_oauth_transport(
@@ -1379,6 +1299,8 @@ impl ProviderLeasePort for TestLeaseCoordinator {
 
 #[derive(Default)]
 pub(crate) struct MemorySessionAffinity {
+    resources: Mutex<BTreeMap<String, TestResource>>,
+
     cursors: Mutex<BTreeMap<(ClientApiKeyId, ProviderKind), u64>>,
     operation_delay: Duration,
     initial_claim_barrier: Option<Arc<tokio::sync::Barrier>>,
@@ -1464,7 +1386,115 @@ impl MemorySessionAffinity {
     }
 }
 
+struct TestResource {
+    value: Vec<u8>,
+    ttl: Duration,
+    token: Option<String>,
+}
+
+impl MemorySessionAffinity {
+    pub(crate) fn resource_ttls(&self) -> Vec<Duration> {
+        self.resources
+            .lock()
+            .unwrap()
+            .values()
+            .map(|entry| entry.ttl)
+            .collect()
+    }
+
+    pub(crate) fn expire_resources(&self) {
+        self.resources.lock().unwrap().clear();
+    }
+}
+
+impl ProviderResourceStore for MemorySessionAffinity {
+    fn load_resource<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ProviderStoreError>> {
+        Box::pin(async move {
+            assert_eq!(provider.as_str(), "openai");
+            Ok(self
+                .resources
+                .lock()
+                .unwrap()
+                .get(key.expose_to_store())
+                .map(|entry| entry.value.clone()))
+        })
+    }
+
+    fn update_resource<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+        update: ResourceUpdate<'a>,
+    ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
+        Box::pin(async move {
+            assert_eq!(provider.as_str(), "openai");
+            let mut resources = self.resources.lock().unwrap();
+            let key = key.expose_to_store();
+            let Some(entry) = resources.get_mut(key) else {
+                if let ResourceUpdate::Create { value, ttl } = update {
+                    resources.insert(
+                        key.to_owned(),
+                        TestResource {
+                            value: value.to_vec(),
+                            ttl,
+                            token: None,
+                        },
+                    );
+                    return Ok(true);
+                }
+                return Ok(false);
+            };
+            match update {
+                ResourceUpdate::Touch { expected, ttl } if expected == entry.value => {
+                    entry.ttl = ttl
+                }
+                ResourceUpdate::Replace { expected, value } if expected == entry.value => {
+                    entry.value = value.to_vec()
+                }
+                ResourceUpdate::Remove { expected } if expected == entry.value => {
+                    resources.remove(key);
+                }
+                ResourceUpdate::Claim {
+                    expected,
+                    ttl,
+                    token,
+                    ..
+                } if expected == entry.value && entry.token.is_none() => {
+                    entry.token = Some(token.to_owned());
+                    entry.ttl = ttl;
+                }
+                ResourceUpdate::Renew {
+                    expected,
+                    ttl,
+                    token,
+                    ..
+                } if expected == entry.value && entry.token.as_deref() == Some(token) => {
+                    entry.ttl = ttl
+                }
+                ResourceUpdate::Release {
+                    expected,
+                    ttl,
+                    token,
+                } if expected == entry.value && entry.token.as_deref() == Some(token) => {
+                    entry.token = None;
+                    entry.ttl = ttl;
+                }
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })
+    }
+}
+
 impl ProviderSessionAffinityPort for MemorySessionAffinity {
+    fn resources(&self) -> &dyn ProviderResourceStore {
+        self
+    }
+
     fn load<'a>(
         &'a self,
         provider: &'a ProviderKind,

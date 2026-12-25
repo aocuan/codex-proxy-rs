@@ -1,4 +1,4 @@
-//! GenAI API Key 上游仅使用公开模型路径，不携带 Cloud Code 身份和封套
+//! GenAI API Key 上游仅使用公开模型路径，不携带 OAuth 资源身份
 
 use super::{
     Catalog, Model,
@@ -24,10 +24,6 @@ pub(crate) struct GenAiClient {
 }
 
 impl GenAiClient {
-    pub(crate) fn new(base_url: Url, proxy: Option<&OutboundProxy>) -> Result<Self, ProviderError> {
-        Ok(Self::with_client(base_url, Self::build_client(proxy)?))
-    }
-
     pub(super) fn build_client(proxy: Option<&OutboundProxy>) -> Result<Client, ProviderError> {
         gateway_egress::http_client(proxy)
             .map_err(|e| unsent(Kind::ProviderInfrastructureUnavailable).with_source(e))?
@@ -81,7 +77,7 @@ impl GenAiClient {
             let mut request = self
                 .client
                 .get(self.endpoint(None)?)
-                .header("x-goog-api-key", key);
+                .header(gateway_protocol::genai::API_KEY_HEADER, key);
             if let Some(token) = next {
                 request = request.query(&[("pageToken", token)]);
             }
@@ -112,7 +108,7 @@ impl GenAiClient {
             next = page.next_page_token.filter(|token| !token.is_empty());
             let Some(token) = &next else {
                 return Ok(Catalog {
-                    project: None,
+                    route: Default::default(),
                     models,
                     metadata: Default::default(),
                 });
@@ -142,7 +138,7 @@ impl GenAiClient {
         send(
             self.client
                 .post(url)
-                .header("x-goog-api-key", key)
+                .header(gateway_protocol::genai::API_KEY_HEADER, key)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header(reqwest::header::ACCEPT, media)
                 .body(body.to_vec()),

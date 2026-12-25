@@ -74,6 +74,7 @@ pub(super) fn account_view(
         schedule_duty,
         model_cooldowns,
         platform_icon,
+        outbound_proxy_summary,
         account,
         capacity,
         capabilities,
@@ -102,10 +103,8 @@ pub(super) fn account_view(
     quota.model_rate_limits = model_cooldowns
         .into_iter()
         .map(|cooldown| {
-            let probe = cooldown.quota_probe();
-            let until: DateTime<Utc> = probe.map_or(cooldown.until(), |probe| probe.at).into();
+            let until: DateTime<Utc> = cooldown.until().into();
             AccountModelRateLimitView {
-                recovery_probe_required: probe.is_some(),
                 model: cooldown.scope().value().to_owned(),
                 until: time.rfc3339(&until),
                 until_display: time.datetime(&until),
@@ -144,6 +143,7 @@ pub(super) fn account_view(
         daybreak,
         schedule_duty,
         platform_icon,
+        outbound_proxy_summary,
         quota_settings: account.quota_settings,
         auto_use_quota_credits: account.auto_use_quota_credits,
         upstream,

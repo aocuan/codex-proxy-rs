@@ -3,6 +3,70 @@
 use gateway_protocol::request::{request_facts, request_observation};
 
 #[test]
+fn string_digests_require_exact_bytes_even_after_chunk_splits_or_edits() {
+    use gateway_protocol::request::JsonBodyBuffer;
+    use sha2::{Digest, Sha256};
+
+    let original = "大".repeat(12_000);
+    let mut edited = original.clone();
+    edited.replace_range(120..123, "中");
+    let other = "y".repeat(16 * 1024);
+    let json =
+        serde_json::json!({"items":["short",original,other],"extra":"escaped\"value"}).to_string();
+    for width in [1, 37, 8192, 16_384, 32_768, json.len()] {
+        let mut body = JsonBodyBuffer::default();
+        for chunk in json.as_bytes().chunks(width) {
+            body.append(chunk, usize::MAX);
+        }
+        let (bytes, index) = body.finish();
+        assert_eq!(bytes, json);
+        let index = index.unwrap();
+        for s in [&original, &other] {
+            assert_eq!(
+                index.lookup(s.as_bytes()),
+                Some(Sha256::digest(s.as_bytes()).into())
+            );
+        }
+        assert_eq!(index.lookup(edited.as_bytes()), None);
+        assert_eq!(index.lookup(b"short"), None);
+    }
+}
+
+#[test]
+fn string_digests_skip_escaped_fragments_and_distinguish_equal_length_fields() {
+    use gateway_protocol::request::JsonBodyBuffer;
+    use sha2::{Digest, Sha256};
+
+    let fragment = "a".repeat(8192);
+    let suffix = "b".repeat(8192);
+    let escaped = format!("{fragment}\n\\\"{suffix}");
+    let fields = [
+        format!("0{fragment}x"),
+        format!("1{fragment}x"),
+        format!("0{fragment}y"),
+    ];
+    let wire = serde_json::json!([escaped, fields]).to_string();
+    for width in [1, 4096, 8195, wire.len()] {
+        let mut body = JsonBodyBuffer::default();
+        for chunk in wire.as_bytes().chunks(width) {
+            body.append(chunk, usize::MAX);
+        }
+        let (bytes, index) = body.finish();
+        assert_eq!(bytes, wire);
+        let index = index.unwrap();
+        for field in &fields {
+            assert_eq!(
+                index.lookup(field.as_bytes()),
+                Some(Sha256::digest(field.as_bytes()).into())
+            );
+        }
+        for skipped in [&escaped, &fragment, &suffix] {
+            assert_eq!(index.lookup(skipped.as_bytes()), None);
+        }
+    }
+}
+
+#[test]
 fn token_count_observation_uses_the_nested_generation_request() {
     for (body, expected) in [
         (

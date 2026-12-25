@@ -1,13 +1,15 @@
-import type { AccountErrorProtection, ProtectionCondition, ProtectionField, ProtectionOperator, ProtectionRule } from '@/api'
+import type { AccountErrorProtection, ProtectionCondition, ProtectionField, ProtectionOperator, ProtectionRule, SessionErrorProtection } from '@/api'
 import { computed } from 'vue'
 import { t } from '@/i18n'
 
-export type ProtectionDraft = Omit<AccountErrorProtection, 'threshold' | 'windowSeconds' | 'durationSeconds' | 'probeModel'> & {
+type NumericDraft<T> = Omit<T, 'threshold' | 'windowSeconds' | 'durationSeconds'> & {
   threshold: number | null
   windowSeconds: number | null
   durationSeconds: number | null
-  probeModel: string
 }
+
+export type ProtectionDraft = NumericDraft<Omit<AccountErrorProtection, 'probeModel'>> & { probeModel: string }
+export type SessionProtectionDraft = NumericDraft<SessionErrorProtection>
 
 export const protectionLimits = {
   rules: 32,
@@ -94,7 +96,7 @@ export function protectionRuleError(rule: ProtectionRule): string {
   return ''
 }
 
-export function protectionRulesError(policy: Pick<AccountErrorProtection, 'enabled' | 'rules'>): string {
+function protectionRulesError(policy: Pick<AccountErrorProtection, 'enabled' | 'rules'>): string {
   if (policy.enabled && !policy.rules.length)
     return t('settings.errorProtection.validation.required')
   if (policy.rules.length > protectionLimits.rules)
@@ -107,12 +109,14 @@ export function protectionRulesError(policy: Pick<AccountErrorProtection, 'enabl
   return ''
 }
 
-export function protectionPolicyError(policy: ProtectionDraft): string {
+export function protectionPolicyError(policy: ProtectionDraft | SessionProtectionDraft): string {
   const rulesError = protectionRulesError(policy)
   if (rulesError)
     return rulesError
   const encoder = new TextEncoder()
-  let bytes = encoder.encode(trimProtectionText(policy.probeModel)).byteLength
+  let bytes = encoder.encode(trimProtectionText('message' in policy
+    ? policy.message
+    : policy.probeModel)).byteLength
   for (const rule of policy.rules) {
     bytes += encoder.encode(rule.id).byteLength + encoder.encode(rule.name).byteLength
     for (const condition of rule.conditions) {

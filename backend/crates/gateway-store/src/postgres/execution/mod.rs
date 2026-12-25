@@ -107,6 +107,7 @@ impl NewModelRequest {
 fn validate_continuation(value: &ContinuationRequestObservation) -> StoreResult<()> {
     for hash in [
         value.affinity_hash.as_deref(),
+        value.turn_hash.as_deref(),
         value.previous_response_id_hash.as_deref(),
     ]
     .into_iter()
@@ -128,6 +129,7 @@ fn validate_continuation(value: &ContinuationRequestObservation) -> StoreResult<
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequestAttemptStart {
+    pub reasoning_effort: Option<String>,
     pub model_request_id: String,
     pub attempt_count: u32,
     pub provider_kind: String,
@@ -383,7 +385,7 @@ impl ModelRequestRepository for PgExecutionStore {
 
     async fn insert_model_request_with_first_attempt(
         &self,
-        request: NewModelRequest,
+        mut request: NewModelRequest,
         attempt: ModelRequestAttemptStart,
     ) -> StoreResult<()> {
         request.validate()?;
@@ -391,6 +393,10 @@ impl ModelRequestRepository for PgExecutionStore {
         if attempt.attempt_count != 1 || attempt.model_request_id != request.id {
             return Err(invalid("first attempt must target the inserted request"));
         }
+        request.reasoning_effort = attempt
+            .reasoning_effort
+            .clone()
+            .or(request.reasoning_effort);
         let observation = RequestObservation::initial(&request)?;
         sqlx::query(
             "with inserted as (
@@ -474,6 +480,7 @@ impl ModelRequestRepository for PgExecutionStore {
                  upstream_transport = $6,
                  attempt_count = $8,
                  request_observation_json = request_observation_json || jsonb_build_object(
+                   'request', jsonb_strip_nulls(coalesce(request_observation_json -> 'request', '{}'::jsonb) || jsonb_build_object('reasoningEffort', $12::text)),
                    'account', coalesce($3::jsonb, '{}'::jsonb),
                    'transport', jsonb_strip_nulls(jsonb_build_object('httpVersion', $7::text)),
                    'scheduling', coalesce(request_observation_json -> 'scheduling', '{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object(
@@ -510,6 +517,7 @@ impl ModelRequestRepository for PgExecutionStore {
             attempt.capacity_total_slots,
             "capacity_total_slots",
         )?)
+        .bind(attempt.reasoning_effort)
         .fetch_optional(&self.pool)
         .await
         .map_err(|source| postgres_unavailable("begin model request attempt", source))?
@@ -617,7 +625,7 @@ impl ModelRequestRepository for PgExecutionStore {
                        continuation_requested, provider_kind, outcome, started_at, completed_at,
                        started_at - make_interval(secs => $32) as recovery_since
            ), continuation_target as (
-             select prior.id
+             select min(prior.id) as id
              from model_requests prior
              cross join finalized current
              where not current.continuation_requested
@@ -626,12 +634,13 @@ impl ModelRequestRepository for PgExecutionStore {
                and prior.client_api_key_ref = current.client_api_key_ref
                and prior.continuation_affinity_hash = current.continuation_affinity_hash
                and prior.continuation_requested
+               and (prior.diagnostic_trace_json ->> 'turnHash')
+                    is not distinct from ($29::jsonb ->> 'turnHash')
                and prior.outcome in ('failed', 'incomplete')
                and prior.error_kind = 'continuation_recovery_required'
                and prior.recovered_at is null
                and prior.completed_at between current.recovery_since and current.started_at
-             order by prior.completed_at desc, prior.id desc
-             limit 1
+             having count(*) = 1
            ), recovery_target as (
              select id from continuation_target
              union all
@@ -1243,6 +1252,7 @@ fn validate_routing_snapshot(scope: &str, refs: &[String], names: &Value) -> Sto
 
 fn attempt_start_row(attempt: CoreAttemptRecord) -> ModelRequestAttemptStart {
     ModelRequestAttemptStart {
+        reasoning_effort: attempt.reasoning_effort,
         model_request_id: attempt.request_id.as_str().to_owned(),
         attempt_count: attempt.attempt_count.get(),
         provider_kind: attempt.provider_kind.as_str().to_owned(),

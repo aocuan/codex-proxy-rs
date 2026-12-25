@@ -33,7 +33,7 @@ export const settingsLimits = {
     idleTimeoutMs: { min: 1, max: Number.MAX_SAFE_INTEGER },
     streamIdleTimeoutMs: { min: 0, max: Number.MAX_SAFE_INTEGER },
   },
-  accountErrorProtection: {
+  errorProtection: {
     threshold: { min: 2, max: 1000 },
     windowSeconds: { min: 60, max: 3600 },
     durationSeconds: { min: 300, max: 604800 },
@@ -43,6 +43,7 @@ export const settingsLimits = {
   maxConcurrentPerAccount: { min: 0, max: 4_294_967_295 },
   openaiGuardianReservedConcurrency: { min: 0, max: 4_294_967_295 },
   maxAccountRotations: { min: 0, max: 31 },
+  maxSameAccountRetries: { min: 0, max: 31 },
   sessionAffinityTtlHours: { min: 1, max: 720 },
   queueCapacity: { min: 0, max: 1000 },
   queueTimeoutSeconds: { min: 1, max: 120 },
