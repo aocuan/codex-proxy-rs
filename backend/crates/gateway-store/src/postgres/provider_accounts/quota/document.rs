@@ -3,6 +3,32 @@
 use super::super::*;
 use gateway_core::account::{QuotaObservationVersion, UpstreamConnection};
 
+pub(in crate::postgres::provider_accounts) async fn provider_versions(
+    repository: &PgProviderAccountRepository,
+    provider: &ProviderKind,
+) -> Result<Vec<(QuotaObservationVersion, String)>, CoreStoreError> {
+    let rows = sqlx::query(
+        "select id, credential_revision, quota_observed_at, authentication_kind
+             from provider_accounts
+             where provider_kind = $1 and enabled and quota_observed_at is not null",
+    )
+    .bind(provider.as_str())
+    .fetch_all(&repository.pool)
+    .await
+    .map_err(database_error)?;
+    rows.iter()
+        .filter_map(|row| {
+            quota_version_from_row(row)
+                .and_then(|version| {
+                    let kind = get::<String>(row, "authentication_kind")?;
+                    Ok(version.map(|v| (v, kind)))
+                })
+                .transpose()
+        })
+        .collect::<StoreResult<Vec<_>>>()
+        .map_err(crate::core_store_error)
+}
+
 pub(in crate::postgres::provider_accounts) async fn versions(
     repository: &PgProviderAccountRepository,
     accounts: &[CoreProviderAccountId],
@@ -73,19 +99,13 @@ pub(in crate::postgres::provider_accounts) async fn write(
             .fetch_optional(&mut *transaction)
             .await
             .map_err(database_error)?;
-        let row = sqlx::query(ACCOUNT_SELECT)
-            .bind(observation.account_id.as_str())
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(database_error)?;
-        let Some(row) = row else {
+        let Some(account) =
+            repository::load_core_account(&mut *transaction, observation.account_id.as_str())
+                .await
+                .map_err(crate::core_store_error)?
+        else {
             return Ok(QuotaWriteOutcome::Conflict);
         };
-        let account = core_account_from_summary(
-            account_record_from_row(row)
-                .map_err(crate::core_store_error)?
-                .summary,
-        )?;
         if !account.enabled() || UpstreamConnection::for_account(&account) != *expected {
             return Ok(QuotaWriteOutcome::Conflict);
         }

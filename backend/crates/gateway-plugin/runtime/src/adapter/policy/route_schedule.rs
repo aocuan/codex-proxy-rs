@@ -1,14 +1,19 @@
 //! 插件模型路由与账号调度调用，以及请求事实的线协议投影
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use bytes::Bytes;
 use futures::future::BoxFuture;
 use gateway_core::{
     account::ProviderAccountId,
     engine::policy::{
         AccountScheduleDecision, AccountScheduleInput, AccountScheduleRole, ModelRouteDecision,
-        ModelRouteInput, RequestPolicyFault, RequestPolicyPlan,
+        ModelRouteInput, RequestPolicyFault, RequestPolicyPlan, RequestPolicyScope,
+        RequestPolicyStage,
     },
     identity::ProviderKind,
     operation::{Operation, ProviderHttpHeader},
@@ -26,14 +31,29 @@ use gateway_plugin_sdk::{
 };
 
 use super::{AccountSchedulerEntry, ModelRouterEntry, PluginRequestPolicyPlan};
+use crate::model_headers::{HeaderBudget, MAX_HEADER_VALUE_BYTES};
 
-const MAX_HEADERS: usize = 128;
-const MAX_HEADER_NAME_BYTES: usize = 128;
-const MAX_HEADER_VALUE_BYTES: usize = 16 * 1024;
-const MAX_HEADER_TOTAL_BYTES: usize = 64 * 1024;
 const OPAQUE_HEADERS_KEY: &str = "opaque_request_headers";
 
 impl RequestPolicyPlan for PluginRequestPolicyPlan {
+    fn matches(&self, stage: RequestPolicyStage, scope: RequestPolicyScope<'_>) -> bool {
+        // 不可用的绑定也要执行其故障策略，不能因没有会话而跳过
+        match stage {
+            RequestPolicyStage::Routing => self
+                .routers
+                .iter()
+                .any(|entry| entry.scope.matches_policy(&entry.instance_id, scope)),
+            RequestPolicyStage::Scheduling => self
+                .schedulers
+                .iter()
+                .any(|entry| entry.scope.matches_policy(&entry.instance_id, scope)),
+            RequestPolicyStage::Retry => self
+                .retries
+                .iter()
+                .any(|entry| entry.scope.matches_policy(&entry.instance_id, scope)),
+        }
+    }
+
     fn retry_decision(
         &self,
         input: gateway_core::engine::policy::RetryInput,
@@ -46,12 +66,17 @@ impl RequestPolicyPlan for PluginRequestPolicyPlan {
         &self,
         input: ModelRouteInput,
     ) -> BoxFuture<'static, Result<ModelRouteDecision, RequestPolicyFault>> {
-        let routers = std::sync::Arc::clone(&self.routers);
+        let routers = Arc::clone(&self.routers);
         Box::pin(async move {
-            for entry in routers.iter().filter(|entry| {
-                !input.suppresses_plugin(&entry.instance_id) && entry.scope.matches_route(&input)
-            }) {
-                let result = route_with_entry(entry, &input).await;
+            let scope = input.scope();
+            let mut projection = None;
+            for (index, entry) in routers.iter().enumerate() {
+                if !entry.scope.matches_policy(&entry.instance_id, scope) {
+                    continue;
+                }
+                let result =
+                    route_with_entry(entry, &input, &mut projection, index + 1 == routers.len())
+                        .await;
                 match result {
                     Ok(ModelRouteDecision::Unhandled) => continue,
                     Ok(decision) => return Ok(decision),
@@ -77,11 +102,13 @@ impl RequestPolicyPlan for PluginRequestPolicyPlan {
         &self,
         input: AccountScheduleInput,
     ) -> BoxFuture<'static, Result<AccountScheduleDecision, RequestPolicyFault>> {
-        let schedulers = std::sync::Arc::clone(&self.schedulers);
+        let schedulers = Arc::clone(&self.schedulers);
         Box::pin(async move {
-            let Some(entry) = schedulers.iter().find(|entry| {
-                !input.suppresses_plugin(&entry.instance_id) && entry.scope.matches_schedule(&input)
-            }) else {
+            let scope = input.scope();
+            let Some(entry) = schedulers
+                .iter()
+                .find(|entry| entry.scope.matches_policy(&entry.instance_id, scope))
+            else {
                 return Ok(AccountScheduleDecision::Delegate);
             };
             match schedule_with_entry(entry, &input).await {
@@ -104,13 +131,15 @@ impl RequestPolicyPlan for PluginRequestPolicyPlan {
     }
 }
 
-async fn route_with_entry(
-    entry: &ModelRouterEntry,
-    input: &ModelRouteInput,
-) -> Result<ModelRouteDecision, ()> {
-    let invocation = entry.invocation.as_ref().ok_or(())?;
+#[derive(Clone)]
+struct RouteProjection {
+    params: serde_json::Value,
+    payload: Bytes,
+    request: Option<Arc<gateway_plugin_sdk::RequestContext>>,
+}
+
+fn project_route(input: &ModelRouteInput) -> Result<RouteProjection, ()> {
     let projection = operation_projection(input.operation())?;
-    let payload = projection.body.to_bytes()?;
     let headers = project_request_headers(input.operation(), projection.context)?;
     let request = ModelRouteRequest {
         request_id: input.request_id().as_str().to_owned(),
@@ -124,17 +153,39 @@ async fn route_with_entry(
             .collect(),
         headers,
     };
+    Ok(RouteProjection {
+        params: serde_json::to_value(request).map_err(|_| ())?,
+        payload: projection.body.to_bytes()?,
+        request: crate::adapter::request_context(input.scope().extensions.request()),
+    })
+}
+
+async fn route_with_entry(
+    entry: &ModelRouterEntry,
+    input: &ModelRouteInput,
+    projection: &mut Option<Result<RouteProjection, ()>>,
+    last: bool,
+) -> Result<ModelRouteDecision, ()> {
+    let invocation = entry.invocation.as_ref().ok_or(())?;
+    // 首个可用实例才投影，委托链共享正文与入口快照，末个绑定直接取走参数
+    let projected = if last {
+        projection.take().unwrap_or_else(|| project_route(input))
+    } else {
+        projection
+            .get_or_insert_with(|| project_route(input))
+            .clone()
+    }?;
     let mut context = invocation
         .session
         .context(Stage::Routing, invocation.session.budget(Stage::Routing));
-    context.request = crate::adapter::request_context(input.extension_scope().request());
+    context.request = projected.request;
     context.request_id = Some(input.request_id().as_str().to_owned());
     let _network_scope = invocation
         .callbacks
         .prepare_data_plane(
             &context,
             Some(input.execution_effects()),
-            input.extension_scope().clone(),
+            input.scope().extensions.clone(),
             None,
             gateway_core::lifecycle::CancellationToken::new(),
             input.request_body_limit(),
@@ -145,8 +196,8 @@ async fn route_with_entry(
         .call(
             "policy.route_model",
             context,
-            serde_json::to_value(request).map_err(|_| ())?,
-            payload,
+            projected.params,
+            projected.payload,
         )
         .await
         .map_err(|_| ())?;
@@ -207,7 +258,8 @@ async fn schedule_with_entry(
         Stage::Scheduling,
         invocation.session.budget(Stage::Scheduling),
     );
-    context.request = crate::adapter::request_context(input.extension_scope().request());
+    let extensions = input.scope().extensions;
+    context.request = crate::adapter::request_context(extensions.request());
     context.request_id = Some(input.request_id().as_str().to_owned());
     context.attempt_id = Some(format!(
         "{}:{}",
@@ -219,7 +271,7 @@ async fn schedule_with_entry(
         .prepare_data_plane(
             &context,
             Some(input.execution_effects()),
-            input.extension_scope().clone(),
+            extensions.clone(),
             None,
             gateway_core::lifecycle::CancellationToken::new(),
             input.request_body_limit(),
@@ -267,14 +319,14 @@ struct OperationProjection<'a> {
 
 enum OperationBody<'a> {
     Object(&'a serde_json::Map<String, serde_json::Value>),
-    Raw(&'a [u8]),
+    Raw(&'a Bytes),
 }
 
 impl OperationBody<'_> {
-    fn to_bytes(&self) -> Result<Vec<u8>, ()> {
+    fn to_bytes(&self) -> Result<Bytes, ()> {
         match self {
-            Self::Raw(body) => Ok(body.to_vec()),
-            Self::Object(body) => serde_json::to_vec(body).map_err(|_| ()),
+            Self::Raw(body) => Ok(Bytes::clone(body)),
+            Self::Object(body) => serde_json::to_vec(body).map(Bytes::from).map_err(|_| ()),
         }
     }
 }
@@ -293,7 +345,7 @@ fn operation_projection(operation: &Operation) -> Result<OperationProjection<'_>
             let payload = request.payload();
             OperationProjection {
                 protocol: payload.protocol(),
-                body: OperationBody::Raw(payload.body().as_ref()),
+                body: OperationBody::Raw(payload.body()),
                 context: payload.context(),
             }
         }
@@ -301,7 +353,7 @@ fn operation_projection(operation: &Operation) -> Result<OperationProjection<'_>
             let payload = request.payload();
             OperationProjection {
                 protocol: payload.protocol(),
-                body: OperationBody::Raw(payload.body().as_ref()),
+                body: OperationBody::Raw(payload.body()),
                 context: payload.context(),
             }
         }
@@ -309,7 +361,7 @@ fn operation_projection(operation: &Operation) -> Result<OperationProjection<'_>
             let payload = request.payload();
             OperationProjection {
                 protocol: payload.protocol(),
-                body: OperationBody::Raw(payload.body().as_ref()),
+                body: OperationBody::Raw(payload.body()),
                 context: payload.context(),
             }
         }
@@ -317,7 +369,7 @@ fn operation_projection(operation: &Operation) -> Result<OperationProjection<'_>
             let payload = request.payload();
             OperationProjection {
                 protocol: payload.protocol(),
-                body: OperationBody::Raw(payload.body().as_ref()),
+                body: OperationBody::Raw(payload.body()),
                 context: payload.context(),
             }
         }
@@ -336,25 +388,14 @@ fn project_request_headers(
 }
 
 fn project_provider_http_headers(headers: &[ProviderHttpHeader]) -> Result<Vec<PolicyHeader>, ()> {
-    if headers.len() > MAX_HEADERS {
-        return Err(());
-    }
+    let mut budget = HeaderBudget::new(headers.len())?;
     let mut projected = Vec::with_capacity(headers.len());
-    let mut total_bytes = 0_usize;
     for header in headers {
-        let name = normalized_header_name(header.name())?;
-        let value_base64 = BASE64.encode(header.value());
-        if value_base64.len() > MAX_HEADER_VALUE_BYTES {
-            return Err(());
-        }
-        total_bytes = total_bytes
-            .checked_add(name.len())
-            .and_then(|total| total.checked_add(value_base64.len()))
-            .ok_or(())?;
-        if total_bytes > MAX_HEADER_TOTAL_BYTES {
-            return Err(());
-        }
-        projected.push(PolicyHeader { name, value_base64 });
+        budget.consume(header.name(), header.value().len())?;
+        projected.push(PolicyHeader {
+            name: header.name().to_ascii_lowercase(),
+            value_base64: BASE64.encode(header.value()),
+        });
     }
     Ok(projected)
 }
@@ -366,39 +407,24 @@ fn project_headers(
         return Ok(Vec::new());
     };
     let entries = value.as_array().ok_or(())?;
-    if entries.len() > MAX_HEADERS {
-        return Err(());
-    }
+    let mut budget = HeaderBudget::new(entries.len())?;
     let mut projected = Vec::with_capacity(entries.len());
-    let mut total_bytes = 0_usize;
+    let mut decoded = [0; MAX_HEADER_VALUE_BYTES];
     for entry in entries {
         let pair = entry.as_array().filter(|pair| pair.len() == 2).ok_or(())?;
-        let name = normalized_header_name(pair[0].as_str().ok_or(())?)?;
+        let name = pair[0].as_str().ok_or(())?;
         let value_base64 = pair[1].as_str().ok_or(())?;
-        if value_base64.len() > MAX_HEADER_VALUE_BYTES {
-            return Err(());
-        }
-        total_bytes = total_bytes
-            .checked_add(name.len())
-            .and_then(|total| total.checked_add(value_base64.len()))
-            .ok_or(())?;
-        if total_bytes > MAX_HEADER_TOTAL_BYTES {
-            return Err(());
-        }
+        // 非标准值仍按原文透传并计量。解码超出缓冲区时，编码长度也必然超限。
+        let value_bytes = BASE64
+            .decode_slice(value_base64, &mut decoded)
+            .unwrap_or(value_base64.len());
+        budget.consume(name, value_bytes)?;
         projected.push(PolicyHeader {
-            name,
+            name: name.to_ascii_lowercase(),
             value_base64: value_base64.to_owned(),
         });
     }
     Ok(projected)
-}
-
-fn normalized_header_name(name: &str) -> Result<String, ()> {
-    let name = name.to_ascii_lowercase();
-    if name.len() > MAX_HEADER_NAME_BYTES {
-        return Err(());
-    }
-    Ok(name)
 }
 
 fn system_time_millis(value: Option<SystemTime>) -> Option<u64> {

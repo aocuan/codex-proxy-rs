@@ -662,6 +662,228 @@ async fn observability_preserves_and_filters_opaque_response_ids() {
 }
 
 #[tokio::test]
+async fn usage_page_and_totals_count_the_first_quarter_only_once_for_precise_ranges() {
+    let Some(database) = TestDatabase::create("precise_usage_range").await else {
+        return;
+    };
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    seed_observability_facts(&database.pool, now).await.unwrap();
+    super::drain_analytics(&database.pool).await;
+    let repository = observability_repository(&database.pool);
+    let range = ObservabilityRange::new(
+        now - TimeDelta::minutes(30) + TimeDelta::nanoseconds(123),
+        now,
+    )
+    .unwrap();
+    for current_page in [1, 2] {
+        let page = repository
+            .list_usage_records(UsageRecordQuery {
+                status: admin_observability::UsageRecordStatus::All,
+                range,
+                filter: UsageRecordFilter::default(),
+                current_page,
+                page_size: ObservabilityPageSize::new(1).unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        let expected = if current_page == 1 {
+            "req_observe_failed"
+        } else {
+            "req_observe_success"
+        };
+        assert_eq!(page.items[0].id, expected);
+    }
+    let observation = admin_observability_store(&database.pool)
+        .usage_insights_observation(
+            admin_observability::TimeRange::new(range.start, range.end).unwrap(),
+            Default::default(),
+            admin_observability::Granularity::FifteenMinutes,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(observation.overview.requests.request_count, 3);
+    assert_eq!(observation.overview.requests.total_tokens, 120);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn usage_summary_keeps_sparse_history_and_dirty_quarters_disjoint() {
+    let Some(database) = TestDatabase::create("usage_sparse_history").await else {
+        return;
+    };
+    let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    for minute in [0, 15, 60, 75, 90, 180, 240, 255] {
+        super::analytics::seed(
+            &database.pool,
+            &format!("sparse_{minute}"),
+            start + TimeDelta::minutes(minute),
+            &[],
+        )
+        .await;
+    }
+    super::drain_analytics(&database.pool).await;
+    let repository = observability_repository(&database.pool);
+    let edges = ObservabilityRange::new(
+        start + TimeDelta::minutes(15),
+        start + TimeDelta::minutes(255),
+    )
+    .unwrap();
+    let summary = repository
+        .usage_summary(edges, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(summary.requests.request_count, 6);
+    sqlx::query("update request_analytics_facts set total_tokens=500 where id='sparse_75'")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into request_analytics_pending_buckets(bucket_start,oldest_pending_at) values($1,now()),($2,now())")
+        .bind(start + TimeDelta::minutes(75))
+        .bind(start + TimeDelta::minutes(195))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let history = ObservabilityRange::new(
+        start - TimeDelta::days(1_000_000),
+        start + TimeDelta::days(1_000_000),
+    )
+    .unwrap();
+    let summary = repository
+        .usage_summary(history, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(summary.requests.request_count, 8);
+    assert_eq!(summary.requests.total_tokens, 7 * 120 + 500);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn recent_account_usage_limits_tied_successes_by_name_then_id() {
+    use gateway_store::postgres::{PgProviderAccountRepository, ProviderAccountRepository};
+
+    let Some(database) = TestDatabase::create("recent_account_usage").await else {
+        return;
+    };
+    let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let range = ObservabilityRange::new(start, start + TimeDelta::hours(1)).unwrap();
+    let accounts = PgProviderAccountRepository::new(database.pool.clone());
+    for (id, name, request) in [
+        ("acct_idle", "idle", None),
+        ("acct_before", "before", Some((-1, "succeeded"))),
+        ("acct_end", "end", Some((60, "succeeded"))),
+        ("acct_failed", "failed", Some((59, "failed"))),
+        ("acct_a", "beta", Some((0, "succeeded"))),
+        ("acct_c", "alpha", Some((0, "succeeded"))),
+        ("acct_b", "alpha", Some((0, "succeeded"))),
+        ("acct_latest", "zulu", Some((30, "succeeded"))),
+    ] {
+        let mut account = super::provider_accounts::account(id, id);
+        account.name = name.to_owned();
+        accounts.insert_provider_account(account).await.unwrap();
+        let Some((minute, outcome)) = request else {
+            continue;
+        };
+        super::analytics::seed(&database.pool, id, start + TimeDelta::minutes(minute), &[]).await;
+        sqlx::query(
+            "update model_requests set provider_kind='openai',provider_account_ref=$1,outcome=$2 where id=$1",
+        )
+        .bind(id)
+        .bind(outcome)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    }
+    super::drain_analytics(&database.pool).await;
+    let repository = observability_repository(&database.pool);
+    let ranked = ["acct_latest", "acct_b", "acct_c", "acct_a"];
+    // 在同名账号之间截断，另用足够大的上限检查无有效请求的账号不会补位
+    for (limit, expected) in [(2, &ranked[..2]), (8, &ranked[..])] {
+        let recent = repository
+            .provider_account_usage(ProviderAccountUsageQuery::recent(range, limit).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            recent
+                .iter()
+                .map(|account| account.account_id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn account_usage_merges_imported_and_native_tokens_for_precise_ranges() {
+    let Some(database) = TestDatabase::create("precise_usage_contribution").await else {
+        return;
+    };
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    seed_observability_facts(&database.pool, now).await.unwrap();
+    super::drain_analytics(&database.pool).await;
+    sqlx::query(
+        "insert into request_analytics_1h
+         (bucket_start,collection,dimensions,outcome,schema_version,histogram_version,counts,costs,distributions)
+         values ($1, 'usage_contribution', array['openai','upstream-model','acct_observe','','','','import'],
+                 '',0,0,'{\"total_tokens\":80}','{}','{}')",
+    )
+    .bind(now - TimeDelta::hours(1))
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    let repository = observability_repository(&database.pool);
+    for nanos in [0, 123] {
+        let start = now - TimeDelta::minutes(70) + TimeDelta::nanoseconds(nanos);
+        let range = ObservabilityRange::new(start, now).unwrap();
+        let accounts = repository
+            .provider_account_usage(
+                ProviderAccountUsageQuery::for_accounts(range, vec!["acct_observe".to_owned()])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accounts[0].total_tokens, Some(200), "start {start}");
+        assert_eq!(accounts[0].models[0].total_tokens, Some(200));
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn account_window_falls_back_to_components_per_import() {
+    use gateway_admin::{model::accounts::AccountUsageWindowQuery, ports::store::AccountStore};
+    let Some(database) = TestDatabase::create("usage_import_tokens").await else {
+        return;
+    };
+    let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    sqlx::query(
+        r#"insert into request_analytics_1h
+         (bucket_start,collection,dimensions,outcome,schema_version,histogram_version,counts,costs,distributions)
+         values ($1, 'usage_contribution', array['openai','model','account','','','','total'],
+                 '',0,0,'{"total_tokens":80,"input_tokens":10}','{}','{}'),
+                ($1, 'usage_contribution', array['openai','model','account','','','','parts'],
+                 '',0,0,'{"input_tokens":15,"output_tokens":5}','{}','{}')"#,
+    )
+    .bind(start)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    let windows = super::admin_account_store(&database.pool)
+        .load_account_usage_by_windows(&[AccountUsageWindowQuery {
+            models: None,
+            account_id: "account".into(),
+            key: "window".into(),
+            range: admin_observability::TimeRange::new(start, start + TimeDelta::hours(1)).unwrap(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(windows[0].usage.total_tokens, Some(100));
+    assert_eq!(windows[0].usage.models[0].total_tokens, Some(100));
+    database.close().await;
+}
+
+#[tokio::test]
 async fn usage_page_should_always_return_total() {
     let Some(database) = TestDatabase::create("usage_page_with_total").await else {
         return;
@@ -3311,10 +3533,12 @@ async fn dashboard_shares_bounded_account_reads_for_status_and_capacity() {
         .await
         .unwrap();
     let request = CredentialBoundedLeaseRequest {
+        queue_claim: Default::default(),
         scope: CredentialLeaseScope::ProviderAccount,
         resource_id: "acct_shared_1".to_owned(),
         owner_id: "dashboard-test".to_owned(),
         max_concurrent: 3,
+        rpm_limit: 0,
         ttl: Duration::from_secs(60),
     };
     let CredentialBoundedLeaseAcquisition::Acquired(lease) =
@@ -3399,7 +3623,7 @@ async fn dashboard_shares_bounded_account_reads_for_status_and_capacity() {
                 group_filter: None,
                 search: None,
                 status: Some(AccountStatus::RateLimited),
-                sort: None,
+                sort: Vec::new(),
             },
             gateway_admin::ports::store::AccountListContext {
                 runtime: runtime

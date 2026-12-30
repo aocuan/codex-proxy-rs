@@ -6,7 +6,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures::StreamExt;
 use gateway_core::{
-    account::{OpaqueProviderData, ProviderAccountId, ProviderAccountStore as _},
+    account::{
+        AccountModelAccess, AccountModelAccessMode, GroupPermissions, OpaqueProviderData,
+        ProviderAccountId, ProviderAccountStore as _,
+    },
     engine::{
         AttemptContext, ModelRequestId, RequestAttemptContext,
         provider::{Provider as _, ProviderRequest},
@@ -15,7 +18,10 @@ use gateway_core::{
     lifecycle::CancellationToken,
     operation::{Operation, ProviderHttpMethod, ProviderHttpRequest, RawHttpPayload},
     policy::ClientApiKeyId,
-    routing::ProviderKind,
+    routing::{
+        AccountGroupId, ClientRoutingScope, FrozenAccountScope, ProviderKind, RoutingGroupSnapshot,
+        RuntimeAccount, RuntimeAccountDirectory,
+    },
 };
 use provider_openai::CodexProvider;
 use serde_json::{Value, json};
@@ -25,7 +31,7 @@ use wiremock::{
 };
 
 use super::super::contract::{
-    context_for_request, create_account, planned_provider_endpoint_request,
+    context_for_request, context_for_scope, create_account, planned_provider_endpoint_request,
     provider_with_affinity_and_base_url_and_leases, provider_with_base_url,
 };
 use crate::support::{MemoryAccountStore, MemorySessionAffinity, TestLeaseCoordinator};
@@ -45,7 +51,51 @@ fn attempt(key: &str, cancel: CancellationToken) -> AttemptContext {
     )
 }
 
-fn profiled_attempt(provider: &CodexProvider, config: Value) -> AttemptContext {
+// 账号只允许文本模型，绑定分组同时设置黑名单
+pub(in crate::provider) fn restricted_attempt(permissions: GroupPermissions) -> AttemptContext {
+    let group = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+    let provider = ProviderKind::new("openai").unwrap();
+    let account = RuntimeAccount::new(provider.clone(), [group.clone()].into()).with_model_access(
+        AccountModelAccess::new(AccountModelAccessMode::Allowlist, vec!["text-only".into()])
+            .unwrap(),
+    );
+    let directory =
+        RuntimeAccountDirectory::new([(ProviderAccountId::new(FIRST).unwrap(), account)].into())
+            .with_group_model_access(
+                [(
+                    group.clone(),
+                    AccountModelAccess::new(
+                        AccountModelAccessMode::Denylist,
+                        vec!["blocked".into()],
+                    )
+                    .unwrap(),
+                )]
+                .into(),
+            );
+    let scope = FrozenAccountScope::new(
+        Arc::new(directory),
+        ClientRoutingScope::restricted(
+            vec![RoutingGroupSnapshot::new(group.clone(), "Media".to_owned())],
+            [group].into(),
+            [provider].into(),
+        )
+        .unwrap(),
+    )
+    .with_permissions(permissions);
+    context_for_scope(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_media_permissions").unwrap(),
+            ClientApiKeyId::new(KEY).unwrap(),
+        ),
+        CancellationToken::new(),
+        Arc::new(scope),
+    )
+}
+
+pub(in crate::provider) fn profiled_attempt(
+    provider: &CodexProvider,
+    config: Value,
+) -> AttemptContext {
     let config = OpaqueProviderData::new(config.as_object().unwrap().clone());
     let profile = provider.resolve_request_profile(&config).unwrap();
     context_for_request(
@@ -188,7 +238,7 @@ pub(in crate::provider) async fn send(
     send_with_context(provider, request, attempt(key, CancellationToken::new())).await
 }
 
-pub(super) async fn send_with_context(
+pub(in crate::provider) async fn send_with_context(
     provider: &Arc<CodexProvider>,
     request: ProviderRequest,
     context: AttemptContext,
@@ -243,6 +293,214 @@ async fn setup(
     assert_eq!(response["upload_headers"]["x-version"], "1");
     create_account(&store, SECOND).await;
     (provider, store, upstream)
+}
+
+// 两个付费账号均有上游资格，只有分组不同
+fn split_attempt() -> AttemptContext {
+    let provider = ProviderKind::new("openai").unwrap();
+    let video = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+    let sound = AccountGroupId::new("grp_00000000000000000000000000000002").unwrap();
+    let member = |id: &str, group: &AccountGroupId| {
+        (
+            ProviderAccountId::new(id).unwrap(),
+            RuntimeAccount::new(provider.clone(), [group.clone()].into()),
+        )
+    };
+    let directory =
+        RuntimeAccountDirectory::new([member(FIRST, &video), member(SECOND, &sound)].into())
+            .with_group_permissions(
+                [
+                    (
+                        video.clone(),
+                        GroupPermissions {
+                            sound: false,
+                            live: false,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        sound.clone(),
+                        GroupPermissions {
+                            video_understanding: false,
+                            image_generation: false,
+                            ..Default::default()
+                        },
+                    ),
+                ]
+                .into(),
+            );
+    let scope = FrozenAccountScope::new(
+        Arc::new(directory),
+        ClientRoutingScope::restricted(
+            vec![
+                RoutingGroupSnapshot::new(video.clone(), "Video".to_owned()),
+                RoutingGroupSnapshot::new(sound.clone(), "Sound".to_owned()),
+            ],
+            [video, sound].into(),
+            [provider].into(),
+        )
+        .unwrap(),
+    );
+    context_for_scope(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_split_media").unwrap(),
+            ClientApiKeyId::new(KEY).unwrap(),
+        ),
+        CancellationToken::new(),
+        Arc::new(scope),
+    )
+}
+
+#[tokio::test]
+async fn split_groups_discover_only_tools_from_the_authorized_owner() {
+    for available in [[FIRST, SECOND].as_slice(), &[FIRST], &[SECOND]] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let server = MockServer::start().await;
+        super::handshake(&server).await;
+        let provider = provider_with_base_url(&store, server.uri());
+        for &id in available {
+            create_account(&store, id).await;
+            let response = json!({
+                "jsonrpc":"2.0","id":1,"result":{"tools":[
+                    {"name":"video_understanding.get_metadata","description":id,"inputSchema":{"type":"object"}},
+                    {"name":"sound.generate_audio","description":id,"inputSchema":{"type":"object"}}
+                ]}
+            });
+            Mock::given(method("POST"))
+                .and(path("/ps/mcp"))
+                .and(header("authorization", format!("Bearer at-{id}")))
+                .and(body_partial_json(json!({"method":"tools/list"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let reply = send_with_context(
+            &provider,
+            request(
+                "video-mcp",
+                json!({
+                    "jsonrpc":"2.0","method":"tools/list","id":"split"
+                }),
+            ),
+            split_attempt(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["id"], "split");
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), available.len());
+        for (name, owner) in [
+            ("video_understanding.get_metadata", FIRST),
+            ("sound.generate_audio", SECOND),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name);
+            assert_eq!(tool.is_some(), available.contains(&owner));
+            if let Some(tool) = tool {
+                assert_eq!(tool["description"], owner);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_groups_never_borrow_another_groups_account() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = MockServer::start().await;
+    let provider = provider_with_base_url(&store, server.uri());
+    let sound = || {
+        call(
+            "sound.generate_audio",
+            json!({"seconds":1,"caption":{"description":"rain"}}),
+        )
+    };
+    let upload = || {
+        request(
+            "video-files",
+            json!({
+                "file_name":"state.dat","file_size":100,"use_case":"codex",
+                "codex_connector_id":"connector_openai_audiogen","codex_action_name":"extend_audio"
+            }),
+        )
+    };
+    let live = || super::super::live::live_request_with_headers(Vec::new());
+    create_account(&store, FIRST).await;
+    for req in [sound(), upload(), live()] {
+        let error = provider
+            .clone()
+            .execute(req, split_attempt())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ProviderErrorKind::NoEligibleAccount);
+    }
+    create_account(&store, SECOND).await;
+    for (req, owner) in [
+        (sound(), SECOND),
+        (upload(), SECOND),
+        (live(), SECOND),
+        (create(), FIRST),
+    ] {
+        let stream = provider
+            .clone()
+            .execute(req, split_attempt())
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().provider_account_id().as_str(), owner);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn media_permissions_cover_upload_confirmation_and_direct_calls() {
+    let (provider, _, upstream) = setup(Arc::default()).await;
+    let denied = GroupPermissions {
+        sound: false,
+        video_understanding: false,
+        ..Default::default()
+    };
+    for (request, code) in [
+        (create(), "video_understanding_disabled"),
+        (confirm(), "video_understanding_disabled"),
+        (view(), "video_understanding_disabled"),
+        (
+            request(
+                "video-files",
+                json!({"codex_connector_id":"connector_openai_audiogen","file_name":"state.dat"}),
+            ),
+            "sound_disabled",
+        ),
+        (
+            call("sound.list_voices", json!({"source":"voicecaster"})),
+            "sound_disabled",
+        ),
+    ] {
+        let err = send_with_context(&provider, request, restricted_attempt(denied))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            gateway_core::error::GatewayError::from_provider(&err).client_error_code(),
+            Some(code)
+        );
+    }
+    // 无模型工具放行不影响上传指定的模型与文件绑定模型
+    for (req, kind) in [
+        (
+            request("video-files", json!({"codex_model":"blocked"})),
+            ProviderErrorKind::RequestPolicyDenied,
+        ),
+        (create(), ProviderErrorKind::NoEligibleAccount),
+        (confirm(), ProviderErrorKind::NoEligibleAccount),
+    ] {
+        assert_eq!(
+            send_with_context(&provider, req, restricted_attempt(Default::default()))
+                .await
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+    }
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -573,8 +831,8 @@ async fn video_discovery_is_scoped_to_the_lease_and_keeps_tool_definitions() {
         .expect(2)
         .mount(&upstream)
         .await;
-    let init = send(&provider, request("video-mcp",json!({"jsonrpc":"2.0","method":"initialize","id":"client",
-        "params":{"clientInfo":{"name":"caller","version":"1"},"protocolVersion":"2025-06-18","capabilities":{}}})), KEY).await.unwrap();
+    let init = send_with_context(&provider, request("video-mcp",json!({"jsonrpc":"2.0","method":"initialize","id":"client",
+        "params":{"clientInfo":{"name":"caller","version":"1"},"protocolVersion":"2025-06-18","capabilities":{}}})), restricted_attempt(Default::default())).await.unwrap();
     assert_eq!(init["id"], "client");
     assert_eq!(init["result"]["serverInfo"], info);
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");

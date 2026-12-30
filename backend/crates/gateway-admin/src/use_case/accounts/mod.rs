@@ -2,6 +2,7 @@
 
 mod reset_credit_automation;
 
+use self::reset_credit_automation::map_automation_store_error;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -222,8 +223,6 @@ pub(crate) struct DefaultAccountsService {
     snapshot: Arc<dyn SnapshotControl>,
     probe: Arc<dyn AccountProbe>,
     upstream_info: Option<Arc<dyn crate::ports::peer::PeerUpstreamService>>,
-    reset_credit_locks:
-        Arc<futures::lock::Mutex<BTreeMap<ProviderAccountId, Arc<futures::lock::Mutex<()>>>>>,
 }
 
 impl DefaultAccountsService {
@@ -253,20 +252,7 @@ impl DefaultAccountsService {
             snapshot,
             probe,
             upstream_info,
-            reset_credit_locks: Arc::new(futures::lock::Mutex::new(BTreeMap::new())),
         }
-    }
-
-    async fn reset_credit_lock(
-        &self,
-        account_id: &ProviderAccountId,
-    ) -> Arc<futures::lock::Mutex<()>> {
-        let mut locks = self.reset_credit_locks.lock().await;
-        Arc::clone(
-            locks
-                .entry(account_id.clone())
-                .or_insert_with(|| Arc::new(futures::lock::Mutex::new(()))),
-        )
     }
 
     async fn read_quotas(
@@ -867,6 +853,7 @@ impl AccountsService for DefaultAccountsService {
                         account_ids: vec![account_id.to_string()],
                         enabled: Some(true),
                         concurrency_limit: None,
+                        rpm_limit: None,
                         weight: None,
                         model_access: None,
                         group_ids: None,
@@ -938,7 +925,33 @@ impl AccountsService for DefaultAccountsService {
             ),
         >::new();
         let mut pauses = BTreeMap::new();
+        // 未修改额度时只需按平台分派提交后的通知，批量读取归属即可
+        let scopes = if command.quota_settings.is_none() && command.auto_use_quota_credits.is_none()
+        {
+            Some(
+                self.accounts
+                    .credential_export_scopes(&account_ids)
+                    .await
+                    .map_err(|error| map_store_error(error, "provider accounts"))?,
+            )
+        } else {
+            None
+        };
         for account_id in &account_ids {
+            if let Some(scopes) = &scopes {
+                let scope = scopes
+                    .get(account_id.as_str())
+                    .ok_or_else(|| AdminError::not_found("服务商账号不存在"))?;
+                let provider = self
+                    .providers
+                    .require(&scope.provider_kind)
+                    .map_err(|error| map_provider_error(error, "provider account"))?;
+                let (_, selected, _) = providers
+                    .entry(scope.provider_kind.clone())
+                    .or_insert_with(|| (provider, Vec::new(), Vec::new()));
+                selected.push(account_id.clone());
+                continue;
+            }
             let (mut item, provider) = self.provider_for_account(account_id).await?;
             if let Some(settings) = &command.quota_settings {
                 if !provider
@@ -1322,12 +1335,19 @@ impl AccountsService for DefaultAccountsService {
         context: &MutationContext,
         account_id: ProviderAccountId,
     ) -> Result<ProviderResetCredits, AdminError> {
-        let lock = self.reset_credit_lock(&account_id).await;
-        let _guard = lock.lock().await;
+        // 查卡本身不要求独占，未取得操作权时不能用这次观测覆盖正在变化的计划
+        let guard = self.try_reset_credit_lock(&account_id).await;
         let credits = self
             .reset_credits_upstream(context, account_id.clone())
             .await?;
-        if let Err(error) = self.remember_reset_credits(&account_id, &credits).await {
+        let update = async {
+            let Some(mut guard) = guard? else {
+                return Ok(());
+            };
+            guard.check().await.map_err(map_automation_store_error)?;
+            self.remember_reset_credits(&account_id, &credits).await
+        };
+        if let Err(error) = update.await {
             tracing::warn!(
                 account_id = account_id.as_str(),
                 error_kind = error.kind().as_str(),
@@ -1342,13 +1362,12 @@ impl AccountsService for DefaultAccountsService {
         context: &MutationContext,
         command: ConsumeProviderResetCredit,
     ) -> Result<ProviderResetCreditResult, AdminError> {
-        let lock = self.reset_credit_lock(&command.account_id).await;
-        let _guard = lock.lock().await;
+        let mut guard = self.reset_credit_lock(&command.account_id).await?;
         let automation = self
             .accounts
             .reset_credit_automation(command.account_id.as_str())
             .await
-            .map_err(|e| map_store_error(e, "reset-credit automation"))?;
+            .map_err(map_automation_store_error)?;
         if automation.as_ref().is_some_and(|record| {
             record
                 .state
@@ -1363,7 +1382,9 @@ impl AccountsService for DefaultAccountsService {
         }
         let account_id = command.account_id.clone();
         let requested_credit = command.credit_id.clone();
-        let result = self.consume_reset_credit_upstream(context, command).await?;
+        let result = self
+            .consume_reset_credit_upstream(context, command, guard.as_mut())
+            .await?;
         // 停用会保留用卡计划，仍需移除已确认消费的卡片
         if matches!(result.code.as_str(), "reset" | "already_redeemed")
             && let Err(error) = self
@@ -1520,12 +1541,20 @@ fn quota_usage_window(
     account_id: &str,
     window: &ProviderQuotaWindow,
 ) -> Option<AccountUsageWindowQuery> {
+    let (mut start, reset_at) = window.observed_bounds()?;
     let models = match &window.local_usage_attribution {
         QuotaLocalUsageAttribution::AccountWide => None,
-        QuotaLocalUsageAttribution::Models(ids) => Some(ids.clone()),
+        QuotaLocalUsageAttribution::Models(group) => {
+            if reset_at <= Utc::now() {
+                return None;
+            }
+            if let Some(since) = group.usage_since {
+                start = start.max(since);
+            }
+            Some(group.ids.clone())
+        }
         QuotaLocalUsageAttribution::Unavailable => return None,
     };
-    let (start, reset_at) = window.observed_bounds()?;
     let range = TimeRange::new(start, reset_at).ok()?;
     // 上游百分比以该 reset 边界定义；以当前时间回推会让本地 Token 属于另一窗口
     Some(AccountUsageWindowQuery {

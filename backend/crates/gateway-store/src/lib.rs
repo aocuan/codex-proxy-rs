@@ -31,9 +31,11 @@ use serde::Deserialize;
 
 mod admin_adapter;
 mod bundle;
+mod cluster;
 mod config;
 mod error;
 mod lease_renewal;
+mod timing;
 mod value;
 mod workers;
 
@@ -43,6 +45,7 @@ pub mod redis;
 
 pub(crate) use admin_adapter::*;
 pub use bundle::*;
+pub use cluster::cluster_id;
 pub use config::*;
 pub use error::{ConflictKind, StoreBackend, StoreError, StoreResult};
 pub(crate) use error::{

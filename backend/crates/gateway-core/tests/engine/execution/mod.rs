@@ -2,6 +2,7 @@
 
 mod account;
 mod identity;
+mod journal;
 mod outbound;
 use gateway_core::engine::extensions::{ExecutionExtensionIndex, ExecutionExtensionPlans};
 use gateway_core::engine::probe::AccountProbeTarget;
@@ -86,7 +87,11 @@ struct Budget {
 }
 
 impl ClientBudgetPort for Budget {
-    fn admit(&self, _: ClientApiKeyId) -> BoxFuture<'_, Result<(), GatewayError>> {
+    fn admit(
+        &self,
+        _: ClientApiKeyId,
+        _: ConfigRevision,
+    ) -> BoxFuture<'_, Result<Option<ConfigRevision>, GatewayError>> {
         Box::pin(async {
             assert!(self.active.load(Ordering::SeqCst));
             if self.reject {
@@ -95,7 +100,7 @@ impl ClientBudgetPort for Budget {
                         .with_client_code("key_daily_budget_exceeded"),
                 )
             } else {
-                Ok(())
+                Ok(None)
             }
         })
     }
@@ -739,7 +744,7 @@ fn reused_client_cannot_start_after_key_disable_or_snapshot_suspension() {
         }
         let result = block_on(service.start(next));
         let expected = if suspend {
-            GatewayErrorKind::Internal
+            GatewayErrorKind::RuntimeConfigurationUnavailable
         } else {
             GatewayErrorKind::Unauthorized
         };
@@ -1150,17 +1155,21 @@ struct RetryTestPolicy {
 }
 
 impl RequestPolicyPlan for RetryTestPolicy {
+    fn matches(&self, stage: RequestPolicyStage, _: RequestPolicyScope<'_>) -> bool {
+        matches!(stage, RequestPolicyStage::Retry)
+    }
+
     fn route_model(
         &self,
         _: ModelRouteInput,
     ) -> BoxFuture<'static, Result<ModelRouteDecision, RequestPolicyFault>> {
-        Box::pin(async { Ok(ModelRouteDecision::Unhandled) })
+        panic!("仅重试策略不应接收模型路由请求")
     }
     fn schedule_account(
         &self,
         _: AccountScheduleInput,
     ) -> BoxFuture<'static, Result<AccountScheduleDecision, RequestPolicyFault>> {
-        Box::pin(async { Ok(AccountScheduleDecision::Delegate) })
+        panic!("仅重试策略不应接收账号调度请求")
     }
     fn retry_decision(
         &self,
@@ -1185,7 +1194,7 @@ impl RequestPolicyPlan for RetryTestPolicy {
 
 struct RetryTestProvider {
     error: ProviderError,
-    calls: AtomicUsize,
+    calls: Mutex<Vec<Vec<ProviderAccountId>>>,
 }
 
 #[async_trait]
@@ -1204,9 +1213,18 @@ impl Provider for RetryTestProvider {
     async fn execute(
         self: Arc<Self>,
         request: ProviderRequest,
-        _: AttemptContext,
+        attempt: AttemptContext,
     ) -> Result<ProviderStream, ProviderError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(
+            attempt
+                .account_scope()
+                .unwrap()
+                .allowed_account_ids()
+                .cloned()
+                .collect(),
+        );
+        if calls.len() > 1 {
             return Err(ProviderError::new(
                 ProviderErrorKind::NoEligibleAccount,
                 UpstreamSendState::NotSent,
@@ -1216,7 +1234,7 @@ impl Provider for RetryTestProvider {
         let metadata = ProviderCallMetadata::new(
             candidate.provider().clone(),
             candidate.upstream_model().cloned().unwrap(),
-            ProviderAccountId::new("acct_openai").unwrap(),
+            calls[0][0].clone(),
             UpstreamTransport::new("http").unwrap(),
         );
         Ok(ProviderStream::new(
@@ -1224,6 +1242,108 @@ impl Provider for RetryTestProvider {
             futures::stream::iter([Err(self.error.stable_snapshot())]),
             (),
         ))
+    }
+}
+
+#[test]
+fn generation_and_retry_use_only_groups_authorizing_the_entire_operation() {
+    use gateway_core::account::GroupPermissions;
+    let images = AccountGroupId::new("grp_11111111111111111111111111111111").unwrap();
+    let agents = AccountGroupId::new("grp_22222222222222222222222222222222").unwrap();
+    let openai = ProviderKind::new("openai").unwrap();
+    let first = ProviderAccountId::new("acct_openai").unwrap();
+    let second = ProviderAccountId::new("acct_subagent").unwrap();
+    let directory = RuntimeAccountDirectory::new(
+        [
+            (
+                first.clone(),
+                RuntimeAccount::new(openai.clone(), [images.clone()].into()),
+            ),
+            (
+                second.clone(),
+                RuntimeAccount::new(openai.clone(), [agents.clone()].into()),
+            ),
+        ]
+        .into(),
+    )
+    .with_group_permissions(
+        [
+            (
+                images.clone(),
+                GroupPermissions {
+                    subagents: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                agents.clone(),
+                GroupPermissions {
+                    image_generation: false,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    );
+    let scope = ClientRoutingScope::restricted(
+        vec![
+            RoutingGroupSnapshot::new(images.clone(), "Images".to_owned()),
+            RoutingGroupSnapshot::new(agents.clone(), "Agents".to_owned()),
+        ],
+        [images, agents].into(),
+        [openai.clone()].into(),
+    )
+    .unwrap();
+    let snapshot = scoped_request_policy_snapshot(&[openai], Arc::new(directory), scope);
+    let handle = RuntimeSnapshotHandle::new(snapshot);
+    for (image, agent, expected) in [
+        (false, false, vec![first.clone(), second.clone()]),
+        (true, false, vec![first]),
+        (false, true, vec![second]),
+        (true, true, vec![]),
+    ] {
+        block_on(async {
+            let provider = Arc::new(RetryTestProvider {
+                error: ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::NotSent)
+                    .with_replay_safe(),
+                calls: Mutex::default(),
+            });
+            let service = DefaultExecutionService::new(
+                handle.clone(),
+                Arc::new(TrackingExecutionStore::default()),
+                ProviderRegistry::new([provider.clone() as Arc<dyn Provider>]).unwrap(),
+                Arc::new(Admissions::default()),
+                Arc::new(UnusedContinuation),
+                Arc::new(RecordingClientApiKeyUsage::default()),
+                Arc::new(crate::RecordingDiagnostics::default()),
+            );
+            let mut input = request(&service, ClientTransport::HttpJson);
+            let mut body = json!({"model":"gpt-start","input":"test"});
+            if image {
+                body["tools"] = json!([{"type":"image_generation"}]);
+            }
+            if agent {
+                body["client_metadata"] = json!({"x-openai-subagent":"collab_spawn"});
+            }
+            input.operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object("openai", body.as_object().unwrap().clone()).unwrap(),
+            ));
+            let result = service.start(input).await;
+            if expected.is_empty() {
+                assert!(
+                    matches!(result, Err(error) if error.kind() == GatewayErrorKind::PolicyDenied)
+                );
+                assert!(provider.calls.lock().unwrap().is_empty());
+            } else {
+                let mut started = result
+                    .unwrap_or_else(|error| panic!("image={image}, agent={agent}: {error:?}"));
+                assert!(started.session.collect_uncommitted().await.is_err());
+                assert_eq!(
+                    *provider.calls.lock().unwrap(),
+                    [expected.clone(), expected]
+                );
+            }
+        });
     }
 }
 
@@ -1303,7 +1423,7 @@ fn retry_policy_can_stop_but_cannot_bypass_replay_safety() {
             };
             let provider = Arc::new(RetryTestProvider {
                 error,
-                calls: AtomicUsize::new(0),
+                calls: Mutex::default(),
             });
             let facts = Arc::new(Mutex::new(vec![]));
             let generation = super::extensions::reference("retry-policy");
@@ -1337,7 +1457,7 @@ fn retry_policy_can_stop_but_cannot_bypass_replay_safety() {
                 .await
                 .unwrap();
             assert!(started.session.collect_uncommitted().await.is_err());
-            assert_eq!(provider.calls.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(provider.calls.lock().unwrap().len(), expected_calls);
             let observed = facts.lock().unwrap();
             assert_eq!(observed[0].retry_allowed, expected_allowed);
             assert_eq!(observed[0].send_state, send_state);
@@ -1372,7 +1492,7 @@ impl RequestPolicyPlan for NestedRoutingPolicy {
         &self,
         input: ModelRouteInput,
     ) -> BoxFuture<'static, Result<ModelRouteDecision, RequestPolicyFault>> {
-        let provider = if input.suppresses_plugin("nested-fixture") {
+        let provider = if input.scope().extensions.contains("nested-fixture") {
             "nested"
         } else {
             "openai"
@@ -1528,8 +1648,18 @@ fn request_policy_snapshot(
             })
             .collect(),
     ));
+    scoped_request_policy_snapshot(providers, directory, ClientRoutingScope::all_accounts())
+        .with_extensions(Some(generation))
+}
+
+fn scoped_request_policy_snapshot(
+    providers: &[ProviderKind],
+    directory: Arc<RuntimeAccountDirectory>,
+    scope: ClientRoutingScope,
+) -> RuntimeSnapshot {
     let capabilities =
-        ModelCapabilities::new(BTreeSet::from([OperationKind::Generate]), Some(16_000));
+        ModelCapabilities::new(BTreeSet::from([OperationKind::Generate]), Some(16_000))
+            .with_feature(Feature::Tools, gateway_core::routing::SupportLevel::Native);
     RuntimeSnapshot::new(
         ConfigRevision::new(1).unwrap(),
         gateway_core::settings::SettingsValues::new(2, "smart", Default::default(), None, None),
@@ -1547,22 +1677,18 @@ fn request_policy_snapshot(
         vec![ClientPolicy::new(
             ClientApiKeyId::new("key_start_test").unwrap(),
             PlaintextClientApiKey::new("sk_start_test").unwrap(),
-            Arc::new(FrozenAccountScope::new(
-                Arc::clone(&directory),
-                ClientRoutingScope::all_accounts(),
-            )),
+            Arc::new(FrozenAccountScope::new(Arc::clone(&directory), scope)),
             true,
             RateLimits::unlimited(),
         )],
     )
     .unwrap()
     .with_account_directory(directory)
-    .with_extensions(Some(generation))
 }
 
 fn plugin_origin_scope() -> gateway_core::engine::extensions::ExtensionCallScope {
-    gateway_core::engine::extensions::ExtensionCallScope::default().with_request(Arc::new(
-        gateway_core::engine::extensions::RequestContext {
+    gateway_core::engine::extensions::ExtensionCallScope::default().with_request(
+        gateway_core::engine::extensions::RequestFacts {
             method: "POST".into(),
             uri: "/plugin/proxy".into(),
             http_version: "HTTP/1.1".into(),
@@ -1572,8 +1698,9 @@ fn plugin_origin_scope() -> gateway_core::engine::extensions::ExtensionCallScope
             )],
             peer_addr: None,
             client_ip: Some("192.0.2.49".parse().unwrap()),
-        },
-    ))
+        }
+        .freeze(),
+    )
 }
 
 #[test]
@@ -1978,10 +2105,11 @@ fn check_native_response_observations(
         {
             let websocket = observer.websocket_observations.lock().unwrap();
             assert_eq!(websocket.len(), expected_websocket_events);
-            assert!(websocket.iter().all(|observation| {
-                observation.wire().protocol() == "xai"
-                    && observation.wire().data().get("native_translated").is_none()
-            }));
+            assert!(
+                websocket
+                    .iter()
+                    .all(|(protocol, translated)| protocol == "xai" && !*translated)
+            );
         }
         started.session.commit_downstream(Some(200)).await.unwrap();
         started.session.detach_finalize().await;
@@ -2321,7 +2449,7 @@ fn model_routing_policy_selects_native_provider() {
         assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
         let inputs = policy.inputs.lock().unwrap();
         assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].client_key_id().as_str(), "key_start_test");
+        assert_eq!(inputs[0].scope().client_key_id.as_str(), "key_start_test");
         assert_eq!(
             inputs[0]
                 .available_providers()
@@ -2763,20 +2891,21 @@ impl Provider for ObservationProvider {
 #[derive(Default)]
 struct RecordingRequestObserver {
     observations: Mutex<Vec<RequestObservation>>,
-    websocket_observations: Mutex<Vec<WebSocketResponseObservation>>,
+    websocket_observations: Mutex<Vec<(String, bool)>>,
 }
 
 impl RequestObserverPlan for RecordingRequestObserver {
     fn dispatch_websocket_response(
         &self,
-        generation: ExtensionSetReference,
-        observation: WebSocketResponseObservation,
+        generation: &ExtensionSetReference,
+        observation: WebSocketResponseObservation<'_>,
     ) {
         assert!(generation.is_ready());
-        self.websocket_observations
-            .lock()
-            .unwrap()
-            .push(observation);
+        let wire = observation.wire();
+        self.websocket_observations.lock().unwrap().push((
+            wire.protocol().to_owned(),
+            wire.data().get("native_translated").is_some(),
+        ));
     }
 
     fn dispatch(&self, generation: ExtensionSetReference, observation: RequestObservation) {
@@ -3237,6 +3366,36 @@ fn assert_cleanup_completed(admissions: &Admissions, budget: &Budget, request_id
 }
 
 #[test]
+fn drain_finishes_a_charged_stream_and_rejects_new_admission() {
+    block_on(async {
+        let admissions = Arc::new(Admissions::default());
+        let budget = Arc::new(Budget {
+            active: admissions.active.clone(),
+            ..Default::default()
+        });
+        let service = charged_service(admissions.clone(), Some(budget.clone()), false);
+        let mut started = service
+            .start(request(&service, ClientTransport::HttpSse))
+            .await
+            .unwrap();
+        consume_charged_prefix(started.session.as_mut()).await;
+
+        let mut drain = std::pin::pin!(service.drain_executions());
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        let late = service
+            .start(request(&service, ClientTransport::WebSocket))
+            .await;
+        assert!(matches!(late, Err(error) if error.kind() == GatewayErrorKind::Cancelled));
+        assert!(started.session.next_event().await.unwrap().is_some());
+        assert!(started.session.next_event().await.unwrap().is_none());
+        assert!(started.session.is_finalized());
+        started.session.detach_finalize().await;
+        assert_cleanup_completed(&admissions, &budget, &started.request_id);
+        assert!(futures::poll!(drain.as_mut()).is_ready());
+    });
+}
+
+#[test]
 fn shutdown_cancels_charged_execution_and_rejects_new_admission() {
     block_on(async {
         let admissions = Arc::new(Admissions::default());
@@ -3542,6 +3701,7 @@ use gateway_core::engine::observation::{
 use gateway_core::engine::policy::{
     AccountPolicyError, AccountScheduleDecision, AccountScheduleInput, ModelRouteDecision,
     ModelRouteInput, RequestPolicyExtensionIndex, RequestPolicyFault, RequestPolicyPlan,
+    RequestPolicyScope, RequestPolicyStage,
 };
 use gateway_core::engine::probe::{AccountProbe, AccountProbeErrorSource, AccountProbeRequest};
 use gateway_core::engine::provider::{
@@ -5021,7 +5181,10 @@ fn start_snapshot_with_image_policy(
                     .as_ref()
                     .clone()
                     .with_fast_mode_override(Some(fast_mode))
-                    .with_image_generation(allow_image_generation),
+                    .with_permissions(gateway_core::account::GroupPermissions {
+                        image_generation: allow_image_generation,
+                        ..Default::default()
+                    }),
             ),
             enabled,
             limits,
@@ -5059,9 +5222,11 @@ fn start_operation_for_model(model: &str) -> Operation {
 #[derive(Default)]
 struct BoundedAdmissions {
     active: Mutex<BTreeSet<ModelRequestId>>,
+    waiting: gateway_core::concurrency::ConcurrencyWaitQueue<ClientApiKeyId>,
     granted: AtomicUsize,
     rpm_exhausted: AtomicBool,
-    hold_acquisition: AtomicBool,
+    acquisition_gate: Mutex<Option<oneshot::Receiver<()>>>,
+    initial_ttl: Mutex<Option<Duration>>,
 }
 
 #[derive(Default)]
@@ -5162,9 +5327,43 @@ fn account_wait_starts_its_own_budget_after_client_admission() {
     });
 }
 
+impl BoundedAdmissions {
+    fn hold_acquisition(&self) -> oneshot::Sender<()> {
+        let (release, gate) = oneshot::channel();
+        *self.acquisition_gate.lock().unwrap() = Some(gate);
+        release
+    }
+
+    fn remove(&self, key: &ClientApiKeyId, id: &ModelRequestId) -> bool {
+        let removed = self.active.lock().unwrap().remove(id);
+        if removed {
+            self.waiting.notify_capacity_available(key);
+        }
+        removed
+    }
+}
+
 impl ClientAdmissionPort for BoundedAdmissions {
-    fn abandon(&self, _: &ClientApiKeyId, id: &ModelRequestId) {
-        self.active.lock().unwrap().remove(id);
+    fn admission_wait_queue(
+        &self,
+    ) -> gateway_core::concurrency::ConcurrencyWaitQueue<ClientApiKeyId> {
+        self.waiting.clone()
+    }
+
+    fn abandon(&self, key: &ClientApiKeyId, id: &ModelRequestId) {
+        self.remove(key, id);
+    }
+
+    fn maintain(
+        &self,
+        _: &ClientApiKeyId,
+        _: &ModelRequestId,
+        _: gateway_core::lifecycle::Deadline,
+        initial_ttl: Option<Duration>,
+        _: gateway_core::lifecycle::CancellationToken,
+    ) -> Box<dyn gateway_core::lifecycle::LeaseGuard> {
+        *self.initial_ttl.lock().unwrap() = initial_ttl;
+        Box::new(())
     }
 
     fn admit(
@@ -5191,8 +5390,9 @@ impl ClientAdmissionPort for BoundedAdmissions {
                 active.insert(request.model_request_id);
             }
             self.granted.fetch_add(1, Ordering::SeqCst);
-            if self.hold_acquisition.load(Ordering::SeqCst) {
-                futures::future::pending::<()>().await;
+            let gate = self.acquisition_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.await.expect("admission gate");
             }
             Ok(ClientAdmissionDecision::Granted)
         })
@@ -5200,10 +5400,10 @@ impl ClientAdmissionPort for BoundedAdmissions {
 
     fn release<'a>(
         &'a self,
-        _: &'a ClientApiKeyId,
+        key: &'a ClientApiKeyId,
         id: &'a ModelRequestId,
     ) -> BoxFuture<'a, Result<bool, ClientAdmissionError>> {
-        Box::pin(async move { Ok(self.active.lock().unwrap().remove(id)) })
+        Box::pin(async move { Ok(self.remove(key, id)) })
     }
 
     fn restore(
@@ -5281,7 +5481,11 @@ fn client_queue_allows_five_running_five_waiting_and_rejects_the_eleventh() {
             "waiting must not consume admission/RPM"
         );
         drop(running.remove(0));
-        let first = waiting.remove(0).await.unwrap();
+        let first = waiting
+            .remove(0)
+            .now_or_never()
+            .expect("the queue head should retry immediately after release")
+            .unwrap();
         assert_eq!(admissions.active.lock().unwrap().len(), 5);
         assert_eq!(admissions.granted.load(Ordering::SeqCst), 6);
         assert!(waiting[0].as_mut().now_or_never().is_none());
@@ -5316,6 +5520,53 @@ fn cancelled_waiter_releases_its_place_and_new_requests_do_not_overtake_fifo() {
         let later = later.await.unwrap();
         drop(later);
         assert!(admissions.active.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn cancelling_a_queued_key_request_reclaims_its_place_before_the_next_admission() {
+    block_on(async {
+        for at_head in [true, false] {
+            let (service, admissions) = queue_service(1, 2, Duration::from_secs(2));
+            let running = service
+                .start(request(&service, ClientTransport::HttpSse))
+                .await
+                .unwrap();
+            let mut other = service.start(request(&service, ClientTransport::HttpSse));
+            let req = request(&service, ClientTransport::HttpSse);
+            let prepared = service.prepare_execution(req.client).await.unwrap();
+            let cancellation = prepared.cancellation();
+            let mut queued = service.start_prepared(
+                prepared,
+                gateway_core::engine::execution::PreparedExecutionRequest {
+                    public_model: req.public_model,
+                    operation: req.operation,
+                    metadata: req.metadata,
+                },
+            );
+            if !at_head {
+                assert!(futures::poll!(other.as_mut()).is_pending());
+            }
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            if at_head {
+                assert!(futures::poll!(other.as_mut()).is_pending());
+            }
+
+            cancellation.cancel();
+            assert!(matches!(
+                futures::poll!(queued.as_mut()),
+                std::task::Poll::Ready(Err(error)) if error.kind() == GatewayErrorKind::Cancelled
+            ));
+            let mut replacement = service.start(request(&service, ClientTransport::HttpSse));
+            assert!(futures::poll!(replacement.as_mut()).is_pending());
+            assert_eq!(admissions.granted.load(Ordering::SeqCst), 1);
+            drop(running);
+            let first = other.await.unwrap();
+            assert!(futures::poll!(replacement.as_mut()).is_pending());
+            drop(first);
+            drop(replacement.await.unwrap());
+            assert_eq!(admissions.granted.load(Ordering::SeqCst), 3);
+        }
     });
 }
 
@@ -5365,6 +5616,50 @@ fn disabled_key_queue_reports_the_concurrency_limit() {
 }
 
 #[test]
+fn drain_removes_waiting_requests_before_the_active_slot_is_released() {
+    block_on(async {
+        let (service, admissions) = queue_service(1, 1, Duration::from_secs(60));
+        let running = service
+            .start(request(&service, ClientTransport::HttpJson))
+            .await
+            .unwrap();
+        let mut waiting = service.start(request(&service, ClientTransport::HttpSse));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        let mut drain = std::pin::pin!(service.drain_executions());
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        assert!(
+            matches!(futures::poll!(waiting.as_mut()), std::task::Poll::Ready(Err(error)) if error.kind() == GatewayErrorKind::ProviderInfrastructureUnavailable)
+        );
+        assert_eq!(admissions.granted.load(Ordering::SeqCst), 1);
+        assert_eq!(admissions.active.lock().unwrap().len(), 1);
+        drop(running);
+        assert!(futures::poll!(drain.as_mut()).is_ready());
+    });
+}
+
+#[test]
+fn client_lease_maintenance_discounts_the_time_waiting_for_the_grant_reply() {
+    use gateway_core::lifecycle::REQUEST_LEASE_TTL;
+
+    block_on(async {
+        let (service, admissions) = queue_service(1, 0, Duration::from_secs(1));
+        let reply = admissions.hold_acquisition();
+        let started = Instant::now();
+        let mut pending = service.start(request(&service, ClientTransport::HttpSse));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        assert!(admissions.initial_ttl.lock().unwrap().is_none());
+        let held = Instant::now();
+        futures_timer::Delay::new(Duration::from_millis(5)).await;
+        let elapsed = held.elapsed();
+        reply.send(()).unwrap();
+        let _running = pending.await.unwrap();
+        let initial = admissions.initial_ttl.lock().unwrap().unwrap();
+        assert!(initial <= REQUEST_LEASE_TTL - elapsed);
+        assert!(initial >= REQUEST_LEASE_TTL - started.elapsed());
+    });
+}
+
+#[test]
 fn shutdown_waits_for_both_pending_admission_and_running_execution() {
     block_on(async {
         let (service, admissions) = queue_service(2, 0, Duration::from_secs(1));
@@ -5372,7 +5667,7 @@ fn shutdown_waits_for_both_pending_admission_and_running_execution() {
             .start(request(&service, ClientTransport::HttpJson))
             .await
             .unwrap();
-        admissions.hold_acquisition.store(true, Ordering::SeqCst);
+        let _reply = admissions.hold_acquisition();
         let mut pending = service.start(request(&service, ClientTransport::HttpSse));
         assert!(futures::poll!(pending.as_mut()).is_pending());
         assert_eq!(admissions.active.lock().unwrap().len(), 2);
@@ -5392,7 +5687,7 @@ fn shutdown_waits_for_both_pending_admission_and_running_execution() {
 fn cancelling_pending_admission_cleans_up_a_slot_acquired_before_the_reply() {
     use futures::FutureExt;
     let (service, admissions) = queue_service(1, 1, Duration::from_secs(2));
-    admissions.hold_acquisition.store(true, Ordering::SeqCst);
+    let _reply = admissions.hold_acquisition();
     let mut pending = service.start(request(&service, ClientTransport::HttpSse));
     assert!(pending.as_mut().now_or_never().is_none());
     assert_eq!(admissions.active.lock().unwrap().len(), 1);
@@ -6036,14 +6331,16 @@ fn image_policy_stays_frozen_for_prepared_requests_and_refreshes_for_the_next_tu
                 .client()
                 .policy()
                 .account_scope()
-                .allows_image_generation()
+                .permissions()
+                .image_generation
         );
         let next = service.prepare_execution(client).await.unwrap();
         assert!(
             next.client()
                 .policy()
                 .account_scope()
-                .allows_image_generation()
+                .permissions()
+                .image_generation
         );
         let input = request(&service, ClientTransport::WebSocket);
         let operation = Operation::Generate(GenerateRequest::from_protocol_payload(

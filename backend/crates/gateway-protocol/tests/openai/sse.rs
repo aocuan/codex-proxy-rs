@@ -4,13 +4,40 @@ use gateway_protocol::openai::sse::{
     DONE_SSE_FRAME, MAX_SSE_EVENT_BUFFER_BYTES, SseError, SseEvent, SseEventDecoder,
     encode_sse_event, encode_sse_event_with_metadata, parse_sse_events,
     response_failed_sse_data_from_error_event, response_failed_sse_event,
-    response_failed_sse_event_with_id, sse_frame_end, sse_frame_is_done,
+    response_failed_sse_event_with_id, single_line_sse_data, sse_frame_end, sse_frame_is_done,
 };
 use serde_json::json;
 
-fn sse_body_has_done(body: &str) -> bool {
-    body.trim_end_matches(['\r', '\n'])
-        .ends_with(DONE_SSE_FRAME.trim_end_matches(['\r', '\n']))
+#[test]
+fn borrowed_sse_data_matches_full_parsing_and_rejects_ambiguous_frames() {
+    for frame in [
+        "event: delta\ndata: {\"type\":\"delta\"}\n\n",
+        "event:delta\r\ndata:  文字\r\n\r\n",
+        "data:{}",
+        "data:",
+        "event:\ndata: \\n\n\n",
+    ] {
+        let (name, data) = single_line_sse_data(frame).unwrap();
+        let events = parse_sse_events(frame).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(name, events[0].event.as_deref());
+        assert_eq!(data, events[0].data);
+    }
+    for frame in [
+        "data: [DONE]\n\n",
+        "data: [DONE]\nextra\n\n",
+        "data: a\ndata: b\n\n",
+        "data: a\n\ndata: b\n\n",
+        "event: a\nevent: b\ndata: c\n\n",
+        "id: a\ndata: x\n\n",
+        "data: x\nretry: invalid\n\n",
+        "\u{feff}data: a\n\n",
+        ": heartbeat\n\n",
+    ] {
+        assert!(single_line_sse_data(frame).is_none(), "{frame:?}");
+    }
+    let oversized = format!("data: {}", "x".repeat(MAX_SSE_EVENT_BUFFER_BYTES));
+    assert!(single_line_sse_data(&oversized).is_none());
 }
 
 #[test]
@@ -81,6 +108,7 @@ fn incremental_decoder_should_ignore_bom_only_at_the_stream_start() {
 
 #[test]
 fn parser_should_ignore_done_control_frame() {
+    assert!(sse_frame_is_done(DONE_SSE_FRAME));
     assert!(
         parse_sse_events(DONE_SSE_FRAME)
             .expect("valid done frame")
@@ -184,6 +212,30 @@ fn raw_frame_decoder_should_preserve_exact_frame_across_chunk_boundaries() {
         frames[0].events()[0].data,
         r#"{ "type": "response.future", "opaque": true }"#
     );
+}
+
+#[test]
+fn raw_frame_decoder_keeps_frame_boundaries_with_a_large_frame_and_a_partial_tail() {
+    let payload = format!(
+        r#"{{"type":"response.future","opaque":"{}"}}"#,
+        "x".repeat(8192)
+    );
+    for newline in ["\n", "\r\n"] {
+        let frame = format!("event: response.future{newline}data: {payload}{newline}{newline}");
+        let mut decoder = SseEventDecoder::default();
+        let split = frame.len() - 1;
+        assert!(decoder.push_frames(&frame.as_bytes()[..split]).is_empty());
+        let frames = decoder.push_frames(b"\ndata: one\n\ndata: two\r\n\r\ndata: thr");
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].raw(), frame.as_bytes());
+        assert_eq!(frames[0].events()[0].data, payload);
+        assert_eq!(frames[1].raw(), b"data: one\n\n");
+        assert_eq!(frames[2].raw(), b"data: two\r\n\r\n");
+        let last = decoder.push_frames(b"ee\n\n");
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].raw(), b"data: three\n\n");
+        assert!(decoder.finish_frames().is_empty());
+    }
 }
 
 #[test]
@@ -520,19 +572,6 @@ fn done_frame_detection_should_require_exact_single_data_field() {
 }
 
 #[test]
-fn body_done_detection_should_only_accept_a_terminal_done_frame() {
-    assert_eq!(
-        [
-            "event: response.completed\ndata: {}\n\ndata: [DONE]\n\n",
-            "data: [DONE]\r\n\r\n",
-            "data: [DONE]\n\nevent: ping\ndata: {}\n\n",
-        ]
-        .map(sse_body_has_done),
-        [true, true, false]
-    );
-}
-
-#[test]
 fn frame_end_should_support_lf_and_crlf_boundaries() {
     assert_eq!(
         [
@@ -541,8 +580,18 @@ fn frame_end_should_support_lf_and_crlf_boundaries() {
             sse_frame_end(b"data: incomplete"),
             sse_frame_end(b"data: one\n\ndata: two\r\n\r\n"),
             sse_frame_end(b"data: one\r\n\r\ndata: two\n\n"),
+            sse_frame_end(b"\r\n\r\n\n"),
+            sse_frame_end(b"\n\n\r\n\r\n"),
         ],
-        [Some(11), Some(13), None, Some(11), Some(13)]
+        [
+            Some(11),
+            Some(13),
+            None,
+            Some(11),
+            Some(13),
+            Some(4),
+            Some(2)
+        ]
     );
 }
 

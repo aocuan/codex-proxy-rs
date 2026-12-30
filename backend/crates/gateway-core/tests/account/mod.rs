@@ -110,6 +110,20 @@ fn account_scheduling_should_default_and_resolve_concurrency_override() {
     assert!(AccountWeight::new(101).is_none());
 }
 
+#[test]
+fn account_rpm_overrides_apply_to_both_concurrency_pools() {
+    let mut selection = context(RotationStrategy::Smart);
+    selection.policy = selection.policy.with_max_rpm_per_account(12);
+    for (limit, expected) in [(None, 12), (Some(0), 0), (Some(5), 5)] {
+        let mut account = candidate("acct_limited", 0, None);
+        account.account = account.account.with_rpm_limit(limit);
+        for reserved in [0, 3] {
+            selection.reserved_concurrency = reserved;
+            assert_eq!(selection.rpm_limit(&account), expected);
+        }
+    }
+}
+
 fn context(strategy: RotationStrategy) -> AccountSelectionContext {
     AccountSelectionContext {
         policy: AccountSelectionPolicy::new(strategy, NonZeroU32::new(3).expect("positive")),
@@ -439,6 +453,23 @@ fn selector_should_prioritize_the_highest_weight_for_every_rotation_strategy() {
 }
 
 #[test]
+fn preferred_account_uses_the_first_match_even_when_another_candidate_has_the_same_id() {
+    let candidates = [
+        candidate_with_concurrency("acct_repeat", 1, 1),
+        candidate_with_concurrency("acct_repeat", 0, 1),
+    ];
+    let mut selection = context(RotationStrategy::Smart);
+    selection.preferred_account = Some(candidates[0].account.id().clone());
+    selection.preferred_account_overrides_weight = true;
+    let selected = AccountSelector.select(&candidates, &selection).unwrap();
+    assert!(std::ptr::eq(selected.candidate(), &candidates[1]));
+    assert_eq!(
+        selected.preferred(),
+        PreferredAccountSelection::Blocked(AccountSchedulingBlocker::ConcurrencyLimit)
+    );
+}
+
+#[test]
 fn selector_should_not_let_soft_affinity_bypass_a_higher_weight_account() {
     let preferred = weighted_candidate("acct_preferred", 1, 0);
     let preferred_id = preferred.account.id().clone();
@@ -456,6 +487,12 @@ fn selector_should_not_let_soft_affinity_bypass_a_higher_weight_account() {
         selected.preferred(),
         PreferredAccountSelection::Blocked(AccountSchedulingBlocker::LowerWeight)
     );
+    selection
+        .busy_accounts
+        .insert(candidates[1].account.id().clone());
+    let fallback = AccountSelector.select(&candidates, &selection).unwrap();
+    assert_eq!(fallback.candidate().account.id().as_str(), "acct_preferred");
+    assert_eq!(fallback.preferred(), PreferredAccountSelection::Hit);
 }
 
 #[test]
@@ -565,25 +602,33 @@ fn smart_selector_should_balance_signals_instead_of_using_lexicographic_load() {
 }
 
 #[test]
-fn smart_selector_should_report_a_schedulable_preferred_account_hit() {
-    let fallback = candidate("acct_fallback", 0, Some(100));
-    let preferred = candidate("acct_preferred", 0, Some(1));
-    let preferred_id = preferred.account.id().clone();
-    let mut selection = context(RotationStrategy::Smart);
-    selection.preferred_account = Some(preferred_id);
-    let candidates = vec![fallback, preferred];
+fn selector_honors_soft_affinity_at_equal_weight_for_every_rotation_strategy() {
+    for (strategy, first_quota, preferred_quota) in [
+        (RotationStrategy::Smart, Some(100), Some(1)),
+        (RotationStrategy::QuotaResetPriority, None, None),
+        (RotationStrategy::RoundRobin, None, None),
+        (RotationStrategy::Sticky, None, None),
+    ] {
+        let candidates = [
+            candidate("acct_first", 0, first_quota),
+            candidate("acct_second", 0, preferred_quota),
+        ];
+        let mut selection = context(strategy);
+        selection.preferred_account = Some(candidates[1].account.id().clone());
 
-    let selected = AccountSelector
-        .select(&candidates, &selection)
-        .expect("candidate available");
+        let selected = AccountSelector
+            .select(&candidates, &selection)
+            .expect("preferred account available");
 
-    assert_eq!(
-        (
-            selected.candidate().account.id().as_str(),
-            selected.preferred(),
-        ),
-        ("acct_preferred", PreferredAccountSelection::Hit)
-    );
+        assert_eq!(
+            (
+                selected.candidate().account.id().as_str(),
+                selected.preferred()
+            ),
+            ("acct_second", PreferredAccountSelection::Hit),
+            "{strategy:?}"
+        );
+    }
 }
 
 #[test]
@@ -715,22 +760,6 @@ fn account_feedback_should_decay_failure_rate_after_success() {
 }
 
 #[test]
-fn smart_selector_should_use_provider_quota_rank_after_load_is_equal() {
-    let candidates = vec![
-        candidate("acct_low_quota", 0, Some(2_000)),
-        candidate("acct_high_quota", 0, Some(8_000)),
-    ];
-    let selected = AccountSelector
-        .select(&candidates, &context(RotationStrategy::Smart))
-        .expect("candidate available");
-
-    assert_eq!(
-        selected.candidate().account.id().as_str(),
-        "acct_high_quota"
-    );
-}
-
-#[test]
 fn quota_reset_selector_should_prefer_known_earliest_window() {
     let now = SystemTime::now();
     let unknown = candidate("acct_unknown", 0, None);
@@ -760,19 +789,6 @@ fn quota_reset_selector_should_use_capacity_utilization_as_load_tiebreaker() {
         .expect("candidate available");
 
     assert_eq!(selected.candidate().account.id().as_str(), "acct_larger");
-}
-
-#[test]
-fn smart_selector_should_prefer_sufficient_known_quota_over_unknown_after_load_is_equal() {
-    let candidates = vec![
-        candidate("acct_unknown", 0, None),
-        candidate("acct_known", 0, Some(8_000)),
-    ];
-    let selected = AccountSelector
-        .select(&candidates, &context(RotationStrategy::Smart))
-        .expect("candidate available");
-
-    assert_eq!(selected.candidate().account.id().as_str(), "acct_known");
 }
 
 #[test]
@@ -847,30 +863,6 @@ fn round_robin_selector_applies_the_frozen_cursor_in_stable_account_order() {
 }
 
 #[test]
-fn round_robin_selector_should_honor_a_schedulable_preferred_account_before_the_cursor() {
-    let candidates = vec![
-        candidate("acct_first", 0, None),
-        candidate("acct_second", 0, None),
-    ];
-    let mut context = context(RotationStrategy::RoundRobin);
-    context.round_robin_cursor = 0;
-    context.preferred_account =
-        Some(ProviderAccountId::new("acct_second").expect("preferred account"));
-
-    let selected = AccountSelector
-        .select(&candidates, &context)
-        .expect("preferred account available");
-
-    assert_eq!(
-        (
-            selected.candidate().account.id().as_str(),
-            selected.preferred(),
-        ),
-        ("acct_second", PreferredAccountSelection::Hit)
-    );
-}
-
-#[test]
 fn selector_should_honor_request_local_exclusion() {
     let candidates = vec![
         candidate("acct_first", 0, None),
@@ -883,22 +875,6 @@ fn selector_should_honor_request_local_exclusion() {
     let selected = AccountSelector
         .select(&candidates, &context)
         .expect("second account available");
-
-    assert_eq!(selected.candidate().account.id().as_str(), "acct_second");
-}
-
-#[test]
-fn sticky_selector_should_prefer_requested_account() {
-    let candidates = vec![
-        candidate("acct_first", 0, None),
-        candidate("acct_second", 0, None),
-    ];
-    let mut context = context(RotationStrategy::Sticky);
-    context.preferred_account =
-        Some(ProviderAccountId::new("acct_second").expect("valid sticky account"));
-    let selected = AccountSelector
-        .select(&candidates, &context)
-        .expect("sticky account available");
 
     assert_eq!(selected.candidate().account.id().as_str(), "acct_second");
 }

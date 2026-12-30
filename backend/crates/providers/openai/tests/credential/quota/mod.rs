@@ -98,6 +98,15 @@ async fn quota_background_operations_use_current_global_identity_and_recover_fro
         assert_eq!(requests.len() - before, 3);
         for request in &requests[before..] {
             assert_eq!(request.headers["user-agent"], ua);
+            for name in [
+                "originator",
+                "oai-did",
+                "x-openai-web-frontend",
+                "oai-app-brand",
+                "x-openai-codex-pricing-chooser",
+            ] {
+                assert!(!request.headers.contains_key(name), "unexpected {name}");
+            }
         }
     }
 }
@@ -109,6 +118,7 @@ fn wire_profile() -> CodexWireProfileState {
         codex_version: "0.144.0".to_owned(),
         desktop_version: "1.0.0".to_owned(),
         desktop_build: "1".to_owned(),
+        chromium_major: None,
         os_type: "linux".to_owned(),
         os_version: "6.8".to_owned(),
         arch: "x86_64".to_owned(),
@@ -1250,4 +1260,44 @@ async fn first_plan_header_can_suspend_paid_text_without_fabricating_quota_acces
     assert!(current.health_paused(SystemTime::now()));
     assert!(!store.has_quota(id));
     assert_eq!(current.quota(), account.quota());
+}
+
+#[tokio::test]
+async fn manual_and_scheduled_quota_refresh_require_the_same_account_lease() {
+    use gateway_core::provider_ports::{
+        ProviderLeaseAcquisition, ProviderLeasePort, ProviderLeaseRequest,
+        ProviderRefreshLeaseRequest,
+    };
+    let server = MockServer::start().await;
+    Mock::given(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"rate_limit":{"allowed":true,"primary_window":{"used_percent":10}}}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_quota_lease").await;
+    let account = store.account("acct_quota_lease").unwrap();
+    let leases = Arc::new(crate::support::TestLeaseCoordinator::default());
+    let service = quota_service_with_base_url(
+        &store,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        server.uri(),
+    )
+    .with_leases(leases.clone());
+    let request = ProviderRefreshLeaseRequest::quota(&account);
+    assert!(request.is_quota());
+    let ProviderLeaseAcquisition::Acquired(guard) = leases
+        .try_acquire(ProviderLeaseRequest::Refresh(request))
+        .await
+        .unwrap()
+    else {
+        panic!("quota lease")
+    };
+    assert!(service.refresh_account(account.id()).await.is_err());
+    assert_eq!(service.synchronize().await.unwrap().transient, 1);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    drop(guard);
+    service.refresh_account(account.id()).await.unwrap();
 }

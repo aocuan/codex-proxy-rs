@@ -17,11 +17,12 @@ use gateway_core::account::{
     QuotaAccessChange, QuotaObservation, QuotaObservationTouch, QuotaState, QuotaWriteOutcome,
 };
 use gateway_core::error::{StoreError, StoreErrorKind};
+use gateway_core::policy::ClientApiKeyId;
 use gateway_core::provider_ports::{
-    ProviderCooldown, ProviderCooldownPort, ProviderCooldownScope, ProviderRefreshPolicy,
-    ProviderRuntimePolicyPort, ProviderScopedCooldown, ProviderSessionAffinityKey,
-    ProviderSessionAffinityPort, ProviderSessionExclusionPort, ProviderSessionExclusions,
-    ProviderStoreError,
+    ProviderAccountAdmission, ProviderCooldown, ProviderCooldownPort, ProviderCooldownScope,
+    ProviderRefreshPolicy, ProviderRuntimePolicyPort, ProviderScopedCooldown,
+    ProviderSessionAffinityKey, ProviderSessionAffinityPort, ProviderSessionExclusionPort,
+    ProviderSessionExclusions, ProviderStoreError,
 };
 use gateway_core::routing::ProviderKind;
 use provider_xai::{
@@ -256,6 +257,7 @@ pub struct MemoryProviderAccountStore {
     accounts: Mutex<BTreeMap<ProviderAccountId, StoredAccount>>,
     quota_reads: AtomicUsize,
     fail_provider_listing: AtomicBool,
+    pub stale_credential: Mutex<Option<ProviderAccountId>>,
 }
 
 impl MemoryProviderAccountStore {
@@ -303,10 +305,6 @@ impl MemoryProviderAccountStore {
         lock(&self.accounts)
             .get(id)
             .map(|stored| stored.credential.clone())
-    }
-
-    pub fn len(&self) -> usize {
-        lock(&self.accounts).len()
     }
 
     pub fn quota_reads(&self) -> usize {
@@ -431,7 +429,9 @@ impl ProviderAccountStore for MemoryProviderAccountStore {
         expected_revision: CredentialRevision,
     ) -> Result<LoadedCredential, StoreError> {
         let loaded = self.load_current_credential(account).await?;
-        if loaded.account.revision() != expected_revision {
+        if loaded.account.revision() != expected_revision
+            || lock(&self.stale_credential).as_ref() == Some(account)
+        {
             return Err(conflict());
         }
         Ok(loaded)
@@ -748,6 +748,7 @@ fn rebuild_account(previous: &ProviderAccount, replacement: AccountReplacement) 
         replacement.last_error_message,
     )
     .with_scheduling(previous.concurrency_limit(), previous.weight())
+    .with_rpm_limit(previous.rpm_limit())
     .with_refresh_schedule(replacement.has_refresh_token, replacement.next_refresh_at)
     .with_outbound_proxy(previous.outbound_proxy().cloned())
 }
@@ -848,6 +849,7 @@ impl ProviderRuntimePolicyPort for RequestProfileRuntimePolicy {
 
 #[derive(Default)]
 pub struct TestSessionAffinity {
+    cursors: Mutex<BTreeMap<(ProviderKind, ClientApiKeyId), u64>>,
     pub bindings: Mutex<
         BTreeMap<
             (ProviderKind, ProviderSessionAffinityKey),
@@ -907,15 +909,20 @@ impl ProviderSessionAffinityPort for TestSessionAffinity {
     }
     fn round_robin_cursor<'a>(
         &'a self,
-        _: &'a ProviderKind,
-        _: &'a gateway_core::policy::ClientApiKeyId,
+        provider: &'a ProviderKind,
+        client_key: &'a ClientApiKeyId,
     ) -> futures::future::BoxFuture<'a, Result<u64, ProviderStoreError>> {
-        panic!("unused session round robin cursor")
+        Box::pin(async move {
+            Ok(lock(&self.cursors)
+                .get(&(provider.clone(), client_key.clone()))
+                .copied()
+                .unwrap_or_default())
+        })
     }
     fn admit_account<'a>(
         &'a self,
         provider: &'a ProviderKind,
-        admission: gateway_core::provider_ports::ProviderAccountAdmission<'a>,
+        admission: ProviderAccountAdmission<'a>,
     ) -> futures::future::BoxFuture<'a, Result<bool, ProviderStoreError>> {
         Box::pin(async move {
             let count = self
@@ -928,17 +935,36 @@ impl ProviderSessionAffinityPort for TestSessionAffinity {
             {
                 return Ok(false);
             }
-            let claim = admission.session().expect("session admission");
+            let mut cursors = lock(&self.cursors);
             let mut bindings = lock(&self.bindings);
-            let key = (provider.clone(), claim.key.clone());
-            if bindings.get(&key).map(|(binding, _)| binding) != claim.expected {
-                return Ok(false);
+            let position = match admission {
+                ProviderAccountAdmission::RoundRobin {
+                    client_key, cursor, ..
+                } => {
+                    let next = cursors
+                        .entry((provider.clone(), client_key.clone()))
+                        .or_default();
+                    if *next != cursor {
+                        return Ok(false);
+                    }
+                    Some(next)
+                }
+                ProviderAccountAdmission::Session(_) => None,
+            };
+            if let Some(claim) = admission.session() {
+                let key = (provider.clone(), claim.key.clone());
+                if bindings.get(&key).map(|(binding, _)| binding) != claim.expected {
+                    return Ok(false);
+                }
+                let binding = gateway_core::provider_ports::ProviderSessionBinding::new(
+                    claim.account.clone(),
+                    format!("{count:032x}"),
+                )?;
+                bindings.insert(key, (binding, claim.ttl));
             }
-            let binding = gateway_core::provider_ports::ProviderSessionBinding::new(
-                claim.account.clone(),
-                format!("{count:032x}"),
-            )?;
-            bindings.insert(key, (binding, claim.ttl));
+            if let Some(next) = position {
+                *next += 1;
+            }
             Ok(true)
         })
     }

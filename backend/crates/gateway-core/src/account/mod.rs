@@ -8,6 +8,8 @@ mod health;
 pub use health::{AccountHealth, HealthIssue, HealthSignal, PlanChange};
 mod fast_mode;
 pub use fast_mode::FastMode;
+mod group_permissions;
+pub use group_permissions::{GroupFeature, GroupPermissions};
 mod location;
 pub(crate) use location::validate_country;
 pub use location::{InvalidRequestLocation, RequestLocation};
@@ -25,7 +27,9 @@ pub use quota_settings::{
 mod proxy;
 pub use proxy::{InvalidOutboundProxy, OutboundProxy};
 mod recent_requests;
-pub use recent_requests::{InvalidRecentRequestSnapshot, RecentRequestSnapshot};
+pub use recent_requests::{
+    InvalidRecentRequestSnapshot, RecentRequestSnapshot, RecentRequestWindow,
+};
 mod scheduling;
 pub mod scope;
 mod selection;
@@ -41,7 +45,8 @@ pub use scheduling::{
 pub(crate) use selection::smart_score;
 pub use selection::*;
 pub use store::{
-    AccountCatalogObservation, AccountCatalogOmissions, ProviderAccountStore, QuotaWarmupState,
-    QuotaWarmupStateUpdate, RecentRequestStore, SessionDataRevision, StoredAccountCatalog,
+    AccountCatalogObservation, AccountCatalogOmissions, CredentialBatch, ProviderAccountStore,
+    QuotaWarmupState, QuotaWarmupStateUpdate, RecentRequestStore, SessionDataRevision,
+    StoredAccountCatalog,
 };
 pub use upstream::*;

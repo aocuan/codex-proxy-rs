@@ -12,6 +12,7 @@ use futures::lock::Mutex;
 use futures::{FutureExt as _, Stream, StreamExt as _, pin_mut, select_biased};
 use futures_timer::Delay;
 
+use crate::health::{HealthProbe, HealthState};
 use crate::lifecycle::CancellationToken;
 use crate::routing::ConfigRevision;
 use crate::routing::snapshot::{RuntimeSnapshotCompileError, RuntimeSnapshotCompiler};
@@ -181,6 +182,51 @@ impl RuntimeSnapshotPublisher {
     /// 串行重编译并替换本进程快照；无法确认配置时暂停新请求
     pub async fn refresh(&self) -> Result<ConfigRevision, RuntimeSnapshotCompileError> {
         self.refresh_with_mode(RefreshMode::Required).await
+    }
+
+    /// 新准入不等待通知或下个周期，检测到回退也重新读取全部权限
+    pub async fn confirm_revision(&self) -> Result<ConfigRevision, RuntimeSnapshotCompileError> {
+        let persisted = self
+            .compiler
+            .store()
+            .current_config_revision()
+            .await
+            .map_err(|_| RuntimeSnapshotCompileError::StoreUnavailable)?;
+        self.confirm_observed_revision(persisted).await
+    }
+
+    /// 仅接收当前准入边界读取的持久版本，仍由发布器决定是否重载和复核
+    pub(crate) async fn confirm_observed_revision(
+        &self,
+        persisted: ConfigRevision,
+    ) -> Result<ConfigRevision, RuntimeSnapshotCompileError> {
+        let ready = || {
+            self.snapshots
+                .acquire()
+                .is_ok_and(|snapshot| snapshot.revision() == persisted)
+        };
+        if ready() {
+            return Ok(persisted);
+        }
+        // 重载仍与本地提交串行，等待锁的请求复用同一轮已发布结果
+        let _refresh = self.refresh_lock.lock().await;
+        let revision = if ready() {
+            persisted
+        } else {
+            self.refresh_locked_with_priority(RefreshMode::Required)
+                .await?
+        };
+        if self
+            .compiler
+            .store()
+            .current_config_revision()
+            .await
+            .map_err(|_| RuntimeSnapshotCompileError::StoreUnavailable)?
+            != revision
+        {
+            return Err(RuntimeSnapshotCompileError::RevisionChanged);
+        }
+        Ok(revision)
     }
 
     async fn refresh_with_mode(
@@ -383,6 +429,29 @@ impl RuntimeSnapshotPublisher {
             WorkerContribution::Registration(reconciliation),
             WorkerContribution::Registration(subscription),
         ])
+    }
+}
+
+/// 集群就绪探针只核对版本，不抢占正在运行的刷新或替换快照
+impl HealthProbe for RuntimeSnapshotPublisher {
+    fn name(&self) -> &'static str {
+        "config_revision"
+    }
+
+    fn required_for_readiness(&self) -> bool {
+        true
+    }
+
+    fn check(&self) -> BoxFuture<'_, HealthState> {
+        Box::pin(async move {
+            match self.compiler.store().current_config_revision().await {
+                Ok(revision) if self.published_revision() == Some(revision) => HealthState::Healthy,
+                Ok(_) => HealthState::Unhealthy("Configuration revision is stale".to_owned()),
+                Err(_) => {
+                    HealthState::Unhealthy("Configuration revision is unavailable".to_owned())
+                }
+            }
+        })
     }
 }
 

@@ -472,10 +472,8 @@ pub struct CodexRequestContext<'a> {
     pub account_id: Option<&'a str>,
     /// 代理请求 ID
     pub request_id: &'a str,
-    /// 调用方 Client Key 记录 ID，与账号共同隔离会话标识，后台请求缺省
-    pub client_api_key_id: Option<&'a gateway_core::policy::ClientApiKeyId>,
-    /// 本地账号记录 ID，不随凭据刷新或画像变化而改变
-    pub provider_account_id: Option<&'a gateway_core::account::ProviderAccountId>,
+    /// 选号后确定的会话标识映射范围，后台请求缺省时使用账号安装身份
+    pub correlation_scope: Option<crate::transport::CorrelationScope<'a>>,
     /// 当前账号同一 turn 内的 opaque sticky-routing 状态
     pub turn_state: Option<&'a str>,
     /// 客户端 turn metadata；其中 installation ID 已按当前账号处理
@@ -514,8 +512,7 @@ impl<'a> CodexRequestContext<'a> {
             authorization,
             account_id,
             request_id,
-            client_api_key_id: None,
-            provider_account_id: None,
+            correlation_scope: None,
             turn_state: None,
             turn_metadata: None,
             version: None,
@@ -674,6 +671,7 @@ pub struct CodexBackendStreamingResponse {
     pub transport_metrics: CodexTransportMetrics,
     /// terminal completed 后是否由池中 WebSocket 保留 connection-local continuation
     pub connection_local_continuation: bool,
+    pub(crate) socket_location: Option<crate::transport::protocol::responses::SocketLocation>,
 }
 
 /// 独立端点以实际响应类型区分完整 JSON 和原始 SSE 流
@@ -800,7 +798,12 @@ impl CodexBackendClient {
         self
     }
 
+    pub(crate) fn socket_pool(&self) -> Option<&CodexWebSocketPool> {
+        self.websocket_pool.as_deref()
+    }
+
     /// 绑定 Responses WebSocket 请求使用的共享连接池
+    #[must_use]
     pub fn with_websocket_pool(mut self, pool: Arc<CodexWebSocketPool>) -> Self {
         self.websocket_pool = Some(pool);
         self
@@ -1152,40 +1155,49 @@ pub(in crate::transport) async fn http_json_upstream_error(
 pub(in crate::transport) fn project_websocket_request(
     request: &mut CodexResponsesRequest,
     start_ms: &str,
+    edits: &mut super::super::edits::BodyEdits,
 ) {
-    // 上游通过流式事件执行，下游仍按客户端原来的偏好返回响应
     if !request.stream() {
-        request
-            .body_mut()
-            .insert("stream".to_owned(), Value::Bool(true));
+        edits.set("", request.body_mut(), "stream", Value::Bool(true));
     }
     let responses_lite = request.responses_lite.clone();
     let turn_state = request.turn_state.clone();
-    let Value::Object(metadata) = request
-        .body_mut()
-        .entry("client_metadata")
-        .or_insert_with(|| Value::Object(Default::default()))
-    else {
+    let fields = request.body_mut();
+    if !fields.contains_key("client_metadata") {
+        edits.set(
+            "",
+            fields,
+            "client_metadata",
+            Value::Object(Default::default()),
+        );
+    }
+    let Some(Value::Object(metadata)) = fields.get_mut("client_metadata") else {
         return;
     };
-    if let Some(responses_lite) = responses_lite {
-        metadata
-            .entry(WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY.to_owned())
-            .or_insert(Value::String(responses_lite));
+    const PARENT: &str = "/client_metadata";
+    if let Some(responses_lite) = responses_lite
+        && !metadata.contains_key(WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY)
+    {
+        edits.set(
+            PARENT,
+            metadata,
+            WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY,
+            Value::String(responses_lite),
+        );
     }
     match turn_state {
-        Some(turn_state) => {
-            metadata.insert(
-                X_CODEX_TURN_STATE_CLIENT_METADATA_KEY.to_owned(),
-                Value::String(turn_state),
-            );
-        }
-        None => {
-            metadata.remove(X_CODEX_TURN_STATE_CLIENT_METADATA_KEY);
-        }
+        Some(turn_state) => edits.set(
+            PARENT,
+            metadata,
+            X_CODEX_TURN_STATE_CLIENT_METADATA_KEY,
+            Value::String(turn_state),
+        ),
+        None => edits.remove(PARENT, metadata, X_CODEX_TURN_STATE_CLIENT_METADATA_KEY),
     }
-    metadata.insert(
-        X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY.to_string(),
+    edits.set(
+        PARENT,
+        metadata,
+        X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY,
         Value::String(start_ms.to_owned()),
     );
 }

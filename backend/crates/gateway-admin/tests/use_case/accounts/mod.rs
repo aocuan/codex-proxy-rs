@@ -63,6 +63,7 @@ use gateway_admin::{
         provider::{
             ProviderAdmin, ProviderAdminError, ProviderAdminErrorKind, ProviderAdminRegistry,
         },
+        reset_credit_automation::ResetCreditGuard,
         store::{
             AccountRuntimeStore, AccountStore, AdminStoreError, AdminStoreErrorKind,
             AdminStoreResult, SettingsStore,
@@ -97,6 +98,8 @@ pub(super) struct FakeProviderAdmin {
     reset_credit_result: Mutex<String>,
     reset_credit_query_started: tokio::sync::Notify,
     reset_credit_query_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    reset_credit_consume_started: tokio::sync::Notify,
+    reset_credit_consume_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     profile_result: Mutex<Result<ProviderProfileStatistics, ProviderAdminErrorKind>>,
     subscription_result: Mutex<Result<Option<ProviderSubscription>, ProviderAdminErrorKind>>,
     personal_info_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -134,6 +137,8 @@ impl FakeProviderAdmin {
             reset_credit_result: Mutex::new("reset".into()),
             reset_credit_query_started: tokio::sync::Notify::new(),
             reset_credit_query_gate: Mutex::new(None),
+            reset_credit_consume_started: tokio::sync::Notify::new(),
+            reset_credit_consume_gate: Mutex::new(None),
             profile_result: Mutex::new(Ok(empty_profile_statistics())),
             subscription_result: Mutex::new(Ok(None)),
             personal_info_barrier: Mutex::new(None),
@@ -587,6 +592,11 @@ impl ProviderAdmin for FakeProviderAdmin {
             .lock()
             .expect("provider reset-credit commands")
             .push(command);
+        self.reset_credit_consume_started.notify_one();
+        let gate = self.reset_credit_consume_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
         self.require_available()?;
         if let Some(kind) = self.reset_credit_failure.lock().unwrap().take() {
             return Err(ProviderAdminError::new(kind));
@@ -664,6 +674,8 @@ pub(super) struct FakeAccountStore {
     update_commands: Mutex<Vec<UpdateAccount>>,
     automation_before_save:
         Mutex<Option<gateway_admin::model::reset_credit_automation::ResetCreditAutomation>>,
+    reset_credit_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    lose_reset_credit_lock_on_check: Mutex<Option<usize>>,
     automations: Mutex<
         BTreeMap<String, gateway_admin::model::reset_credit_automation::ResetCreditAutomation>,
     >,
@@ -707,6 +719,8 @@ impl FakeAccountStore {
             quota_forecast_history: Mutex::new(QuotaForecastHistory::default()),
             update_commands: Mutex::new(Vec::new()),
             automation_before_save: Mutex::default(),
+            reset_credit_locks: Mutex::default(),
+            lose_reset_credit_lock_on_check: Mutex::default(),
             automations: Mutex::default(),
         })
     }
@@ -1306,6 +1320,7 @@ impl SettingsStore for StaticSettingsStore {
                 refresh_margin_seconds: 300,
                 refresh_concurrency: 2,
                 max_concurrent_per_account: 1,
+                max_rpm_per_account: 0,
                 max_waiting_per_key: 0,
                 max_waiting_per_account: 0,
                 key_queue_timeout_seconds: 30,
@@ -2057,6 +2072,7 @@ async fn accounts_update_should_commit_then_release_disabled_account_and_publish
                 account_id: "acct_test".to_owned(),
                 enabled: false,
                 concurrency_limit: None,
+                rpm_limit: None,
                 weight: gateway_core::account::AccountWeight::DEFAULT,
                 group_ids: Vec::new(),
             },
@@ -2098,6 +2114,7 @@ async fn accounts_update_should_not_notify_provider_when_store_commit_fails() {
                 account_id: "acct_test".to_owned(),
                 enabled: false,
                 concurrency_limit: None,
+                rpm_limit: None,
                 weight: gateway_core::account::AccountWeight::DEFAULT,
                 group_ids: Vec::new(),
             },
@@ -2144,6 +2161,7 @@ async fn accounts_batch_update_should_commit_once_and_notify_each_provider() {
                 account_ids: vec!["acct_openai".to_owned(), "acct_xai".to_owned()],
                 enabled: Some(false),
                 concurrency_limit: Some(None),
+                rpm_limit: None,
                 weight: Some(gateway_core::account::AccountWeight::DEFAULT),
                 group_ids: Some(Vec::new()),
             },
@@ -2157,8 +2175,7 @@ async fn accounts_batch_update_should_commit_once_and_notify_each_provider() {
     assert_eq!(
         recorded(&events),
         [
-            "store.load_account",
-            "store.load_account",
+            "store.credential_export_scopes",
             "store.batch_update_accounts",
             "provider.account_unavailable",
             "provider.account_facts_changed",
@@ -2167,6 +2184,56 @@ async fn accounts_batch_update_should_commit_once_and_notify_each_provider() {
             "snapshot.publish_committed",
         ]
     );
+}
+
+#[tokio::test]
+async fn accounts_batch_update_checks_all_selected_accounts_before_committing() {
+    let events = events();
+    let provider = FakeProviderAdmin::new("openai", events.clone());
+    let store = FakeAccountStore::new("openai", events.clone());
+    let mut accounts = (0..1_000)
+        .map(|index| {
+            let mut account = account_record("openai");
+            account.id = format!("acct_{index}");
+            account
+        })
+        .collect::<Vec<_>>();
+    let command = BatchUpdateAccounts {
+        account_ids: accounts.iter().map(|account| account.id.clone()).collect(),
+        quota_settings: None,
+        auto_use_quota_credits: None,
+        enabled: None,
+        concurrency_limit: Some(None),
+        rpm_limit: None,
+        weight: None,
+        group_ids: None,
+        model_access: None,
+        outbound_proxy: None,
+    };
+    accounts.pop();
+    store.set_accounts(accounts);
+    let services = accounts_service(provider, store.clone()).await;
+    let error = services
+        .accounts()
+        .batch_update(&context("missing-account"), command)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), gateway_admin::model::AdminErrorKind::NotFound);
+    assert!(store.audit_requests().is_empty());
+    assert_eq!(recorded(&events).len(), 1);
+}
+
+fn account_list_query(page_size: u16) -> AccountListQuery {
+    AccountListQuery {
+        account_ids: None,
+        page: 1,
+        page_size: gateway_admin::model::PageSize::new(page_size).expect("page size"),
+        provider_kind: None,
+        group_filter: None,
+        search: None,
+        status: None,
+        sort: Vec::new(),
+    }
 }
 
 #[tokio::test]
@@ -2185,16 +2252,7 @@ async fn accounts_list_should_return_complete_directory_semantics() {
     let services = accounts_service(provider, store).await;
     let page = services
         .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list(account_list_query(20))
         .await
         .expect("complete account directory");
 
@@ -2269,16 +2327,7 @@ async fn accounts_should_fill_missing_plan_from_quota_without_overriding_known_s
         let services = accounts_service(provider, store).await;
         let page = services
             .accounts()
-            .list(AccountListQuery {
-                account_ids: None,
-                page: 1,
-                page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-                provider_kind: None,
-                group_filter: None,
-                search: None,
-                status: None,
-                sort: None,
-            })
+            .list(account_list_query(20))
             .await
             .expect("account list");
         let account = page.items.first().expect("account item");
@@ -2328,6 +2377,7 @@ async fn accounts_list_should_degrade_quota_failure_to_empty_window_without_drop
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });
@@ -2360,16 +2410,7 @@ async fn accounts_list_should_degrade_quota_failure_to_empty_window_without_drop
 
     let page = services
         .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(4).expect("page size"),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list(account_list_query(4))
         .await
         .expect("one failing quota must not fail the directory page");
 
@@ -2417,67 +2458,35 @@ async fn accounts_list_should_degrade_quota_failure_to_empty_window_without_drop
 }
 
 #[tokio::test]
-async fn accounts_list_should_prefer_credential_error_over_quota_exhaustion() {
-    let provider = FakeProviderAdmin::new("openai", events());
-    let mut account = account_record("openai");
-    account.quota = QuotaState::exhausted(
+async fn accounts_list_reports_credential_errors_even_when_quota_is_exhausted() {
+    let mut expired = account_record("openai");
+    expired.quota = QuotaState::exhausted(
         QuotaEvidence::ProviderDenied,
         std::time::SystemTime::now(),
         None,
     );
-    account.access_token_expires_at = Some(Utc::now() - TimeDelta::minutes(5));
-    let store = FakeAccountStore::with_account(account, events());
+    expired.access_token_expires_at = Some(Utc::now() - TimeDelta::minutes(5));
+    let mut unknown = account_record("openai");
+    unknown.credential_state = CredentialState::Unknown;
 
-    let page = accounts_service(provider, store)
-        .await
-        .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
-        .await
-        .expect("usage-limited account directory");
-
-    assert_eq!(
-        page.items.first().expect("account item").projection.status,
-        gateway_admin::model::accounts::AccountStatus::Error,
-    );
-}
-
-#[tokio::test]
-async fn accounts_list_should_map_unknown_credential_to_error_not_normal() {
-    // Unknown 不可调度，Admin 不得显示为 normal
-    let provider = FakeProviderAdmin::new("openai", events());
-    let mut account = account_record("openai");
-    account.credential_state = CredentialState::Unknown;
-    let store = FakeAccountStore::with_account(account, events());
-
-    let page = accounts_service(provider, store)
-        .await
-        .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
-        .await
-        .expect("unknown account directory");
-
-    assert_eq!(
-        page.items.first().expect("account item").projection.status,
-        gateway_admin::model::accounts::AccountStatus::Error,
-    );
+    for (case, account) in [
+        ("expired with exhausted quota", expired),
+        ("unknown", unknown),
+    ] {
+        let provider = FakeProviderAdmin::new("openai", events());
+        let store = FakeAccountStore::with_account(account, events());
+        let page = accounts_service(provider, store)
+            .await
+            .accounts()
+            .list(account_list_query(20))
+            .await
+            .expect("account directory");
+        assert_eq!(
+            page.items.first().expect("account item").projection.status,
+            gateway_admin::model::accounts::AccountStatus::Error,
+            "{case}",
+        );
+    }
 }
 
 #[tokio::test]
@@ -2509,16 +2518,7 @@ async fn accounts_list_keeps_normal_status_when_only_the_display_quota_is_exhaus
     let page = accounts_service(provider, store)
         .await
         .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list(account_list_query(20))
         .await
         .expect("account directory with display quota limit");
 
@@ -3050,16 +3050,7 @@ async fn peer_account_usage_should_follow_budget_windows_without_borrowing_pool_
         let services = accounts_service(provider.clone(), store.clone()).await;
         let page = services
             .accounts()
-            .list(AccountListQuery {
-                account_ids: None,
-                page: 1,
-                page_size: gateway_admin::model::PageSize::new(20).unwrap(),
-                provider_kind: None,
-                group_filter: None,
-                search: None,
-                status: None,
-                sort: None,
-            })
+            .list(account_list_query(20))
             .await
             .unwrap();
         assert_eq!(
@@ -3153,16 +3144,7 @@ async fn api_key_list_and_detail_accumulate_usage_since_creation() {
     let services = accounts_service(provider, store.clone()).await;
     let page = services
         .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).unwrap(),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list(account_list_query(20))
         .await
         .unwrap();
     assert!(page.items[0].quota.windows.is_empty());
@@ -3229,16 +3211,7 @@ async fn accounts_list_and_detail_keep_recent_week_usage_separate_from_group_quo
         });
         let page = services
             .accounts()
-            .list(AccountListQuery {
-                account_ids: None,
-                page: 1,
-                page_size: gateway_admin::model::PageSize::new(20).unwrap(),
-                provider_kind: None,
-                group_filter: None,
-                search: None,
-                status: None,
-                sort: None,
-            })
+            .list(account_list_query(20))
             .await
             .unwrap();
         let detail = services
@@ -3310,6 +3283,7 @@ async fn accounts_list_should_attach_local_usage_to_quota_windows() {
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });
@@ -3323,16 +3297,7 @@ async fn accounts_list_should_attach_local_usage_to_quota_windows() {
     let page = accounts_service(provider, store.clone())
         .await
         .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list(account_list_query(20))
         .await
         .expect("quota window usage");
 
@@ -3412,16 +3377,7 @@ async fn accounts_list_and_quota_refresh_should_select_the_same_weekly_or_monthl
         );
         let page = services
             .accounts()
-            .list(AccountListQuery {
-                account_ids: None,
-                page: 1,
-                page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-                provider_kind: None,
-                group_filter: None,
-                search: None,
-                status: None,
-                sort: None,
-            })
+            .list(account_list_query(20))
             .await
             .expect("list accounts");
         let refreshed = services
@@ -3497,13 +3453,28 @@ async fn account_windows_attach_only_the_usage_allowed_by_the_provider() {
                 provider_data: None,
             },
         ],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     };
     let ids = std::collections::BTreeSet::from(["model-in-group".to_owned()]);
     let mut grouped = quota.windows[1].clone();
     grouped.key = "known-group".to_owned();
-    grouped.local_usage_attribution = QuotaLocalUsageAttribution::Models(ids.clone());
+    let since = Utc::now() + TimeDelta::hours(1);
+    grouped.local_usage_attribution = QuotaLocalUsageAttribution::Models(
+        gateway_admin::model::provider_credentials::QuotaModelGroup {
+            ids: ids.clone(),
+            usage_since: Some(since),
+            denied_until: None,
+        },
+    );
+    let mut expired = grouped.clone();
+    expired.key = "expired".to_owned();
+    expired.reset_at = Some(Utc::now() - TimeDelta::seconds(1));
+    if let QuotaLocalUsageAttribution::Models(group) = &mut expired.local_usage_attribution {
+        group.usage_since = None;
+    }
+    quota.windows.push(expired);
     quota.windows.push(grouped);
     provider.set_quota(quota);
     let store = FakeAccountStore::new("openai", events());
@@ -3528,16 +3499,7 @@ async fn account_windows_attach_only_the_usage_allowed_by_the_provider() {
     let page = accounts_service(provider, store.clone())
         .await
         .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).expect("page size"),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list(account_list_query(20))
         .await
         .expect("quota window usage");
 
@@ -3560,6 +3522,7 @@ async fn account_windows_attach_only_the_usage_allowed_by_the_provider() {
         [
             ("core-primary", Some(12_818_806)),
             ("codex-bengalfox-primary", None),
+            ("expired", None),
             ("known-group", Some(85)),
         ],
     );
@@ -3574,6 +3537,8 @@ async fn account_windows_attach_only_the_usage_allowed_by_the_provider() {
     assert_eq!(queries.len(), 2);
     assert_eq!(queries[0].models, None);
     assert_eq!(queries[1].models.as_ref(), Some(&ids));
+    assert_eq!(queries[1].range.start, since);
+    assert_eq!(queries[1].range.end, reset_at);
 }
 
 #[tokio::test]
@@ -3779,6 +3744,7 @@ fn empty_quota() -> ProviderQuota {
         observed_at: None,
         refresh_token_expires_at: None,
         windows: Vec::new(),
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     }
@@ -3834,6 +3800,7 @@ pub(super) fn account_record(kind: &str) -> AccountRecord {
         next_refresh_at: Some(now + TimeDelta::minutes(30)),
         enabled: true,
         concurrency_limit: None,
+        rpm_limit: None,
         weight: gateway_core::account::AccountWeight::DEFAULT,
         credential_state: CredentialState::Ready,
         credential_observed_at: now,
@@ -4181,6 +4148,7 @@ pub(super) fn import_settings() -> gateway_admin::model::accounts::AccountImport
         notes: Some("团队备用".to_owned()),
         model_access: Default::default(),
         enabled: false,
+        rpm_limit: None,
         concurrency_limit: Some(
             gateway_core::account::AccountConcurrencyLimit::new(3).expect("concurrency"),
         ),
@@ -4199,16 +4167,7 @@ async fn unregistered_provider_accounts_have_no_live_management_capabilities() {
     let services = accounts_service(provider, store).await;
     let page = services
         .accounts()
-        .list(AccountListQuery {
-            account_ids: None,
-            page: 1,
-            page_size: gateway_admin::model::PageSize::new(20).unwrap(),
-            provider_kind: None,
-            group_filter: None,
-            search: None,
-            status: None,
-            sort: None,
-        })
+        .list(account_list_query(20))
         .await
         .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -4338,16 +4297,7 @@ async fn account_capacity_should_batch_page_ids_and_distinguish_idle_from_unavai
                 .await;
             let page = services
                 .accounts()
-                .list(AccountListQuery {
-                    account_ids: None,
-                    page: 1,
-                    page_size: gateway_admin::model::PageSize::new(20).unwrap(),
-                    provider_kind: None,
-                    group_filter: None,
-                    search: None,
-                    status: None,
-                    sort: None,
-                })
+                .list(account_list_query(20))
                 .await
                 .unwrap();
             if empty {
@@ -4369,10 +4319,52 @@ async fn account_capacity_should_batch_page_ids_and_distinguish_idle_from_unavai
     }
 }
 
+struct FakeResetCreditGuard {
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    lose_on_check: Option<usize>,
+}
+
+#[async_trait]
+impl ResetCreditGuard for FakeResetCreditGuard {
+    async fn check(&mut self) -> AdminStoreResult<()> {
+        if let Some(index) = &mut self.lose_on_check {
+            *index = index.saturating_sub(1);
+            if *index == 0 {
+                return Err(AdminStoreError::new(
+                    AdminStoreErrorKind::Unavailable,
+                    "reset-credit automation",
+                    "lost reset-credit lock",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl gateway_admin::ports::reset_credit_automation::ResetCreditAutomationStore
     for FakeAccountStore
 {
+    async fn try_lock_reset_credit(
+        &self,
+        account_id: &str,
+    ) -> AdminStoreResult<Option<Box<dyn ResetCreditGuard>>> {
+        let lock = self
+            .reset_credit_locks
+            .lock()
+            .unwrap()
+            .entry(account_id.to_owned())
+            .or_default()
+            .clone();
+        let Ok(guard) = lock.try_lock_owned() else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(FakeResetCreditGuard {
+            _lock: guard,
+            lose_on_check: self.lose_reset_credit_lock_on_check.lock().unwrap().take(),
+        })))
+    }
+
     async fn reset_credit_automation(
         &self,
         account_id: &str,

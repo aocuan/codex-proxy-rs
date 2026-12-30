@@ -1,4 +1,4 @@
-import type { TableSort } from '@codex-proxy/ui'
+import type { TableColumn } from '@codex-proxy/ui'
 import type { Ref } from 'vue'
 import type { AccountEvaluationSnapshot } from './useAccountEvaluations'
 import type { Account, AccountEvaluationStatus } from '@/api'
@@ -7,18 +7,21 @@ import { useDocumentVisibility, useTimeoutPoll } from '@vueuse/core'
 import { computed, onMounted, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
 import { ApiError } from '@/api/request'
+import { quotaWindowTokens } from '@/components/account-usage-window/presenter'
 import { usePagedQuery } from '@/composables/usePagedQuery'
-import { useTableSort } from '@/composables/useTableSort'
+import { useTableSortState } from '@/composables/useTableSort'
 import { errorMessage } from '@/utils/operation'
-import { accountColumns } from '../constants'
 
-export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolean> }) {
+export function useAccountsQuery(
+  visibleColumns: Ref<TableColumn<Account>[]>,
+  options: { includeEvaluationHistory: Ref<boolean> },
+) {
   const searchQuery = shallowRef('')
   const providerQuery = shallowRef('')
   const statusQuery = shallowRef('')
   const evaluationStatusQuery = shallowRef<AccountEvaluationStatus | ''>('')
   const groupQuery = shallowRef('')
-  const sort = useTableSort(accountColumns, 'accounts')
+  const sortState = useTableSortState(visibleColumns, 'accounts')
   const refreshInterval = shallowRef('15')
   const refreshing = shallowRef(false)
   const refreshError = shallowRef('')
@@ -46,8 +49,8 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
           status: statusQuery.value || undefined,
           evaluationStatus: evaluationStatusQuery.value || undefined,
           groupId: groupQuery.value || undefined,
-          sortBy: sort.value?.key,
-          sortDirection: sort.value?.direction,
+          sortBy: Object.keys(sortState.value).join(',') || undefined,
+          sortDirection: Object.values(sortState.value).join(',') || undefined,
           includeEvaluationHistory: options.includeEvaluationHistory.value || undefined,
         }, requestOptions)
       }
@@ -74,9 +77,12 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     total: query.total.value,
   }))
 
-  watch(() => Math.min(...query.items.value.flatMap(account =>
-    (account.quota.modelRateLimits ?? []).map(limit => Date.parse(limit.until)),
-  )), (until, _previous, onCleanup) => {
+  watch(() => Math.min(...query.items.value.flatMap(({ quota }) => [
+    ...(quota.modelRateLimits ?? []).map(limit => Date.parse(limit.until)),
+    ...quota.windows.map(window => window.groupDeniedUntil
+      ? Date.parse(window.groupDeniedUntil)
+      : Infinity),
+  ])), (until, _previous, onCleanup) => {
     const delay = until - Date.now() + 100
     if (!Number.isFinite(delay) || delay > 2_147_483_647)
       return
@@ -93,7 +99,10 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     lastVisibleCheck = now
     const shouldRefresh = query.items.value.some(account => account.scheduleDuty
       || account.quota.windows.some((window) => {
-        if (!window.resetAt || (!window.limitReached && (window.usedPercent ?? 0) <= 0))
+        if (!window.resetAt)
+          return false
+        // 上游使用率仍为零时，窗口内也可能已经累计本地 Token
+        if (!window.limitReached && (window.usedPercent ?? 0) <= 0 && !quotaWindowTokens(window)?.total)
           return false
         const reset = Date.parse(window.resetAt)
         return reset > since && reset <= now
@@ -108,11 +117,6 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
 
   function handlePageSizeChange(pageSize: number) {
     void query.execute({ page: 1, pageSize })
-  }
-
-  function handleSortChange(nextSort: TableSort | undefined) {
-    sort.value = nextSort
-    void query.reloadFromStart()
   }
 
   function refreshScheduling(accountIds: string[], enabled: boolean) {
@@ -177,6 +181,7 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     statusQuery,
     groupQuery,
     evaluationStatusQuery,
+    sortState,
   ], () => {
     void query.reloadFromStart()
   })
@@ -200,13 +205,12 @@ export function useAccountsQuery(options: { includeEvaluationHistory: Ref<boolea
     statusQuery,
     evaluationStatusQuery,
     groupQuery,
-    sort,
+    sortState,
     accountSummary,
     accountPagination,
     refreshScheduling,
     replaceAccount,
     handlePageChange,
     handlePageSizeChange,
-    handleSortChange,
   }
 }

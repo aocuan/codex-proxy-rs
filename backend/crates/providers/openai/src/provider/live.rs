@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use gateway_core::account::GroupFeature;
 use gateway_core::engine::provider::{ProviderSelectionObservation, ProviderStream};
 use gateway_core::error::{ProviderError, ProviderErrorKind};
 use gateway_core::event::{
@@ -225,6 +226,8 @@ impl CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         }
+        let mut context = context;
+        context.require_group_feature(GroupFeature::Live)?;
         let upstream_model = upstream_model.cloned().ok_or_else(|| {
             provider_error(
                 ProviderErrorKind::InvalidRequest,
@@ -258,6 +261,10 @@ impl CodexProvider {
             .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
         let account_id = lease.account_id().clone();
         let provider = Arc::clone(&self);
+        let relation = context
+            .state_owner_relation(&provider_kind, &account_id, None)
+            .or_binding(lease.account_relation());
+        let context = context.with_account_relation(relation);
         let terminal_context = context.clone();
         context
             .execute_middleware(
@@ -407,7 +414,7 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
         let client = request.client.with_request_profile(profile.clone());
         let allows_account_state_mutation = request.lease.allows_account_state_mutation();
         let failure_context = OpenAiFailureContext {
-            authentication: request.lease.authentication(),
+            lease: &request.lease,
             client: &client,
             image_endpoint: false,
             selector: &request.selector,
@@ -691,10 +698,11 @@ impl LiveGateway for CodexLiveGateway {
                 .resources
                 .live_call(request.call_id, request.client_api_key_id)
                 .await?;
-            if !request
+            let scope = request
                 .account_scope
-                .allows_model(&call.account, &call.record.data.model)
-            {
+                .for_feature(GroupFeature::Live)
+                .map_err(|_| denied())?;
+            if !scope.allows_model(&call.account, &call.record.data.model) {
                 return Err(denied());
             }
             let (account, authorization, installation_id) =
@@ -733,11 +741,11 @@ impl LiveGateway for CodexLiveGateway {
             let opened = tokio::select! {
                 biased;
                 _ = claim.lost.cancelled() => return Err(unavailable()),
-                result = connect_live_sideband(endpoint, headers, account.outbound_proxy().cloned()) => result,
+                result = connect_live_sideband(endpoint, headers, account.outbound_proxy().cloned(), client.socket_pool()) => result,
             };
             match opened {
                 Ok(sideband) => {
-                    let mut relay = into_live_relay(sideband.stream, sideband.subprotocol);
+                    let mut relay = into_live_relay(sideband);
                     // guard 随中继存活：传输中断只释放占用，绑定保留到会话 TTL，
                     // 官方 FramelessBidi 客户端会重连同一 call。
                     relay.with_guard(Box::new(claim));

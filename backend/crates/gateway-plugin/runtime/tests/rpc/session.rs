@@ -1,9 +1,11 @@
 //! 验证真实插件 RPC 会话的启动重试、并发调用、关闭与资源回收
 
 use std::{
+    error::Error as _,
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -12,9 +14,11 @@ use futures::future::BoxFuture;
 use gateway_plugin_runtime::{
     CallbackHandler, PackageLimits, RpcError, RpcLimits, RpcReply, RpcSession, ValidatedPackage,
 };
-use gateway_plugin_sdk::{CallContext, ErrorCode, Handshake, PluginFault, Stage};
+use gateway_plugin_sdk::{CallContext, ErrorCode, FrameError, Handshake, PluginFault, Stage};
 use serde_json::json;
 use tokio::sync::{Barrier, Notify};
+
+const LARGE_JSON_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Callbacks {
@@ -22,10 +26,24 @@ pub(super) struct Callbacks {
     nested: Mutex<Option<Weak<RpcSession>>>,
 }
 
-#[derive(Default)]
-struct BlockingCallbacks {
+struct BlockFirstCallback {
     started: Arc<Notify>,
-    dropped: Arc<std::sync::atomic::AtomicBool>,
+    on_drop: Mutex<Option<CallbackDrop>>,
+}
+
+impl BlockFirstCallback {
+    fn gated() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, dropping) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let callbacks = Arc::new(Self {
+            started: Arc::new(Notify::new()),
+            on_drop: Mutex::new(Some(CallbackDrop {
+                entered,
+                release: released,
+            })),
+        });
+        (callbacks, dropping, release)
+    }
 }
 
 #[derive(Default)]
@@ -34,7 +52,7 @@ pub(super) struct LifecycleCallbacks {
     pub(super) finished: AtomicUsize,
 }
 
-struct OversizedReplyCallbacks;
+struct LargeReplyCallbacks;
 
 #[derive(Default)]
 struct BudgetCallbacks {
@@ -63,7 +81,7 @@ impl CallbackHandler for BudgetCallbacks {
     }
 }
 
-impl CallbackHandler for OversizedReplyCallbacks {
+impl CallbackHandler for LargeReplyCallbacks {
     fn call(
         &self,
         _context: CallContext,
@@ -72,18 +90,25 @@ impl CallbackHandler for OversizedReplyCallbacks {
         _payload: Vec<u8>,
     ) -> BoxFuture<'static, Result<RpcReply, PluginFault>> {
         Box::pin(async move {
-            if params["error"] == true {
-                return Err(PluginFault::new(ErrorCode::Fault, "x".repeat(64 * 1024)));
+            if !params.is_null() {
+                let mut error = PluginFault::new(ErrorCode::Upstream, "upstream failed");
+                error.send_state = gateway_plugin_sdk::SendState::Sent;
+                error.http_status = Some(502);
+                error.details = Some(params);
+                return Err(error);
             }
             Ok(RpcReply {
-                result: json!({"text": "x".repeat(64 * 1024)}),
+                result: json!({"text": "x".repeat(LARGE_JSON_BYTES)}),
                 payload: Vec::new(),
             })
         })
     }
 }
 
-struct CallbackDrop(Arc<std::sync::atomic::AtomicBool>);
+struct CallbackDrop {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
 
 #[derive(Default)]
 struct GatedFirstBegin {
@@ -101,24 +126,32 @@ impl GatedFirstBegin {
 
 impl Drop for CallbackDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        // 让回调在析构中停住，区分已经发出 abort 和实际完成清理
+        let _ = self.entered.send(());
+        let _ = self.release.recv_timeout(Duration::from_secs(5));
     }
 }
 
-impl CallbackHandler for BlockingCallbacks {
+impl CallbackHandler for BlockFirstCallback {
     fn call(
         &self,
         _context: CallContext,
         _method: String,
-        _params: serde_json::Value,
-        _payload: Vec<u8>,
+        params: serde_json::Value,
+        payload: Vec<u8>,
     ) -> BoxFuture<'static, Result<RpcReply, PluginFault>> {
         let started = Arc::clone(&self.started);
-        let dropped = Arc::clone(&self.dropped);
+        let on_drop = self.on_drop.lock().unwrap().take();
         Box::pin(async move {
-            let _drop = CallbackDrop(dropped);
-            started.notify_one();
-            futures::future::pending().await
+            if let Some(_drop) = on_drop {
+                started.notify_one();
+                futures::future::pending().await
+            } else {
+                Ok(RpcReply {
+                    result: params,
+                    payload,
+                })
+            }
         })
     }
 }
@@ -324,9 +357,9 @@ async fn persistently_busy_executable_stops_retrying_and_releases_capacity() {
     session.shutdown(Duration::from_secs(1)).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_returns_after_in_flight_callback_future_is_dropped() {
-    let callbacks = Arc::new(BlockingCallbacks::default());
+    let (callbacks, dropping, release) = BlockFirstCallback::gated();
     let (_cache, session) = session(Arc::clone(&callbacks)).await;
     let callback_started = callbacks.started.notified();
     let calling = {
@@ -342,17 +375,82 @@ async fn shutdown_returns_after_in_flight_callback_future_is_dropped() {
                 .await
         })
     };
-    callback_started.await;
+    tokio::time::timeout(Duration::from_secs(5), callback_started)
+        .await
+        .expect("callback started");
 
     session.quiesce();
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        session.shutdown(Duration::from_secs(1)),
+    let (settled, completion) = mpsc::channel();
+    let closing = tokio::spawn(async move {
+        session.shutdown(Duration::from_secs(1)).await;
+        settled.send(()).unwrap();
+    });
+    dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+    // 析构占用调度线程，屏障和早退检查不依赖同一个 runtime 的计时器
+    let early = completion.recv_timeout(Duration::from_millis(100));
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), closing)
+        .await
+        .expect("session shutdown")
+        .unwrap();
+    assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+    assert!(matches!(calling.await.unwrap(), Err(RpcError::Closed(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_call_keeps_callback_capacity_until_cleanup_finishes() {
+    let (callbacks, dropping, release) = BlockFirstCallback::gated();
+    let (_cache, prepared, handshake, processes) = prepared_session();
+    let session = RpcSession::start(
+        prepared,
+        handshake,
+        RpcLimits {
+            maximum_callbacks: 1,
+            ..RpcLimits::default()
+        },
+        &processes,
+        callbacks.clone(),
     )
     .await
-    .expect("session shutdown");
-    assert!(callbacks.dropped.load(Ordering::Acquire));
-    assert!(matches!(calling.await.unwrap(), Err(RpcError::Closed(_))));
+    .unwrap();
+    let callback = || {
+        session.call(
+            "callback",
+            session.context(Stage::Management, Duration::from_secs(2)),
+            json!({}),
+            vec![],
+        )
+    };
+    let mut first = Box::pin(callback());
+    tokio::select! {
+        () = callbacks.started.notified() => {}
+        _ = &mut first => panic!("expected pending callback"),
+    }
+    drop(first);
+    dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+    let blocked = callback().await;
+    release.send(()).unwrap();
+    assert!(matches!(
+        blocked,
+        Err(RpcError::Remote(PluginFault {
+            code: ErrorCode::Capacity,
+            ..
+        }))
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match callback().await {
+                Ok(_) => break,
+                Err(RpcError::Remote(fault)) if fault.code == ErrorCode::Capacity => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("unexpected callback error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("callback capacity released after cleanup");
+    session.shutdown(Duration::from_secs(1)).await;
 }
 
 #[tokio::test]
@@ -528,10 +626,10 @@ async fn large_json_and_binary_payload_round_trip_through_calls_and_callbacks() 
 }
 
 #[tokio::test]
-async fn oversized_control_metadata_does_not_close_the_session_or_begin_callbacks() {
+async fn invalid_method_does_not_close_the_session_or_begin_callbacks() {
     let callbacks = Arc::new(LifecycleCallbacks::default());
     let (_cache, session) = session(Arc::clone(&callbacks)).await;
-    let method = "x".repeat(64 * 1024);
+    let method = "x".repeat(129);
     let error = session
         .call(
             &method,
@@ -541,7 +639,7 @@ async fn oversized_control_metadata_does_not_close_the_session_or_begin_callback
         )
         .await
         .err()
-        .expect("oversized control metadata must fail");
+        .expect("invalid method must fail");
     assert!(matches!(error, RpcError::Context(_)));
     assert!(matches!(
         session
@@ -571,29 +669,45 @@ async fn oversized_control_metadata_does_not_close_the_session_or_begin_callback
 }
 
 #[tokio::test]
-async fn large_callback_results_succeed_and_oversized_errors_only_fail_the_parent_call() {
-    let (_cache, session) = session(Arc::new(OversizedReplyCallbacks)).await;
-    let reply = session
-        .call(
+async fn large_callback_results_and_errors_preserve_details_and_send_state() {
+    let (_cache, session) = session(Arc::new(LargeReplyCallbacks)).await;
+    let callback = |error_details| {
+        session.call(
             "callback",
             session.context(Stage::Request, Duration::from_secs(2)),
-            json!({"error": false}),
+            error_details,
             vec![],
         )
-        .await
-        .unwrap();
-    assert_eq!(reply.result, json!({"text": "x".repeat(64 * 1024)}));
-    assert!(matches!(
-        session
-            .call(
-                "callback",
-                session.context(Stage::Request, Duration::from_secs(2)),
-                json!({"error": true}),
-                vec![],
-            )
-            .await,
-        Err(RpcError::Remote(_))
-    ));
+    };
+    let reply = callback(json!(null)).await.unwrap();
+    assert_eq!(reply.result, json!({"text": "x".repeat(LARGE_JSON_BYTES)}));
+
+    let details = json!({"provider": {"raw_upstream_error": "x".repeat(LARGE_JSON_BYTES)}});
+    for streaming in [false, true] {
+        let result = if streaming {
+            session
+                .call_stream(
+                    "callback",
+                    session.context(Stage::Request, Duration::from_secs(2)),
+                    details.clone(),
+                    vec![],
+                )
+                .await
+                .map(drop)
+        } else {
+            callback(details.clone()).await.map(drop)
+        };
+        assert!(matches!(
+            result,
+            Err(RpcError::Remote(PluginFault {
+                code: ErrorCode::Upstream,
+                send_state: gateway_plugin_sdk::SendState::Sent,
+                http_status: Some(502),
+                details: Some(received),
+                ..
+            })) if received == details
+        ));
+    }
     assert!(session.is_ready());
     let reply = session
         .call(
@@ -983,6 +1097,7 @@ async fn child_crash_fails_the_call_without_waiting_for_its_deadline() {
 #[tokio::test]
 async fn malformed_worker_frames_fail_boundedly_and_release_call_resources() {
     for method in [
+        "malformed_empty_stream",
         "malformed_truncated_frame",
         "malformed_frame_length",
         "malformed_metadata",
@@ -1002,13 +1117,25 @@ async fn malformed_worker_frames_fail_boundedly_and_release_call_resources() {
         .expect("malformed worker output must fail within the process boundary");
         let error = result.err().expect("malformed frame failure");
         assert!(matches!(error, RpcError::Closed(Some(_))));
-        if method == "malformed_metadata" {
-            use std::error::Error as _;
-            let frame = error
-                .source()
-                .unwrap()
-                .downcast_ref::<gateway_plugin_sdk::FrameError>()
-                .unwrap();
+        let frame = error
+            .source()
+            .unwrap()
+            .downcast_ref::<FrameError>()
+            .unwrap();
+        if method == "malformed_frame_length" {
+            assert!(matches!(
+                frame,
+                FrameError::TooLarge {
+                    section: "frame header",
+                    actual: 65_537,
+                    maximum: 65_536
+                }
+            ));
+        } else if method == "malformed_empty_stream" {
+            assert!(matches!(frame, FrameError::Length));
+        } else if method == "malformed_truncated_frame" {
+            assert!(matches!(frame, FrameError::Io(_)));
+        } else {
             assert!(frame.source().unwrap().is::<serde_json::Error>());
             let provider = gateway_core::error::ProviderError::new(
                 gateway_core::error::ProviderErrorKind::Protocol,
@@ -1032,7 +1159,25 @@ async fn malformed_worker_frames_fail_boundedly_and_release_call_resources() {
 
 #[tokio::test]
 async fn slow_stream_consumer_backpressures_the_child_without_blocking_control_calls() {
-    let (_cache, session) = session(Arc::new(Callbacks::default())).await;
+    let (_cache, prepared, handshake, processes) = prepared_session();
+    // 控制队列小于一个完整的 32 帧窗口，一次读完积压分片时需合并信用
+    let session = Arc::new(
+        RpcSession::start(
+            prepared,
+            handshake,
+            RpcLimits {
+                maximum_calls: 2,
+                maximum_callbacks: 1,
+                // 夹具每次发送 8 KiB，非流式收集预算不应再缩小信用窗口
+                maximum_buffered_body_bytes: 1024,
+                ..RpcLimits::default()
+            },
+            &processes,
+            Arc::new(Callbacks::default()),
+        )
+        .await
+        .unwrap(),
+    );
     let mut stream = session
         .call_stream(
             "stream",
@@ -1065,13 +1210,184 @@ async fn slow_stream_consumer_backpressures_the_child_without_blocking_control_c
 }
 
 #[tokio::test]
-async fn stream_window_and_sequence_violations_fail_closed() {
-    for method in ["stream_overflow", "stream_sequence"] {
+async fn sdk_stream_reassembles_a_maximum_event_across_multiple_windows() {
+    let (_cache, prepared, mut handshake, processes) = prepared_session();
+    handshake.configuration = json!({"sdk_session": true});
+    let session = Arc::new(
+        RpcSession::start(
+            prepared,
+            handshake,
+            RpcLimits {
+                maximum_buffered_body_bytes: 1024,
+                ..RpcLimits::default()
+            },
+            &processes,
+            Arc::new(Callbacks::default()),
+        )
+        .await
+        .unwrap(),
+    );
+    let event: Vec<_> = (0..gateway_plugin_sdk::MAX_STREAM_EVENT_BYTES)
+        .map(|offset| (offset % 251) as u8)
+        .collect();
+    let mut stream = session
+        .call_stream(
+            "stream_events",
+            session.context(Stage::Request, Duration::from_secs(10)),
+            json!({}),
+            event.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(stream.next().await.unwrap().unwrap() == event);
+    assert_eq!(stream.next().await.unwrap().unwrap(), b"tail");
+    assert!(stream.next().await.unwrap().is_none());
+    session.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn fragmented_event_can_use_a_non_power_of_two_reassembly_budget() {
+    let (_cache, prepared, mut handshake, processes) = prepared_session();
+    handshake.configuration = json!({"sdk_session": true});
+    // 第三片仍有后续，常规翻倍扩容会越过预算
+    const LIMIT: usize = 3 * 256 * 1024 + 1;
+    let session = Arc::new(
+        RpcSession::start(
+            prepared,
+            handshake,
+            RpcLimits {
+                maximum_reassembly_bytes: LIMIT,
+                ..RpcLimits::default()
+            },
+            &processes,
+            Arc::new(Callbacks::default()),
+        )
+        .await
+        .unwrap(),
+    );
+    for size in [LIMIT + 1, LIMIT] {
+        let event = vec![17; size];
+        let mut stream = session
+            .call_stream(
+                "stream_events",
+                session.context(Stage::Request, Duration::from_secs(5)),
+                json!({}),
+                event.clone(),
+            )
+            .await
+            .unwrap();
+        if size > LIMIT {
+            assert!(matches!(stream.next().await, Err(RpcError::Overloaded)));
+        } else {
+            assert!(stream.next().await.unwrap().unwrap() == event);
+            assert_eq!(stream.next().await.unwrap().unwrap(), b"tail");
+        }
+        assert!(stream.next().await.unwrap().is_none());
+        assert!(session.is_ready());
+    }
+    session.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn dropping_next_after_credit_is_returned_preserves_the_partial_event() {
+    let callbacks = Arc::new(BudgetCallbacks::default());
+    let (_cache, prepared, handshake, processes) = prepared_session();
+    let session = Arc::new(
+        RpcSession::start(
+            prepared,
+            handshake,
+            RpcLimits {
+                maximum_reassembly_bytes: 256 * 1024 + 1,
+                maximum_queued_payload_bytes: 64,
+                ..RpcLimits::default()
+            },
+            &processes,
+            callbacks.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut stream = session
+        .call_stream(
+            "stream_partial_resume",
+            session.context(Stage::Request, Duration::from_secs(5)),
+            json!({}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    tokio::select! {
+        () = callbacks.started.notified() => {}
+        _ = stream.next() => panic!("the first fragment is not a complete event"),
+    }
+    // 保留首个调用的半个事件，额外的重组无法借用同一份额度
+    let start = || {
+        session.call_stream(
+            "stream_partial_error",
+            session.context(Stage::Request, Duration::from_secs(5)),
+            json!({}),
+            vec![],
+        )
+    };
+    let mut competing = start().await.unwrap();
+    assert!(matches!(competing.next().await, Err(RpcError::Overloaded)));
+    assert!(competing.next().await.unwrap().is_none());
+    callbacks.release.notify_one();
+    let event = stream.next().await.unwrap().unwrap();
+    assert_eq!(event.len(), 256 * 1024 + 1);
+    assert!(event[..256 * 1024].iter().all(|&byte| byte == b'x'));
+    assert_eq!(event.last(), Some(&b'y'));
+    assert!(stream.next().await.unwrap().is_none());
+    // 完整事件交付后立即释放重组额度，不依赖事件或流的析构
+    let mut followup = start().await.unwrap();
+    assert!(matches!(
+        followup.next().await,
+        Err(RpcError::Remote(PluginFault {
+            code: ErrorCode::Timeout,
+            ..
+        }))
+    ));
+    assert!(session.is_ready());
+    session.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn terminal_fault_discards_an_unfinished_event_and_preserves_the_session() {
+    let (_cache, session) = session(Arc::new(Callbacks::default())).await;
+    let mut stream = session
+        .call_stream(
+            "stream_partial_error",
+            session.context(Stage::Request, Duration::from_secs(5)),
+            json!({}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.next().await,
+        Err(RpcError::Remote(PluginFault {
+            code: ErrorCode::Timeout,
+            ..
+        }))
+    ));
+    assert!(stream.next().await.unwrap().is_none());
+    assert!(session.is_ready());
+    session.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn stream_window_sequence_and_event_violations_fail_closed() {
+    for method in [
+        "stream_overflow",
+        "stream_sequence",
+        "stream_partial_end",
+        "stream_event_overflow",
+    ] {
         let (_cache, session) = session(Arc::new(Callbacks::default())).await;
         let mut stream = session
             .call_stream(
                 method,
-                session.context(Stage::Request, Duration::from_secs(2)),
+                session.context(Stage::Request, Duration::from_secs(5)),
                 json!({}),
                 vec![],
             )

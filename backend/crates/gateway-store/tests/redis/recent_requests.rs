@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gateway_core::account::{AccountFeedbackStats, ProviderAccountId, RecentRequestStore};
+use gateway_core::account::{
+    AccountFeedbackStats, ProviderAccountId, RecentRequestSnapshot, RecentRequestStore,
+    RecentRequestWindow,
+};
 use gateway_core::engine::RecentRequestPersistence;
 use gateway_core::identity::ProviderKind;
 use gateway_core::lifecycle::CancellationToken;
@@ -157,6 +160,211 @@ async fn corrupt_snapshot_is_reported_without_installing_partial_counts() {
     );
     redis::cmd("DEL")
         .arg(&key)
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shared_reader_replaces_changed_seconds_including_delayed_batches() {
+    let Some((_, mut connection, key)) = repository().await else {
+        return;
+    };
+    let namespace = key.strip_suffix(":scheduler:recent-requests:v1").unwrap();
+    let store = |instance| {
+        RedisRecentRequestRepository::new(connection.clone(), namespace)
+            .unwrap()
+            .with_cluster_instance(Some(instance))
+    };
+    let writer = store("publisher");
+    let reader = store("reader");
+    let ttl = Duration::from_secs(120);
+    let mut snapshot = RecentRequestSnapshot {
+        captured_at: SystemTime::now(),
+        elapsed: Duration::from_secs(30),
+        windows: (0..257)
+            .map(|id| RecentRequestWindow {
+                provider: ProviderKind::new("openai").unwrap(),
+                account: format!("account_{id}"),
+                model: "model".into(),
+                buckets: vec![(Duration::from_secs(18), 1), (Duration::from_secs(3), 1)],
+            })
+            .collect(),
+    };
+    writer.save(&snapshot, ttl).await.unwrap();
+    for expected in [514, 518, 518] {
+        let peers = reader.load().await.unwrap().unwrap();
+        assert_eq!(peers.windows.len(), 257);
+        assert_eq!(
+            peers
+                .windows
+                .iter()
+                .flat_map(|w| &w.buckets)
+                .map(|(_, count)| count)
+                .sum::<u64>(),
+            expected
+        );
+        assert!(writer.load().await.unwrap().unwrap().windows.is_empty());
+        snapshot.windows[0].buckets[0].1 = 5;
+        writer.save(&snapshot, ttl).await.unwrap();
+    }
+    let keys = redis::cmd("KEYS")
+        .arg(format!("{key}:*"))
+        .query_async::<Vec<String>>(&mut connection)
+        .await
+        .unwrap();
+    redis::cmd("DEL")
+        .arg(keys)
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    assert!(reader.load().await.unwrap().unwrap().windows.is_empty());
+}
+
+#[tokio::test]
+async fn local_publications_preserve_peer_counts_and_detect_interleaved_updates() {
+    let Some((_, mut connection, key)) = repository().await else {
+        return;
+    };
+    let namespace = key.strip_suffix(":scheduler:recent-requests:v1").unwrap();
+    let store = |instance| {
+        RedisRecentRequestRepository::new(connection.clone(), namespace)
+            .unwrap()
+            .with_cluster_instance(Some(instance))
+    };
+    let local = store("local");
+    let peer = store("peer");
+    let ttl = Duration::from_secs(120);
+    let captured_at = SystemTime::now();
+    let snapshot = |count| RecentRequestSnapshot {
+        captured_at,
+        elapsed: Duration::from_secs(30),
+        windows: vec![RecentRequestWindow {
+            provider: ProviderKind::new("openai").unwrap(),
+            account: "shared".into(),
+            model: "model".into(),
+            buckets: (1..=17)
+                .map(|age| (Duration::from_secs(age), count))
+                .collect(),
+        }],
+    };
+    async fn check(store: &RedisRecentRequestRepository, expected: u64) {
+        let snapshot = store.load().await.unwrap().unwrap();
+        assert_eq!(snapshot.windows.len(), 1);
+        let buckets = &snapshot.windows[0].buckets;
+        assert_eq!(buckets.len(), 17);
+        assert!(buckets.iter().all(|&(_, count)| count == expected));
+    }
+
+    local.save(&snapshot(1), ttl).await.unwrap();
+    assert!(local.load().await.unwrap().unwrap().windows.is_empty());
+    peer.save(&snapshot(2), ttl).await.unwrap();
+    check(&local, 2).await;
+    // 本机连续更新同一批旧秒桶，其他实例的贡献不变
+    local.save(&snapshot(3), ttl).await.unwrap();
+    check(&local, 2).await;
+    // 两次读取之间先有他机发布，本机写入不能掩盖该增量
+    peer.save(&snapshot(4), ttl).await.unwrap();
+    local.save(&snapshot(5), ttl).await.unwrap();
+    check(&local, 4).await;
+    check(&peer, 5).await;
+    // 同实例丢失回执后重放，仍能恢复其他实例的计数
+    let replay = store("local");
+    replay.save(&snapshot(5), ttl).await.unwrap();
+    check(&replay, 4).await;
+    check(&store("fresh"), 9).await;
+
+    let keys = redis::cmd("KEYS")
+        .arg(format!("{key}:*"))
+        .query_async::<Vec<String>>(&mut connection)
+        .await
+        .unwrap();
+    redis::cmd("DEL")
+        .arg(keys)
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shared_buckets_merge_gateways_without_recounting_cached_peers_or_replayed_writes() {
+    let Some((_, mut connection, key)) = repository().await else {
+        return;
+    };
+    let namespace = key.strip_suffix(":scheduler:recent-requests:v1").unwrap();
+    let store = |instance| {
+        Arc::new(
+            RedisRecentRequestRepository::new(connection.clone(), namespace)
+                .unwrap()
+                .with_cluster_instance(Some(instance)),
+        )
+    };
+    let provider = ProviderKind::new("openai").unwrap();
+    let account = ProviderAccountId::new("acct_shared").unwrap();
+    let left = Arc::new(AccountFeedbackStats::default());
+    let right = Arc::new(AccountFeedbackStats::default());
+    let record = |stats: &AccountFeedbackStats, model: &str| {
+        let now = Instant::now();
+        stats.record_request_at(&provider, &account, model, now, now);
+    };
+    record(&left, "model-a");
+    let first = left.snapshot_recent_requests_at(Instant::now(), SystemTime::now());
+    record(&left, "model-a");
+    record(&right, "model-a");
+    record(&right, "model-b");
+    let one = RecentRequestPersistence::new(left.clone(), store("one"));
+    let two = RecentRequestPersistence::new(right.clone(), store("two"));
+    for _ in 0..2 {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let (saved_one, saved_two) = tokio::join!(
+            one.run(WorkerDaemonContext::new(stop.clone())),
+            two.run(WorkerDaemonContext::new(stop))
+        );
+        saved_one.unwrap();
+        saved_two.unwrap();
+        // 同实例迟到的旧批次和已写入但未收到回执的重试均不能叠加
+        store("one")
+            .save(&first, Duration::from_secs(120))
+            .await
+            .unwrap();
+    }
+    record(&right, "model-a");
+    let stop = CancellationToken::new();
+    stop.cancel();
+    two.run(WorkerDaemonContext::new(stop)).await.unwrap();
+    one.restore().await.unwrap();
+    let new = Arc::new(AccountFeedbackStats::default());
+    RecentRequestPersistence::new(new.clone(), store("three"))
+        .restore()
+        .await
+        .unwrap();
+    for stats in [left, right, new] {
+        assert_eq!(
+            stats.recent_requests(&provider, &account, Some("model-a")),
+            4
+        );
+        assert_eq!(
+            stats.recent_requests(&provider, &account, Some("model-b")),
+            1
+        );
+    }
+    let keys = redis::cmd("KEYS")
+        .arg(format!("{key}:*"))
+        .query_async::<Vec<String>>(&mut connection)
+        .await
+        .unwrap();
+    assert!(!keys.is_empty());
+    for bucket in &keys {
+        let ttl = redis::cmd("TTL")
+            .arg(bucket)
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        assert!((1..=120).contains(&ttl));
+    }
+    redis::cmd("DEL")
+        .arg(keys)
         .query_async::<()>(&mut connection)
         .await
         .unwrap();

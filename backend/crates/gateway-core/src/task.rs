@@ -20,6 +20,10 @@ use crate::lifecycle::CancellationToken;
 pub enum WorkerKind {
     OAuthRefresh,
     QuotaCatalogHealth,
+    /// 每个进程独立消费的版本资料、事件通知
+    ProviderRuntime,
+    /// 从共享存储更新本进程的目录与调度观测
+    SharedCacheSync,
     RuntimeSnapshotReconciliation,
     RuntimeChangeSubscription,
     StaleModelRequestRecovery,
@@ -34,9 +38,11 @@ pub enum WorkerKind {
 }
 
 impl WorkerKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::OAuthRefresh,
         Self::QuotaCatalogHealth,
+        Self::ProviderRuntime,
+        Self::SharedCacheSync,
         Self::RuntimeSnapshotReconciliation,
         Self::RuntimeChangeSubscription,
         Self::StaleModelRequestRecovery,
@@ -55,6 +61,8 @@ impl WorkerKind {
         match self {
             Self::OAuthRefresh => "oauth_refresh",
             Self::QuotaCatalogHealth => "quota_catalog_health",
+            Self::ProviderRuntime => "provider_runtime",
+            Self::SharedCacheSync => "shared_cache_sync",
             Self::RuntimeSnapshotReconciliation => "runtime_snapshot_reconciliation",
             Self::RuntimeChangeSubscription => "runtime_change_subscription",
             Self::RequestAnalytics => "request_analytics",
@@ -470,10 +478,11 @@ impl WorkerRegistration {
     }
 }
 
-/// Final DB 明确没有相应持久化状态时允许的禁用原因
+/// 任务不在本进程执行的明确原因
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WorkerDisabledReason {
     NoBufferedOpsEvents,
+    OtherRole(WorkerKind),
 }
 
 impl WorkerDisabledReason {
@@ -481,6 +490,7 @@ impl WorkerDisabledReason {
     pub const fn kind(self) -> WorkerKind {
         match self {
             Self::NoBufferedOpsEvents => WorkerKind::OpsFlush,
+            Self::OtherRole(kind) => kind,
         }
     }
 
@@ -488,6 +498,7 @@ impl WorkerDisabledReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoBufferedOpsEvents => "ops events have no flush buffer",
+            Self::OtherRole(_) => "worker is assigned to another process role",
         }
     }
 }
@@ -509,6 +520,33 @@ pub enum WorkerContribution {
 }
 
 impl WorkerContribution {
+    /// 已在启动时读取共享观测的任务可从上次成功读取起计算剩余间隔
+    pub const SHARED_CACHE_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+
+    /// 各副本只读共享观测，远端采集继续由持租维护任务负责
+    pub fn shared_cache_sync(
+        owner: &str,
+        task: Box<dyn ScheduledTask>,
+    ) -> Result<Self, WorkerDefinitionError> {
+        let interval = Self::SHARED_CACHE_SYNC_INTERVAL;
+        let schedule = WorkerSchedule::try_new(
+            interval,
+            Duration::from_secs(1),
+            interval,
+            // 此任务不申请 leader 租约
+            interval * 2,
+            interval,
+        )?;
+        Ok(Self::Registration(WorkerRegistration::try_new(
+            WorkerId::try_new(WorkerKind::SharedCacheSync, owner)?,
+            WorkerRunnable::Scheduled {
+                schedule,
+                lease: None,
+                task,
+            },
+        )?))
+    }
+
     #[must_use]
     pub const fn kind(&self) -> WorkerKind {
         match self {

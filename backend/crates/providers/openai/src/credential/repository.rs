@@ -11,7 +11,6 @@ use gateway_core::account::{
     ProviderAccountStore, ProviderAccountUpdate, ProviderRefreshQuery, SessionDataRevision,
 };
 use gateway_core::routing::ProviderKind;
-use secrecy::ExposeSecret;
 use thiserror::Error;
 
 use super::codec::{CodexCredentialCodec, CodexCredentialDataError, CodexRuntimeCredential};
@@ -26,10 +25,6 @@ pub(super) struct CookieDataUpdate<'a> {
 }
 
 impl CookieDataUpdate<'_> {
-    pub(super) fn account(&self) -> &ProviderAccount {
-        self.account
-    }
-
     pub(super) fn cookies_mut(&mut self) -> Option<&mut Vec<CodexCookie>> {
         self.data.cookies_mut()
     }
@@ -72,16 +67,7 @@ impl CodexCredentialRepository {
         let oauth = data
             .oauth_mut()
             .ok_or(CredentialRepositoryError::InvalidCredentialData(None))?;
-        let same_access_token = oauth.access_token == *secret.access_token.expose_secret();
-        oauth.access_token = secret.access_token.expose_secret().to_owned();
-        oauth.refresh_token = secret
-            .refresh_token
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        oauth.id_token = secret
-            .id_token
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
+        let same_access_token = oauth.replace_tokens(&secret);
         let credential = CodexCredentialCodec::encode_complete(data)?;
         let update = CredentialCasUpdate::new(
             account.id().clone(),
@@ -232,11 +218,19 @@ impl CodexCredentialRepository {
             .store
             .load_credential(account.id(), account.revision())
             .await?;
+        let runtime = self.decode_selected_credential(account, &loaded)?;
+        Ok((loaded.account, runtime))
+    }
+
+    pub(super) fn decode_selected_credential(
+        &self,
+        account: &ProviderAccount,
+        loaded: &LoadedCredential,
+    ) -> Result<CodexRuntimeCredential, CredentialRepositoryError> {
         if !only_quota_observation_advanced(account, &loaded.account) {
             return Err(CredentialRepositoryError::RevisionConflict(None));
         }
-        let runtime = self.decode_runtime_credential(&loaded)?;
-        Ok((loaded.account, runtime))
+        self.decode_runtime_credential(loaded)
     }
 
     pub async fn load_complete_data(

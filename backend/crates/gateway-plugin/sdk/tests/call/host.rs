@@ -9,6 +9,31 @@ use gateway_plugin_sdk::call::model::{CanonicalEvent, ExecutionEvent, WireEvent,
 use serde_json::json;
 
 #[test]
+fn managed_http_preserves_ordered_binary_header_pairs_and_checks_encoding() {
+    use gateway_plugin_sdk::call::host::HttpRequest;
+
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: "https://example.test".into(),
+        headers: vec![
+            ("x-repeat".into(), vec![0xfb, 0xff]),
+            ("x-repeat".into(), Vec::new()),
+        ],
+    };
+    let mut encoded = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        encoded["headers"],
+        json!([["x-repeat", "+/8="], ["x-repeat", ""]])
+    );
+    let decoded: HttpRequest = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded.headers, request.headers);
+    for invalid in [json!([251, 255]), json!("+/8"), json!("-_8=")] {
+        encoded["headers"][0][1] = invalid;
+        assert!(serde_json::from_value::<HttpRequest>(encoded.clone()).is_err());
+    }
+}
+
+#[test]
 fn log_contract_defaults_and_closed_fields_are_stable() {
     let request: LogRequest =
         serde_json::from_value(json!({"event":"provider.connected"})).unwrap();
@@ -138,6 +163,31 @@ fn model_and_affinity_callbacks_keep_targets_explicit_and_closed() {
         serde_json::from_value(json!({"provider":"example","key":"opaque-hash"})).unwrap();
     assert_eq!(affinity.provider, "example");
     assert_eq!(affinity.key, "opaque-hash");
+}
+
+#[test]
+fn model_batch_budget_includes_its_index_and_binary_payload() {
+    use gateway_plugin_sdk::call::model::MAX_EXECUTION_PAYLOAD_BYTES;
+
+    let batch = |size| ModelEventBatch {
+        events: vec![ExecutionEvent {
+            host: None,
+            facts: vec![],
+            wire: Some(WireEvent {
+                protocol: "openai".to_owned(),
+                payload: WirePayload::RawJson {
+                    body: vec![b' '; size],
+                },
+            }),
+        }],
+    };
+    let available = MAX_EXECUTION_PAYLOAD_BYTES - batch(0).encode().unwrap().len();
+    let mut encoded = batch(available).encode().unwrap();
+    assert_eq!(encoded.len(), MAX_EXECUTION_PAYLOAD_BYTES);
+    assert_eq!(ModelEventBatch::decode(&encoded).unwrap().events.len(), 1);
+    assert!(batch(available + 1).encode().is_err());
+    encoded.push(b' ');
+    assert!(ModelEventBatch::decode(&encoded).is_err());
 }
 
 #[test]

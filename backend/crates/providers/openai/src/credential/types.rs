@@ -7,7 +7,6 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use url::Url;
 
 /// OAuth AT/RT/ID Token；`Debug` 永不输出明文
 #[derive(Clone)]
@@ -15,12 +14,20 @@ pub struct CodexOAuthSecret {
     pub access_token: SecretString,
     pub refresh_token: Option<SecretString>,
     pub id_token: Option<SecretString>,
+    /// 仅由 PAT 的 whoami 响应确认，普通 OAuth 直接读取 JWT
+    pub pat_fedramp: bool,
 }
 
 impl CodexOAuthSecret {
-    /// 托管 OAuth 使用所选账号的 ID token；外部 ChatGPT token 可以只有 access token
-    pub(crate) fn has_fedramp_routing_claim(&self) -> bool {
-        let token = self.id_token.as_ref().unwrap_or(&self.access_token);
+    /// PAT 只采用 whoami 的结果，不能用令牌文本覆盖明确的 false
+    pub(super) fn fedramp_routing(&self) -> bool {
+        let token = match &self.id_token {
+            Some(id_token) => id_token,
+            None if self.access_token.expose_secret().starts_with("at-") => {
+                return self.pat_fedramp;
+            }
+            None => &self.access_token,
+        };
         decode_jwt_payload::<IdClaims>(token.expose_secret())
             .ok()
             .and_then(|claims| claims.auth)
@@ -308,7 +315,7 @@ impl fmt::Debug for CodexCredentialPrincipal {
     }
 }
 
-/// 存在 `provider_credentials_json` 内的 Cookie
+/// 经 Provider 校验的 Cookie，按名称决定存储归属
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodexCookie {
     pub name: String,
@@ -352,6 +359,8 @@ pub struct CodexOAuthCredentialData {
     pub principal: Option<CodexCredentialPrincipal>,
     pub installation_id: String,
     pub access_token: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pat_fedramp: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,6 +371,26 @@ pub struct CodexOAuthCredentialData {
     pub scopes: Option<Vec<String>>,
     #[serde(default)]
     pub cookies: Vec<CodexCookie>,
+}
+
+impl CodexOAuthCredentialData {
+    /// 返回 access token 是否保持不变，替换令牌时不能沿用旧 PAT 的验证结果
+    pub(super) fn replace_tokens(&mut self, secret: &CodexOAuthSecret) -> bool {
+        let unchanged = self.access_token == *secret.access_token.expose_secret();
+        if !unchanged {
+            self.pat_fedramp = false;
+            self.access_token = secret.access_token.expose_secret().to_owned();
+        }
+        self.refresh_token = secret
+            .refresh_token
+            .as_ref()
+            .map(|value| value.expose_secret().to_owned());
+        self.id_token = secret
+            .id_token
+            .as_ref()
+            .map(|value| value.expose_secret().to_owned());
+        unchanged
+    }
 }
 
 impl fmt::Debug for CodexOAuthCredentialData {
@@ -466,6 +495,20 @@ pub struct RuntimeCodexCookie {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+impl From<CodexCookie> for RuntimeCodexCookie {
+    fn from(cookie: CodexCookie) -> Self {
+        Self {
+            name: cookie.name,
+            value: SecretString::from(cookie.value),
+            domain: cookie.domain,
+            path: cookie.path,
+            host_only: cookie.host_only,
+            secure: cookie.secure,
+            expires_at: cookie.expires_at,
+        }
+    }
+}
+
 impl fmt::Debug for RuntimeCodexCookie {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -486,39 +529,4 @@ impl fmt::Debug for RuntimeCodexCookie {
 pub struct CodexCookieCaptureOutcome {
     pub credential_revision: Option<u64>,
     pub rejected: usize,
-}
-
-/// 单个已验证 Cookie 的 Provider JSON CAS 输入
-pub struct UpsertCodexCookie {
-    pub account_id: String,
-    pub expected_credential_revision: u64,
-    pub response_origin: Url,
-    pub domain_attribute: Option<String>,
-    pub name: String,
-    pub value: SecretString,
-    pub path: String,
-    pub secure: bool,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub delete: bool,
-}
-
-impl fmt::Debug for UpsertCodexCookie {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("UpsertCodexCookie")
-            .field("account_id", &self.account_id)
-            .field(
-                "expected_credential_revision",
-                &self.expected_credential_revision,
-            )
-            .field("response_origin", &self.response_origin)
-            .field("domain_attribute", &self.domain_attribute)
-            .field("name", &self.name)
-            .field("value", &"<redacted>")
-            .field("path", &self.path)
-            .field("secure", &self.secure)
-            .field("expires_at", &self.expires_at)
-            .field("delete", &self.delete)
-            .finish()
-    }
 }

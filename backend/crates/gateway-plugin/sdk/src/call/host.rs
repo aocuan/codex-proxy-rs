@@ -3,7 +3,22 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::model::ExecutionEvent;
+use super::model::{ExecutionEvent, MAX_EXECUTION_PAYLOAD_BYTES};
+
+pub const BACKUP_CREATE: &str = "host.backup.create";
+pub const BACKUP_STREAM_READ: &str = "host.backup.stream_read";
+pub const BACKUP_STREAM_CLOSE: &str = "host.backup.stream_close";
+pub const BACKUP_CHUNK_BYTES: usize = 256 * 1024;
+
+/// 压缩归档事实，backup_id 也用作当前父调用内的流标识
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupMetadata {
+    pub backup_id: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
 
 pub const LOG: &str = "host.log";
 pub const STATE_GET: &str = "host.state.get";
@@ -24,9 +39,9 @@ pub const HTTP_DO: &str = "host.http.do";
 pub const HTTP_DO_STREAM: &str = "host.http.do_stream";
 pub const HTTP_STREAM_READ: &str = "host.http.stream_read";
 pub const HTTP_STREAM_CLOSE: &str = "host.http.stream_close";
+pub const HTTP_CHUNK_BYTES: usize = 64 * 1024;
 
 const MODEL_EVENT_BATCH_PREFIX: [u8; 4] = *b"HME1";
-const MAX_MODEL_EVENT_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 // 凭据文档与账号资料不可通过 Debug 写入诊断
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -82,7 +97,7 @@ pub struct LogResult {
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
-    #[serde(default)]
+    #[serde(default, with = "crate::http::pairs")]
     pub headers: Vec<(String, Vec<u8>)>,
 }
 
@@ -134,8 +149,19 @@ pub struct AccountHttpRequest {
 pub struct HttpResponse {
     pub status: u16,
     pub http_version: String,
+    #[serde(with = "crate::http::pairs")]
     pub headers: Vec<(String, Vec<u8>)>,
     pub stream: Option<String>,
+    #[serde(with = "crate::http::pairs")]
+    pub trailers: Vec<(String, Vec<u8>)>,
+}
+
+/// 受管 HTTP 流的一次读取结果，正文独立放在二进制载荷
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpStreamReadResult {
+    pub eof: bool,
+    #[serde(default, with = "crate::http::pairs")]
     pub trailers: Vec<(String, Vec<u8>)>,
 }
 
@@ -315,6 +341,7 @@ pub struct ModelStreamResult {
 #[serde(deny_unknown_fields)]
 pub struct ModelStreamReadRequest {
     pub stream: String,
+    /// 完整编码批次的字节预算，上限为 [`MAX_EXECUTION_PAYLOAD_BYTES`]，不足时可提高预算重读
     pub maximum_bytes: u32,
 }
 
@@ -374,7 +401,7 @@ impl ModelEventBatch {
             let event = event.encode().map_err(|_| ModelEventBatchError)?;
             let _ = u32::try_from(event.len()).map_err(|_| ModelEventBatchError)?;
             total = total.checked_add(event.len()).ok_or(ModelEventBatchError)?;
-            if total > MAX_MODEL_EVENT_BATCH_BYTES {
+            if total > MAX_EXECUTION_PAYLOAD_BYTES {
                 return Err(ModelEventBatchError);
             }
             encoded.push(event);
@@ -400,7 +427,7 @@ impl ModelEventBatch {
     /// 版本、长度索引、事件封套或总批次无效时返回错误
     pub fn decode(bytes: &[u8]) -> Result<Self, ModelEventBatchError> {
         if bytes.len() < 8
-            || bytes.len() > MAX_MODEL_EVENT_BATCH_BYTES
+            || bytes.len() > MAX_EXECUTION_PAYLOAD_BYTES
             || bytes[..4] != MODEL_EVENT_BATCH_PREFIX
         {
             return Err(ModelEventBatchError);

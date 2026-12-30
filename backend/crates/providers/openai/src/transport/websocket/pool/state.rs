@@ -23,13 +23,16 @@ use super::lease::WebSocketPoolConnectOutcome;
 pub struct CodexWebSocketPoolKey {
     base_url: String,
     account_id: String,
+    client_api_key_id: Option<String>,
     conversation_id: String,
+    // 只区分本机物理连接，显式续接仍按逻辑身份和响应 ID 定位
+    pub(super) http_lane: u8,
     connection_profile: String,
     response_exclusions: Vec<(&'static str, String)>,
     installation_id: Option<String>,
     routing_affinity_id: Option<Uuid>,
     fedramp_routing: bool,
-    pub(super) downstream_connection_id: String,
+    pub(in crate::transport::websocket) downstream_connection_id: String,
     egress_key: String,
     pub(super) proxy_capacity_key: String,
 }
@@ -44,7 +47,9 @@ impl CodexWebSocketPoolKey {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             account_id: account_id.into(),
+            client_api_key_id: None,
             conversation_id: conversation_id.into(),
+            http_lane: 0,
             connection_profile: String::new(),
             response_exclusions: Vec::new(),
             installation_id: None,
@@ -88,6 +93,9 @@ impl CodexWebSocketPoolKey {
         connection_id: impl Into<String>,
     ) -> Self {
         self.downstream_connection_id = connection_id.into();
+        if !self.downstream_connection_id.is_empty() {
+            self.http_lane = 0;
+        }
         self
     }
 
@@ -148,15 +156,35 @@ impl CodexWebSocketPoolKey {
         )
     }
 
+    pub(crate) fn with_client_api_key_id(mut self, id: Option<&str>) -> Self {
+        self.client_api_key_id = id.map(str::to_owned);
+        self
+    }
+
+    // 精确续接在本机和跨实例采用同一份逻辑连接边界，不含可由本轮接手的下游 ID
+    // for_account 已在 egress_key 绑定 API Key 凭据版本或 OAuth 身份，Cookie 写回不改变后者
+    fn logical_fields(&self) -> impl PartialEq + serde::Serialize + '_ {
+        (
+            &self.base_url,
+            &self.account_id,
+            &self.client_api_key_id,
+            &self.installation_id,
+            &self.conversation_id,
+            &self.egress_key,
+            self.routing_affinity_id.as_ref().map(Uuid::as_bytes),
+            self.fedramp_routing,
+            &self.response_exclusions,
+        )
+    }
+
+    pub(in crate::transport::websocket) fn logical_digest(&self) -> Option<String> {
+        self.client_api_key_id.as_ref()?;
+        let bytes = serde_json::to_vec(&self.logical_fields()).ok()?;
+        Some(hex::encode(Sha256::digest(bytes)))
+    }
+
     pub(super) fn same_logical_connection(&self, other: &Self) -> bool {
-        self.base_url == other.base_url
-            && self.account_id == other.account_id
-            && self.installation_id == other.installation_id
-            && self.conversation_id == other.conversation_id
-            && self.egress_key == other.egress_key
-            && self.routing_affinity_id == other.routing_affinity_id
-            && self.fedramp_routing == other.fedramp_routing
-            && self.response_exclusions == other.response_exclusions
+        self.logical_fields() == other.logical_fields()
     }
 }
 
@@ -166,6 +194,7 @@ const MAX_CONTINUATION_TOMBSTONES: usize = 4_096;
 #[derive(Default)]
 pub(super) struct WebSocketPoolState {
     pub(super) slots: HashMap<CodexWebSocketPoolKey, WebSocketPoolSlot>,
+    pub(super) remote: HashMap<String, tokio_util::sync::CancellationToken>,
     pub(super) downstream_connections: HashMap<String, gateway_core::lifecycle::CancellationToken>,
     continuation_tombstones: VecDeque<WebSocketContinuationTombstone>,
     pub(super) shutting_down: bool,

@@ -3,6 +3,109 @@
 use super::*;
 use gateway_plugin_sdk::CallBudgets;
 
+#[tokio::test]
+async fn cancelling_a_suspended_call_does_not_leak_the_replacement_slot() {
+    let (mut host, task) = start_configured_session(
+        TestHandler::default(),
+        16_384,
+        SessionConfig {
+            maximum_calls: 1,
+            ..SessionConfig::default()
+        },
+    )
+    .await;
+    send_call(&mut host, 1, "pending", json!({}), Vec::new()).await;
+    assert!(matches!(
+        read_frame(&mut host.reader).await.unwrap().message,
+        Message::Suspend { id: 1, .. }
+    ));
+    send_control(&mut host, Message::Cancel { id: 1 }).await;
+    send_call(&mut host, 3, "echo", json!(3), Vec::new()).await;
+    assert!(matches!(
+        receive(&mut host).await.message,
+        Message::Cancelled { id: 1 }
+    ));
+    assert!(matches!(
+        receive(&mut host).await.message,
+        Message::Result { id: 3, .. }
+    ));
+    send_call(&mut host, 5, "echo", json!(5), Vec::new()).await;
+    assert!(matches!(
+        receive(&mut host).await.message,
+        Message::Result { id: 5, .. }
+    ));
+    shutdown(&mut host, task).await;
+}
+
+#[tokio::test]
+async fn writer_disconnect_returns_the_transport_error_without_panicking() {
+    let (mut host_writer, plugin_reader) = tokio::io::duplex(4096);
+    let (plugin_writer, mut host_reader) = tokio::io::duplex(4096);
+    let task = tokio::spawn(async move {
+        PluginSession::accept(plugin_reader, plugin_writer, SessionConfig::default())
+            .await?
+            .run(TestHandler::default())
+            .await
+    });
+    write_frame(
+        &mut host_writer,
+        &Frame::control(Message::Hello {
+            handshake: handshake(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_frame(&mut host_reader).await.unwrap().message,
+        Message::Ready { .. }
+    ));
+    // 宿主只断开接收方向，保持插件的读泵等待下一帧
+    drop(host_reader);
+    write_frame(
+        &mut host_writer,
+        &Frame::control(Message::Call {
+            id: 1,
+            method: "echo".into(),
+            context: context(1, Duration::from_secs(1)),
+            params: json!({}),
+        }),
+    )
+    .await
+    .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("session did not observe writer failure")
+        .expect("session panicked on writer failure");
+    assert!(matches!(
+        result,
+        Err(SessionError::Frame(gateway_plugin_sdk::FrameError::Io(error)))
+            if error.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+}
+
+#[tokio::test]
+async fn aborting_the_session_cancels_suspended_calls_and_shuts_down_the_handler() {
+    let handler = TestHandler::default();
+    let state = Arc::clone(&handler.lifecycle);
+    let (mut host, task) = start_session(handler).await;
+    send_call(&mut host, 1, "pending", json!({}), Vec::new()).await;
+    assert!(matches!(
+        read_frame(&mut host.reader).await.unwrap().message,
+        Message::Suspend { id: 1, .. }
+    ));
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !state.shutdown.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("aborted session skipped the shutdown hook");
+    assert_eq!(state.cancelled.load(Ordering::Acquire), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn declared_long_budgets_survive_callbacks_and_expose_remaining_time() {
     for budget_ms in [600_000, 1_800_000] {
@@ -285,7 +388,11 @@ async fn completed_call_does_not_discard_a_partially_read_next_frame() {
             host.writer.write_all(&encoded[..split]).await.unwrap();
             assert!(matches!(
                 receive(&mut host).await.message,
-                Message::Stream { id: 1, sequence: 0 }
+                Message::Stream {
+                    id: 1,
+                    sequence: 0,
+                    more: false
+                }
             ));
             assert!(matches!(
                 receive(&mut host).await.message,
@@ -309,9 +416,10 @@ async fn completed_call_does_not_discard_a_partially_read_next_frame() {
     }
 }
 
-#[tokio::test]
-async fn middleware_next_and_body_mapping_reuse_callback_and_credit_flow() {
-    let (mut host, task) = start_session(middleware_plugin(true)).await;
+async fn middleware_next(
+    host: &mut HostPeer,
+    payload: Vec<u8>,
+) -> (u64, MiddlewareNextRequest, Vec<u8>) {
     write_frame(
         &mut host.writer,
         &Frame {
@@ -321,38 +429,42 @@ async fn middleware_next_and_body_mapping_reuse_callback_and_credit_flow() {
                 context: middleware_context(1),
                 params: serde_json::to_value(middleware_request()).unwrap(),
             },
-            payload: b"request".to_vec(),
+            payload,
         },
     )
     .await
     .unwrap();
-
-    let next = receive(&mut host).await;
-    let next_id = match next.message {
-        Message::Callback {
-            id,
-            parent_id: 1,
-            ref method,
-            ref params,
-        } if method == NEXT_METHOD => {
-            let request: MiddlewareNextRequest = serde_json::from_value(params.clone()).unwrap();
-            assert_eq!(request.body, MiddlewareRequestBody::Replace);
-            assert!(request.protocol.is_none());
-            assert_eq!(request.header_mutations.len(), 2);
-            assert!(matches!(
-                &request.header_mutations[0],
-                MiddlewareHeaderMutation::Remove { name } if name == "x-old"
-            ));
-            assert!(matches!(
-                &request.header_mutations[1],
-                MiddlewareHeaderMutation::Append { name, value }
-                    if name == "x-direct" && value == b"request"
-            ));
-            id
-        }
-        message => panic!("unexpected middleware next frame: {message:?}"),
+    let next = receive(host).await;
+    let Message::Callback {
+        id,
+        parent_id: 1,
+        method,
+        params,
+    } = next.message
+    else {
+        panic!("unexpected middleware next frame: {:?}", next.message)
     };
-    assert_eq!(next.payload, b"request!");
+    assert_eq!(method, NEXT_METHOD);
+    (id, serde_json::from_value(params).unwrap(), next.payload)
+}
+
+#[tokio::test]
+async fn middleware_next_and_body_mapping_reuse_callback_and_credit_flow() {
+    let (mut host, task) = start_session(middleware_plugin(true)).await;
+    let (next_id, request, payload) = middleware_next(&mut host, b"request".to_vec()).await;
+    assert_eq!(request.body, MiddlewareRequestBody::Replace);
+    assert!(request.protocol.is_none());
+    assert_eq!(request.header_mutations.len(), 2);
+    assert!(matches!(
+        &request.header_mutations[0],
+        MiddlewareHeaderMutation::Remove { name } if name == "x-old"
+    ));
+    assert!(matches!(
+        &request.header_mutations[1],
+        MiddlewareHeaderMutation::Append { name, value }
+            if name == "x-direct" && value == b"request"
+    ));
+    assert_eq!(payload, b"request!");
     write_frame(
         &mut host.writer,
         &Frame {
@@ -441,7 +553,12 @@ async fn middleware_next_and_body_mapping_reuse_callback_and_credit_flow() {
     .unwrap();
     let mapped = receive(&mut host).await;
     let Frame {
-        message: Message::Stream { id: 1, sequence: 0 },
+        message:
+            Message::Stream {
+                id: 1,
+                sequence: 0,
+                more: false,
+            },
         payload,
     } = mapped
     else {
@@ -489,38 +606,44 @@ async fn middleware_next_and_body_mapping_reuse_callback_and_credit_flow() {
 }
 
 #[tokio::test]
+async fn middleware_preserves_restored_bytes_unless_explicitly_replaced() {
+    for original in [b"".as_slice(), br#" { "unknown": 1e2 } "#] {
+        for explicit in [false, true] {
+            let plugin = MiddlewarePlugin::new(
+                &middleware_contributions(),
+                move |mut call: RequestCall| async move {
+                    let snapshot = Arc::clone(&call.request.body);
+                    call.request.body_mut().push(0xff);
+                    assert_eq!(snapshot.as_slice(), original);
+                    call.request.body_mut().pop();
+                    if explicit {
+                        call.request.replace_body(original.to_vec());
+                    }
+                    call.next.run(call.request).await
+                },
+            )
+            .unwrap();
+            let (mut host, task) = start_session(plugin).await;
+            let (_, request, payload) = middleware_next(&mut host, original.to_vec()).await;
+            if explicit {
+                assert_eq!(request.body, MiddlewareRequestBody::Replace);
+                assert_eq!(payload, original);
+            } else {
+                assert_eq!(request.body, MiddlewareRequestBody::Preserve);
+                assert!(payload.is_empty());
+            }
+            shutdown(&mut host, task).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn untouched_middleware_response_transfers_opaque_body_without_reading_it() {
     let (mut host, task) = start_session(middleware_plugin(false)).await;
-    write_frame(
-        &mut host.writer,
-        &Frame {
-            message: Message::Call {
-                id: 1,
-                method: HANDLE_METHOD.into(),
-                context: middleware_context(1),
-                params: serde_json::to_value(middleware_request()).unwrap(),
-            },
-            payload: b"hidden-by-preserve".to_vec(),
-        },
-    )
-    .await
-    .unwrap();
-
-    let next = receive(&mut host).await;
-    let next_id = match next.message {
-        Message::Callback {
-            id,
-            parent_id: 1,
-            ref method,
-            ref params,
-        } if method == NEXT_METHOD => {
-            let request: MiddlewareNextRequest = serde_json::from_value(params.clone()).unwrap();
-            assert_eq!(request.body, MiddlewareRequestBody::Preserve);
-            id
-        }
-        message => panic!("unexpected middleware next frame: {message:?}"),
-    };
-    assert!(next.payload.is_empty());
+    let (next_id, request, payload) =
+        middleware_next(&mut host, b"hidden-by-preserve".to_vec()).await;
+    assert_eq!(request.body, MiddlewareRequestBody::Preserve);
+    assert!(payload.is_empty());
     write_frame(
         &mut host.writer,
         &Frame {
@@ -573,36 +696,25 @@ async fn untouched_middleware_response_transfers_opaque_body_without_reading_it(
 }
 
 #[tokio::test]
-async fn large_handler_results_succeed_and_oversized_faults_keep_the_session_available() {
+async fn large_results_and_faults_preserve_semantics_and_keep_the_session_available() {
     let (mut host, task) = start_session(TestHandler::default()).await;
     send_call(&mut host, 1, "large_result", json!({}), Vec::new()).await;
     assert!(matches!(
         receive(&mut host).await.message,
         Message::Result { id: 1, result }
-            if result == json!("x".repeat(MAXIMUM_STREAM_CHUNK_BYTES))
+            if result == json!("x".repeat(LARGE_JSON_BYTES))
     ));
 
-    send_call(&mut host, 3, "oversized_fault", json!({}), Vec::new()).await;
-    assert!(matches!(
+    send_call(&mut host, 3, "large_fault", json!({}), Vec::new()).await;
+    assert_eq!(
         receive(&mut host).await.message,
         Message::Error {
             id: 3,
-            error: PluginFault {
-                code: ErrorCode::Fault,
-                ref message,
-                ..
-            },
-        } if message == "plugin error metadata exceeds its limit"
-    ));
+            error: large_fault()
+        }
+    );
 
-    send_call(
-        &mut host,
-        5,
-        "dynamic_oversized_fault",
-        json!({}),
-        Vec::new(),
-    )
-    .await;
+    send_call(&mut host, 5, "dynamic_large_fault", json!({}), Vec::new()).await;
     send_control(
         &mut host,
         Message::Credit {
@@ -616,22 +728,47 @@ async fn large_handler_results_succeed_and_oversized_faults_keep_the_session_ava
         receive(&mut host).await.message,
         Message::Result { id: 5, .. }
     ));
-    assert!(matches!(
+    assert_eq!(
         receive(&mut host).await.message,
         Message::End {
             id: 5,
-            error: Some(PluginFault {
-                code: ErrorCode::Fault,
-                ref message,
-                ..
-            }),
-        } if message == "plugin stream error metadata exceeds its limit"
-    ));
+            error: Some(large_fault())
+        }
+    );
 
     send_call(&mut host, 7, "echo", json!("still-ready"), Vec::new()).await;
     assert!(matches!(
         receive(&mut host).await.message,
         Message::Result { id: 7, result } if result == json!("still-ready")
     ));
+    shutdown(&mut host, task).await;
+}
+
+#[tokio::test]
+async fn buffered_handshake_retains_the_first_call_and_flushes_each_reply() {
+    let (host, plugin) = tokio::io::duplex(16_384);
+    let (reader, writer) = tokio::io::split(host);
+    let mut host = HostPeer { reader, writer };
+    // 握手和调用同时就绪，握手读缓冲可能已经包含完整的下一帧
+    send_control(
+        &mut host,
+        Message::Hello {
+            handshake: handshake(),
+        },
+    )
+    .await;
+    send_call(&mut host, 1, "echo", json!(7), vec![7, 9]).await;
+    let (reader, writer) = tokio::io::split(plugin);
+    let session = PluginSession::accept(reader, writer, SessionConfig::default())
+        .await
+        .unwrap();
+    let task = tokio::spawn(session.run(TestHandler::default()));
+    assert!(matches!(
+        receive(&mut host).await.message,
+        Message::Ready { .. }
+    ));
+    let reply = receive(&mut host).await;
+    assert!(matches!(reply.message, Message::Result { id: 1, result } if result == json!(7)));
+    assert_eq!(reply.payload, [7, 9]);
     shutdown(&mut host, task).await;
 }

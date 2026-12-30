@@ -47,6 +47,8 @@ pub struct BatchUpdateAccountsRequest {
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable_limit")]
     pub concurrency_limit: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_limit")]
+    pub rpm_limit: Option<Option<u32>>,
     pub weight: Option<u64>,
     pub model_access: Option<gateway_core::account::AccountModelAccess>,
     pub group_ids: Option<Vec<String>>,
@@ -72,10 +74,14 @@ impl From<AccountsUpdateResult> for BatchUpdatedAccountsData {
     }
 }
 
-fn deserialize_optional_nullable_limit<'de, D: serde::Deserializer<'de>>(
+pub(super) fn deserialize_optional_nullable_limit<
+    'de,
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+>(
     deserializer: D,
-) -> Result<Option<Option<u64>>, D::Error> {
-    Option::<u64>::deserialize(deserializer).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 impl BatchUpdateAccountsRequest {
@@ -101,6 +107,7 @@ impl BatchUpdateAccountsRequest {
             && self.auto_use_quota_credits.is_none()
             && self.enabled.is_none()
             && self.concurrency_limit.is_none()
+            && self.rpm_limit.is_none()
             && self.weight.is_none()
             && self.group_ids.is_none()
             && self.model_access.is_none()
@@ -119,6 +126,7 @@ impl BatchUpdateAccountsRequest {
             outbound_proxy: proxy_selection(self.outbound_proxy_id)?,
             account_ids: self.account_ids,
             enabled: self.enabled,
+            rpm_limit: self.rpm_limit,
             concurrency_limit: self
                 .concurrency_limit
                 .map(parse_concurrency_limit)
@@ -170,15 +178,7 @@ impl ListQuery {
                     .ok_or_else(|| WireValidationError::new("status"))?,
             ),
         };
-        let sort = match (self.sort_by.as_deref(), self.sort_direction.as_deref()) {
-            (None, None) => None,
-            (Some(field), Some(direction)) => Some(AccountSort {
-                field: parse_sort_field(field).ok_or_else(|| WireValidationError::new("sortBy"))?,
-                direction: parse_sort_direction(direction)
-                    .ok_or_else(|| WireValidationError::new("sortDirection"))?,
-            }),
-            _ => return Err(WireValidationError::new("sort")),
-        };
+        let sort = parse_sort(self.sort_by.as_deref(), self.sort_direction.as_deref())?;
         Ok(AccountListQuery {
             page,
             page_size: PageSize::new(
@@ -203,6 +203,35 @@ fn parse_provider(value: &str) -> Result<Option<ProviderKind>, WireValidationErr
     ProviderKind::new(value.to_owned())
         .map(Some)
         .map_err(|_| WireValidationError::new("provider"))
+}
+
+fn parse_sort(
+    fields: Option<&str>,
+    directions: Option<&str>,
+) -> Result<Vec<AccountSort>, WireValidationError> {
+    let (fields, directions) = match (fields, directions) {
+        (None, None) => return Ok(Vec::new()),
+        (Some(fields), Some(directions)) => (fields, directions),
+        _ => return Err(WireValidationError::new("sort")),
+    };
+    let mut sort = Vec::<AccountSort>::new();
+    let mut directions = directions.split(',');
+    for field in fields.split(',') {
+        let field = parse_sort_field(field).ok_or_else(|| WireValidationError::new("sortBy"))?;
+        if sort.iter().any(|rule| rule.field == field) {
+            return Err(WireValidationError::new("sortBy"));
+        }
+        let direction = directions
+            .next()
+            .ok_or_else(|| WireValidationError::new("sort"))?;
+        let direction = parse_sort_direction(direction)
+            .ok_or_else(|| WireValidationError::new("sortDirection"))?;
+        sort.push(AccountSort { field, direction });
+    }
+    if directions.next().is_some() {
+        return Err(WireValidationError::new("sort"));
+    }
+    Ok(sort)
 }
 
 fn parse_sort_field(value: &str) -> Option<AccountSortField> {
@@ -309,6 +338,7 @@ pub struct AccountView {
     pub error_message: Option<String>,
     pub enabled: bool,
     pub concurrency_limit: Option<u32>,
+    pub rpm_limit: Option<u32>,
     pub capacity: AccountCapacityView,
     pub weight: u16,
     pub model_access: gateway_core::account::AccountModelAccess,
@@ -477,6 +507,10 @@ pub struct AccountQuotaWindowView {
     pub limit_reached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_usage: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_denied_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_denied_until_display: Option<String>,
     pub reset_at: Option<String>,
     pub reset_at_display: String,
 }

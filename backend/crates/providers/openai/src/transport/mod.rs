@@ -5,7 +5,9 @@ pub mod catalog;
 pub mod client;
 pub(crate) mod connection;
 mod correlation;
-pub(crate) use correlation::{replace_body_fragment, scope_file_thread, scope_mcp_metadata};
+pub use correlation::CorrelationScope;
+mod edits;
+pub(crate) use correlation::{replace_body_fragment, scope_body_id, scope_mcp_metadata};
 pub mod diagnostics;
 pub mod endpoints;
 pub mod headers;
@@ -21,7 +23,7 @@ pub(crate) use response_stream::ResponseChunk;
 pub(crate) mod routing_affinity;
 pub(crate) mod session;
 pub mod subscription;
-pub(crate) use endpoints::parse_upstream_base_url;
+pub(crate) use endpoints::{TRANSCRIBE_PATH, parse_upstream_base_url};
 pub mod tls;
 pub mod usage;
 pub mod websocket;
@@ -48,7 +50,6 @@ pub use self::{
     headers::build_codex_model_headers,
     profile_avatar::{
         CodexProfileAvatar, CodexProfileAvatarFetchError, CodexProfileAvatarStreamError,
-        fetch_profile_avatar,
     },
     profile_statistics::{
         CodexProfileActivityInsights, CodexProfileDailyUsage, CodexProfileInvocation,

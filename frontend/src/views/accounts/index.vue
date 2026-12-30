@@ -15,6 +15,7 @@ import EvaluationHistoryStrip from '@/components/evaluation/EvaluationHistoryStr
 import EvaluationOutputModal from '@/components/evaluation/EvaluationOutputModal.vue'
 import LastUsedAtCell from '@/components/LastUsedAtCell.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
+import TableRefreshButton from '@/components/TableRefreshButton.vue'
 import { useAccountGroupCatalog } from '@/composables/useAccountGroupCatalog'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useTableColumnSettings } from '@/composables/useTableColumnSettings'
@@ -76,8 +77,6 @@ const refreshOptions = computed(() => [
 ])
 const createModal = useTemplateRef('createModal')
 const connectionTest = useTemplateRef('connectionTest')
-const usageHeading = useTemplateRef<HTMLElement>('usageHeading')
-const usageSortButton = computed(() => usageHeading.value?.closest('button'))
 const editingAccount = shallowRef<Account>()
 const batchAccounts = shallowRef<Account[]>()
 const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumnSettings(accountColumns, 'accounts')
@@ -128,15 +127,14 @@ const {
   statusQuery,
   evaluationStatusQuery,
   groupQuery,
-  sort,
+  sortState,
   accountSummary,
   accountPagination,
   refreshScheduling,
   replaceAccount,
   handlePageChange,
   handlePageSizeChange,
-  handleSortChange,
-} = useAccountsQuery({ includeEvaluationHistory: evaluationVisible })
+} = useAccountsQuery(visibleColumns, { includeEvaluationHistory: evaluationVisible })
 const probeAccounts = computed(() => accounts.value.filter(account => account.capabilities.turnStateProbe))
 const accountEvaluations = useAccountEvaluations(probeAccounts, {
   enabled: evaluationVisible,
@@ -304,17 +302,7 @@ const {
               {{ selectedIds.size > 20 ? t('accounts.evaluationActions.evaluateMax') : t('accounts.evaluationActions.evaluateSelected') }}
             </ZButton>
             <div class="flex shrink-0 items-center gap-1">
-              <ZIconButton
-                :aria-label="t('accounts.evaluationActions.refreshList')"
-                :loading="refreshing"
-                :disabled="loading || refreshing"
-                @click="refreshAccounts()"
-              >
-                <template #loading>
-                  <RefreshCw class="size-4 animate-spin motion-reduce:animate-none" />
-                </template>
-                <RefreshCw class="size-4" />
-              </ZIconButton>
+              <TableRefreshButton :disabled="loading || refreshing" :refresh="() => refreshAccounts()" />
               <ZPopover placement="bottom-end">
                 <template #reference="{ open }">
                   <ZButton
@@ -385,15 +373,14 @@ const {
           <!-- 表格行数不参与卡片最小高度计算，让筛选栏换行时仍有空间滚动列表 -->
           <ZTable
             v-model:selected-row-keys="selectedRowKeys"
+            v-model:sort-state="sortState"
             class="min-h-100 flex-1 [--z-table-row-height:72px] contain-size @lg/page:min-h-48"
             :class="inlineEvaluation ? '[--z-table-row-height:112px]!' : undefined"
             :columns="tableColumns"
             :data="accounts"
             :loading="loading"
             :expanded-row-keys="expandedRowKeys"
-            :sort="sort"
             :empty-text="t('accounts.page.noAccountDataYet')"
-            @sort-change="handleSortChange"
           >
             <template #expander="{ row }">
               <AccountExpandButton :account-id="row.id" :expanded-ids="expandedRowKeys" @toggle="toggleExpanded" />
@@ -441,10 +428,6 @@ const {
               <div class="-mx-3 flex min-w-0 justify-center">
                 <AccountPlanBadge wrap :upstream="row.upstream" :authentication-kind="row.authenticationKind" :plan-type="row.planType" :plan-type-display="row.planTypeDisplay" />
               </div>
-            </template>
-
-            <template #header-usage="{ column }">
-              <span ref="usageHeading">{{ column.label }}</span>
             </template>
 
             <template #usage="{ row }">
@@ -497,10 +480,6 @@ const {
               </div>
             </template>
           </ZTable>
-          <ZTooltip
-            v-if="usageSortButton" virtual-triggering :virtual-ref="usageSortButton" :trigger="['hover', 'focus']"
-            placement="top" :offset="6" :show-after="400" :content="t('accounts.fields.usageSort')"
-          />
           <ZPagination
             v-bind="accountPagination"
             :disabled="loading"
@@ -514,7 +493,7 @@ const {
     <AccountSchedule v-if="showSchedule" v-model="showSchedule" @saved="refreshAccountsSilently" />
     <AccountConcurrencyModal v-model="showConcurrency" :account="concurrencyAccount" />
 
-    <AccountConnectionTestModal ref="connectionTest" @completed="refreshAccountsSilently" />
+    <AccountConnectionTestModal ref="connectionTest" :accounts="accounts" @completed="refreshAccountsSilently" />
 
     <AccountImportTasks
       v-model="showImportTasks"

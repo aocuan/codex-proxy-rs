@@ -11,19 +11,16 @@ use gateway_admin::{
     model::account_devices::{AccountDevices, DeviceSignOut, DeviceSignOutResult},
     ports::provider::{ProviderAdminError, ProviderAdminErrorKind},
 };
-use gateway_core::{
-    account::{ProviderAccount, ProviderAccountId},
-    provider_ports::ProviderRuntimePolicyPort,
-};
-use secrecy::{ExposeSecret as _, SecretString};
+use gateway_core::{account::ProviderAccountId, provider_ports::ProviderRuntimePolicyPort};
+use secrecy::ExposeSecret as _;
 use sha2::{Digest as _, Sha256};
 
 use super::response::{ListedDevice, parse_devices, token_session};
 use super::{DeviceProblem, problem};
-use crate::credential::CodexCredentialRepository;
+use crate::credential::{CodexCredentialRepository, account_request::AccountRequestIdentity};
 use crate::{
     profile::CodexWireProfileState,
-    transport::{CodexBackendClient, CodexRequestContext, devices::DeviceRequest},
+    transport::{CodexBackendClient, devices::DeviceRequest},
 };
 
 pub(crate) struct CodexCredentialDevicesService {
@@ -36,9 +33,7 @@ pub(crate) struct CodexCredentialDevicesService {
 }
 
 struct Identity {
-    account: ProviderAccount,
-    authorization: SecretString,
-    device_id: String,
+    request: AccountRequestIdentity,
     token_session: Option<String>,
     client: CodexBackendClient,
 }
@@ -48,8 +43,8 @@ impl Identity {
         // 绑定列表展示时的凭据版本，不向页面暴露 token 或上游身份
         hex::encode(Sha256::digest(format!(
             "{}:{}",
-            self.account.id().as_str(),
-            self.account.revision().get()
+            self.request.account.id().as_str(),
+            self.request.account.revision().get()
         )))
     }
 }
@@ -98,12 +93,6 @@ impl CodexCredentialDevicesService {
                 "账号凭据已过期，请刷新凭据或重新授权",
             ));
         }
-        if account.upstream_account_id().is_none() {
-            return Err(admin_error(
-                ProviderAdminErrorKind::Invalid,
-                "账号缺少上游身份，请重新授权",
-            ));
-        }
         let credential = self
             .repository
             .load_runtime_credential(&account)
@@ -114,15 +103,16 @@ impl CodexCredentialDevicesService {
                     "账号凭据已变化，请重新打开登录设备",
                 )
             })?;
-        let authorization = credential
+        let token_session = credential
             .authentication
-            .authorization_header()
-            .map_err(|_| {
-                admin_error(
-                    ProviderAdminErrorKind::Invalid,
-                    "账号凭据不可用，请重新授权",
-                )
-            })?;
+            .oauth()
+            .and_then(|secret| token_session(secret.access_token.expose_secret()));
+        let request = AccountRequestIdentity::new(account, credential).map_err(|_| {
+            admin_error(
+                ProviderAdminErrorKind::Invalid,
+                "账号凭据不可用，请重新授权",
+            )
+        })?;
         let profile = self
             .profile
             .resolve_global_request_profile(self.runtime_policy.as_ref())
@@ -133,35 +123,30 @@ impl CodexCredentialDevicesService {
             self.base_url.clone(),
             self.profile.clone(),
         )
-        .with_request_profile(profile)
-        .for_account(&account)
-        .map_err(|_| admin_error(ProviderAdminErrorKind::Unavailable, "账号出口不可用"))?;
+        .with_request_profile(profile);
+        let client = request
+            .client(&client)
+            .map_err(|_| admin_error(ProviderAdminErrorKind::Unavailable, "账号出口不可用"))?;
         Ok(Identity {
-            account,
-            token_session: token_session(
-                authorization
-                    .expose_secret()
-                    .strip_prefix("Bearer ")
-                    .unwrap_or_default(),
-            ),
-            authorization,
-            device_id: credential.installation_id,
+            request,
+            token_session,
             client,
         })
     }
 
     async fn ensure_current(&self, identity: &Identity) -> Result<(), DeviceProblem> {
+        let selected = &identity.request.account;
         let current = self
             .repository
             .store()
-            .get_account(identity.account.id())
+            .get_account(selected.id())
             .await
             .map_err(|_| problem("account_unavailable", "无法核对账号，操作已停止"))?;
         if !current.is_some_and(|account| {
-            account.provider() == identity.account.provider()
-                && account.revision() == identity.account.revision()
-                && account.upstream_account_id() == identity.account.upstream_account_id()
-                && account.upstream_user_id() == identity.account.upstream_user_id()
+            account.provider() == selected.provider()
+                && account.revision() == selected.revision()
+                && account.upstream_account_id() == selected.upstream_account_id()
+                && account.upstream_user_id() == selected.upstream_user_id()
         }) {
             return Err(problem(
                 "account_changed",
@@ -179,16 +164,7 @@ impl CodexCredentialDevicesService {
         self.ensure_current(identity).await?;
         let result = identity
             .client
-            .device_request(
-                CodexRequestContext::auxiliary(
-                    identity.authorization.expose_secret(),
-                    identity.account.upstream_account_id(),
-                    "account_devices",
-                    None,
-                ),
-                &identity.device_id,
-                operation,
-            )
+            .device_request(identity.request.context("account_devices"), operation)
             .await
             .map_err(|_| {
                 problem(
@@ -216,7 +192,7 @@ impl CodexCredentialDevicesService {
         self.ensure_current(identity).await?;
         parse_devices(
             &body,
-            identity.account.id().as_str(),
+            identity.request.account.id().as_str(),
             identity.token_session.as_deref(),
         )
     }
@@ -305,10 +281,7 @@ impl CodexCredentialDevicesService {
             .find(|row| row.view.id == target)
             .ok_or_else(|| problem("device_missing", "该设备已不在当前列表，请刷新后核对"))?;
         if !row.view.can_sign_out {
-            return Err(problem(
-                "current_protected",
-                "当前设备不能单独登出，请使用登出全部设备",
-            ));
+            return Err(problem("current_protected", "不可单独登出"));
         }
         self.request(identity, DeviceRequest::Revoke(&row.session))
             .await?;

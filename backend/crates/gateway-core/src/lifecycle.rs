@@ -155,26 +155,24 @@ impl CancellationToken {
         if self.is_cancelled() {
             return;
         }
-        let mut waiters: Vec<BoxFuture<'static, ()>> = Vec::with_capacity(1 + self.ancestors.len());
-        waiters.push(wait_for_state(Arc::clone(&self.state)));
-        waiters.extend(self.ancestors.iter().cloned().map(wait_for_state));
-        let _ = futures::future::select_all(waiters).await;
-    }
-}
-
-fn wait_for_state(state: Arc<CancellationState>) -> BoxFuture<'static, ()> {
-    Box::pin(async move {
-        if state.reason.get().is_some() {
-            return;
-        }
-        // listener 随等待 future 丢弃而注销，避免 select 败选分支在自身及祖先状态中积累
-        let listener = state.event.listen();
+        // 根请求逐帧监听取消，直接把唯一的监听器放进当前 future
         // 注册后复查，覆盖取消发生在首次检查与注册之间的竞态
-        if state.reason.get().is_some() {
+        if self.ancestors.is_empty() {
+            event_listener::listener!(self.state.event => listener);
+            if !self.is_cancelled() {
+                listener.await;
+            }
             return;
         }
-        listener.await;
-    })
+        // 子请求先注册自身与所有祖先，再统一复查，等待被丢弃时一并注销
+        let listeners = std::iter::once(&self.state)
+            .chain(self.ancestors.iter())
+            .map(|state| state.event.listen())
+            .collect::<Vec<_>>();
+        if !self.is_cancelled() {
+            let _ = futures::future::select_all(listeners).await;
+        }
+    }
 }
 
 /// 进程已进入 drain，新连接不得再注册
@@ -198,9 +196,13 @@ pub trait ConnectionGuard: Send + 'static {}
 pub trait ConnectionLifecycle: Send + Sync {
     /// 原子地检查 drain 状态并注册一个活跃连接
     ///
-    /// 成功注册不延长关闭流程，活跃连接可随进程退出被中断；
-    /// 当 drain 已经线性化生效时，本方法必须返回 [`ConnectionDraining`]
+    /// 已注册的连接可在排空预算内完成，排空生效后拒绝新登记
     fn try_register(&self) -> Result<Box<dyn ConnectionGuard>, ConnectionDraining>;
+
+    /// 停止接收新一轮请求，可在强制取消前完成当前轮次
+    fn draining(&self) -> CancellationToken {
+        self.cancellation()
+    }
 
     fn cancellation(&self) -> CancellationToken;
 

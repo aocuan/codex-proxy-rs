@@ -20,11 +20,18 @@ fn startup_count(marker: &Path) -> usize {
 }
 
 #[tokio::test]
-async fn cold_preparation_overlaps_startup_with_bounded_concurrency() {
-    let (cache, store, runtime) = super::setup().await;
+async fn cold_preparation_refills_slots_but_publishes_in_snapshot_order() {
+    let (cache, store, runtime) =
+        super::setup_with_contributions(Contributions::from([crate::support::contribution(
+            Capability::ModelCatalog,
+            vec![Stage::Registration],
+            vec![],
+            vec![],
+        )]))
+        .await;
     let mut snapshot = store.snapshot.lock().unwrap().clone();
     let template = snapshot.instances[0].clone();
-    let gate = cache.path().join("startup-gate");
+    let gates = [cache.path().join("first"), cache.path().join("second")];
     let markers: Vec<_> = (0..3)
         .map(|index| cache.path().join(format!("startup-{index}")))
         .collect();
@@ -36,7 +43,11 @@ async fn cold_preparation_overlaps_startup_with_bounded_concurrency() {
             instance.id = format!("instance-{index}");
             instance.configuration = serde_json::json!({
                 "startup_marker": marker,
-                "startup_gate": gate,
+                "startup_gate": gates.get(index),
+                "model_catalog": {
+                    "aliases": [{"id": "alias", "provider": "openai", "model": format!("target-{index}")}],
+                    "models": []
+                },
             });
             instance
         })
@@ -54,13 +65,55 @@ async fn cold_preparation_overlaps_startup_with_bounded_concurrency() {
             0,
             "preparation keeps its concurrency budget"
         );
-        std::fs::write(&gate, []).unwrap();
+        std::fs::write(&gates[1], []).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while startup_count(&markers[2]) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("third startup should not wait for the first handshake");
+        std::fs::write(&gates[0], []).unwrap();
     };
     let (prepared, ()) = tokio::join!(PluginPreparation::prepare(&runtime, snapshot), release);
     let prepared = prepared.unwrap();
     assert!(markers.iter().all(|marker| startup_count(marker) == 1));
+    assert_eq!(
+        prepared
+            .model_aliases()
+            .iter()
+            .map(|alias| alias.target.as_str())
+            .collect::<Vec<_>>(),
+        ["target-0", "target-1", "target-2"]
+    );
     drop(prepared);
     runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_required_instance_cancels_earlier_registration_and_reclaims_both_directories() {
+    let (cache, store, runtime) = super::setup().await;
+    let controls = tempfile::tempdir().unwrap();
+    let started = controls.path().join("first-registering");
+    let mut snapshot = store.snapshot.lock().unwrap().clone();
+    let mut failing = snapshot.instances[0].clone();
+    snapshot.instances[0].configuration = serde_json::json!({
+        "registration_started_marker": started,
+        "registration_delay_ms": 600_000,
+        "call_budgets_ms": {"registration": 600_000},
+    });
+    failing.id = "second".to_owned();
+    failing.configuration = serde_json::json!({"startup_gate": started, "startup": "fail"});
+    snapshot.instances.push(failing);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        PluginPreparation::prepare(&runtime, snapshot),
+    )
+    .await
+    .expect("required failure must not wait for earlier registration");
+    assert!(started.exists());
+    assert!(result.is_err());
+    super::wait_until_empty(cache.path()).await;
 }
 
 #[tokio::test]
@@ -88,6 +141,77 @@ async fn registration_with_a_changed_contribution_id_is_rejected() {
         error.to_string().contains("插件注册结果与清单不符"),
         "unexpected preparation failure: {error}"
     );
+}
+
+#[tokio::test]
+async fn capability_registration_checks_json_bytes_before_decoding_and_redacts_contents() {
+    use crate::support::contribution;
+    use serde_json::json;
+
+    let (cache, store, runtime) = super::setup_with_contributions(Contributions::from([
+        contribution(
+            Capability::CommandLine,
+            vec![Stage::CommandLine],
+            vec![],
+            vec![],
+        ),
+        contribution(
+            Capability::Management,
+            vec![Stage::Management],
+            vec![],
+            vec![],
+        ),
+        contribution(
+            Capability::ModelCatalog,
+            vec![Stage::Registration],
+            vec![],
+            vec![],
+        ),
+        contribution(
+            Capability::UpstreamAdapter,
+            vec![Stage::Upstream],
+            vec!["openai".into()],
+            vec!["openai".into()],
+        ),
+    ]))
+    .await;
+    let mut snapshot = store.snapshot.lock().unwrap().clone();
+    let mut command = json!({"commands":[{"name":"list", "description":""}]});
+    let remaining = 64 * 1024 - serde_json::to_vec(&command).unwrap().len();
+    command["commands"][0]["description"] = json!("x".repeat(remaining));
+    snapshot.instances[0].configuration = json!({
+        "command_registration": command,
+        "management_registration": {"routes":[{
+            "method":"GET","path":"facts","response_content_types":["application/json"]
+        }]},
+        "model_catalog": {"aliases":[],"models":[]},
+        "upstream_registration": {"adapters":[]},
+    });
+    let candidate = PluginPreparation::prepare(&runtime, snapshot.clone())
+        .await
+        .expect("a 64 KiB registration is valid");
+    drop(candidate);
+    super::wait_until_empty(cache.path()).await;
+
+    snapshot.instances[0].configuration["command_registration"] = json!({"commands":[]});
+    let marker = "敏感内容";
+    let oversized = json!(format!("{marker}{}", "x".repeat(65537 - marker.len() - 2)));
+    for (field, capability) in [
+        ("command_registration", "插件命令"),
+        ("management_registration", "插件管理扩展"),
+        ("model_catalog", "插件模型目录"),
+        ("upstream_registration", "上游适配器"),
+    ] {
+        let mut invalid = snapshot.clone();
+        invalid.instances[0].configuration[field] = oversized.clone();
+        let error = PluginPreparation::prepare(&runtime, invalid)
+            .await
+            .expect_err("oversized registration must fail before decoding");
+        assert!(error.message().contains(capability), "{error}");
+        assert!(error.message().contains("65537"), "{error}");
+        assert!(error.message().contains("65536"), "{error}");
+        assert!(!error.message().contains(marker));
+    }
 }
 
 #[tokio::test]
@@ -659,6 +783,7 @@ fn compatibility_runtime(
         store.clone(),
         store,
         gateway_plugin_runtime::PluginRuntimeConfig {
+            shared_calls: true,
             cache_directory: cache.path().to_owned(),
             host_version: host.parse().unwrap(),
             package_limits: Default::default(),

@@ -28,6 +28,24 @@ use crate::model::{
 };
 use gateway_core::routing::extensions::ExtensionSetReference;
 
+/// 一次配置变更内复用同一摘要的制品，实例权限、状态及发布资格仍由各阶段独立检查
+#[async_trait]
+pub trait PluginConfigurationChange: Send + Sync {
+    async fn compatibility_warning(
+        &mut self,
+        archive: Arc<[u8]>,
+    ) -> Result<Option<String>, AdminError>;
+    async fn validate(
+        &mut self,
+        instance: PluginInstance,
+    ) -> Result<PluginStateConfiguration, AdminError>;
+    async fn prepare(
+        &self,
+        snapshot: PluginInstanceSnapshot,
+        confirmation: Option<&crate::model::plugins::instances::PluginCompatibilityConfirmation>,
+    ) -> Result<ExtensionSetReference, AdminError>;
+}
+
 /// Admin 准备完整候选并保活到提交后的发布结束；进程状态不能代替持久启用状态
 #[async_trait]
 pub trait PluginPreparation: PluginRuntimeDiagnostics + PluginStateLifecycle {
@@ -37,10 +55,15 @@ pub trait PluginPreparation: PluginRuntimeDiagnostics + PluginStateLifecycle {
         instance: PluginInstance,
         metadata: &crate::model::plugins::PluginArtifactMetadata,
     ) -> Result<bool, AdminError>;
+    fn configuration_change(&self, digest: &str) -> Box<dyn PluginConfigurationChange + '_>;
     async fn validate(
         &self,
         instance: PluginInstance,
-    ) -> Result<PluginStateConfiguration, AdminError>;
+    ) -> Result<PluginStateConfiguration, AdminError> {
+        self.configuration_change(&instance.artifact_sha256)
+            .validate(instance)
+            .await
+    }
     /// 本次修改的实例 revision 必须等于候选 config_revision，准备失败时拒绝提交；历史故障可隔离
     async fn prepare(
         &self,
@@ -76,6 +99,7 @@ pub trait PluginStateLifecycle: Send + Sync {
         prepared: &ExtensionSetReference,
         instance: &PluginInstance,
     ) -> Result<(), AdminError>;
+    /// 排空指定版本及更早的本地会话，保留正在准备的迁移候选
     async fn quiesce_instance(&self, instance_id: &str, artifact_sha256: &str, revision: Revision);
     async fn migrate_state(
         &self,
@@ -114,9 +138,28 @@ impl PluginStateStoreError {
 
 pub type PluginStateStoreResult<T> = Result<T, PluginStateStoreError>;
 
+/// RPC、流和取消确认期间共享迁移屏障，维护调用还要独占该实例的维护权
+#[async_trait]
+pub trait PluginCallGuard: Send + Sync {
+    /// 对新调用和维护检查当前版本，存量请求只需确认隔离仍生效
+    async fn check(&self, require_current: bool) -> PluginStateStoreResult<bool>;
+}
+
 /// 私有状态的窄端口；不暴露 SQL、连接或跨命名空间事务
 #[async_trait]
 pub trait PluginStateStore: Send + Sync {
+    async fn enter_call(
+        &self,
+        _instance_id: &str,
+        _artifact_sha256: &str,
+        _revision: Revision,
+        _maintenance: bool,
+    ) -> PluginStateStoreResult<Option<Arc<dyn PluginCallGuard>>> {
+        Err(PluginStateStoreError::new(
+            PluginStateStoreErrorKind::Unavailable,
+        ))
+    }
+
     async fn load_owner(
         &self,
         request: PluginStateOwnerRequest,

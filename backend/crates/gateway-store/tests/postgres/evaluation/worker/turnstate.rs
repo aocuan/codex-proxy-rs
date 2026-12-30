@@ -521,7 +521,7 @@ async fn account_result_filters_share_history_conditions_and_apply_before_direct
         search: None,
         status: None,
         account_ids: Some(matched.clone()),
-        sort: None,
+        sort: Vec::new(),
     };
     let mut pages = Vec::new();
     for page in 1..=3 {

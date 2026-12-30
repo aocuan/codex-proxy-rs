@@ -51,6 +51,7 @@ pub struct AccountImportSettings {
     pub notes: Option<String>,
     pub enabled: bool,
     pub concurrency_limit: Option<AccountConcurrencyLimit>,
+    pub rpm_limit: Option<Option<u32>>,
     pub weight: AccountWeight,
     pub model_access: Option<gateway_core::account::AccountModelAccess>,
     pub group_ids: Vec<gateway_core::routing::AccountGroupId>,
@@ -101,7 +102,8 @@ pub struct AccountListQuery {
     pub status: Option<AccountStatus>,
     /// 管理用例解析出的账号范围，空名单表示没有匹配项
     pub account_ids: Option<Vec<String>>,
-    pub sort: Option<AccountSort>,
+    /// 按优先级排列，空列表使用默认顺序
+    pub sort: Vec<AccountSort>,
 }
 
 /// Admin query service 从运行态存储取得的当前账号冷却快照
@@ -115,7 +117,7 @@ pub struct AccountRuntimeSnapshot {
     pub in_flight: Option<BTreeMap<String, u64>>,
 }
 
-/// 展示状态会计入模型限流，整号可用性独立用于统计容量
+/// 展示状态计入模型和模型组限流，整号可用性独立用于统计容量
 pub struct AccountDisplayStatus {
     pub projection: AccountStatusProjection,
     pub model_cooldowns: Vec<ProviderScopedCooldown>,
@@ -151,7 +153,11 @@ impl AccountRuntimeSnapshot {
             .filter(|model| model.credential_revision().get() == revision.get())
             .cloned()
             .collect::<Vec<_>>();
-        if !model_cooldowns.is_empty()
+        let group_limited = facts
+            .quota
+            .group_limited_until()
+            .is_some_and(|until| until > now);
+        if (group_limited || !model_cooldowns.is_empty())
             && matches!(
                 projection.status,
                 AccountStatus::Normal | AccountStatus::QuotaPaused
@@ -216,6 +222,7 @@ pub struct AccountRecord {
     pub next_refresh_at: Option<DateTime<Utc>>,
     pub enabled: bool,
     pub concurrency_limit: Option<AccountConcurrencyLimit>,
+    pub rpm_limit: Option<u32>,
     pub weight: AccountWeight,
     pub model_access: gateway_core::account::AccountModelAccess,
     pub outbound_proxy_id: Option<String>,
@@ -353,6 +360,7 @@ pub struct UpdateAccount {
     pub notes: Option<String>,
     pub enabled: bool,
     pub concurrency_limit: Option<AccountConcurrencyLimit>,
+    pub rpm_limit: Option<Option<u32>>,
     pub weight: AccountWeight,
     pub model_access: Option<gateway_core::account::AccountModelAccess>,
     pub group_ids: Vec<gateway_core::routing::AccountGroupId>,
@@ -374,6 +382,7 @@ pub struct BatchUpdateAccounts {
     pub account_ids: Vec<String>,
     pub enabled: Option<bool>,
     pub concurrency_limit: Option<Option<AccountConcurrencyLimit>>,
+    pub rpm_limit: Option<Option<u32>>,
     pub weight: Option<AccountWeight>,
     pub model_access: Option<gateway_core::account::AccountModelAccess>,
     pub group_ids: Option<Vec<gateway_core::routing::AccountGroupId>>,

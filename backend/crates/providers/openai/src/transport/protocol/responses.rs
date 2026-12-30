@@ -106,8 +106,6 @@ pub struct CodexResponsesRequest {
     pub client_api_key_id: Option<String>,
     pub(crate) history_protocol: HistoryProtocol,
     pub(crate) string_digests: std::sync::Weak<gateway_protocol::request::StringDigests>,
-    pub(crate) input_evidence:
-        Option<std::sync::Arc<crate::transport::diagnostics::evidence::RequestEvidence>>,
     /// 是否偏好 WebSocket 传输
     pub use_websocket: bool,
     /// 是否强制 HTTP SSE
@@ -134,6 +132,7 @@ pub struct CodexResponsesRequest {
     pub previous_response_scope: Option<PreviousResponseScope>,
     /// 仅在 Core 允许原连接重试时，等待 Provider 判定失败帧能否安全重放
     pub(crate) defer_failed_continuation: bool,
+    pub(crate) socket_attempt: Option<Box<SocketAttempt>>,
 }
 
 impl fmt::Debug for CodexResponsesRequest {
@@ -150,6 +149,22 @@ impl fmt::Debug for CodexResponsesRequest {
             .field("force_http_sse", &self.force_http_sse)
             .finish()
     }
+}
+
+/// 只在 Provider 私有会话状态传递，不进入客户端或上游报文
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub(crate) struct SocketLocation {
+    pub(crate) instance: String,
+    pub(crate) connection: String,
+    pub(crate) generation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SocketAttempt {
+    pub(crate) previous: Option<SocketLocation>,
+    pub(crate) request: String,
+    pub(crate) attempt: u32,
+    pub(crate) deadline: Option<std::time::SystemTime>,
 }
 
 /// previous response 在上游的可续接范围
@@ -169,6 +184,31 @@ impl Serialize for CodexResponsesRequest {
     {
         self.body.serialize(serializer)
     }
+}
+
+// 长字符串可能一次写满整个缓冲区，为后续引号和字段留出空间，避免立即翻倍扩容
+pub(in crate::transport) fn encode_request_body(
+    body: &impl Serialize,
+) -> Result<Vec<u8>, serde_json::Error> {
+    struct Buffer(Vec<u8>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            const TAIL_BYTES: usize = 4096;
+            if bytes.len() > self.0.capacity().max(TAIL_BYTES) {
+                self.0.reserve(bytes.len().saturating_add(TAIL_BYTES));
+            }
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut encoded = Buffer(Vec::with_capacity(128));
+    serde_json::to_writer(&mut encoded, body)?;
+    Ok(encoded.0)
 }
 
 /// Codex Responses 请求对上游传输的显式要求
@@ -231,30 +271,96 @@ impl TransportRequirement {
 
 /// 以出站请求实际使用的存储方式确定传输要求
 pub fn transport_requirement(request: &CodexResponsesRequest) -> TransportRequirement {
-    let store = request.store();
-    let warmup = !request.generate() && !store;
-    if request.force_http_sse && !warmup {
-        return TransportRequirement::HttpRequired;
-    }
-    match (
-        request.previous_response_id(),
+    ResponseFields(request.body()).transport_requirement(
+        request.force_http_sse,
+        request.downstream_websocket_connection_id.is_some(),
         request.previous_response_scope,
-    ) {
-        // 预热同样会使用已有历史，原连接约束优先于普通预热
-        (Some(_), Some(PreviousResponseScope::ConnectionLocal)) => {
-            TransportRequirement::ExactWebSocketContinuation
+    )
+}
+
+/// 选号与出站共用字段解释，选号不需要复制和规范化整份消息历史
+pub(crate) struct ResponseFields<'a>(pub(crate) &'a Map<String, Value>);
+
+impl<'a> ResponseFields<'a> {
+    fn store(&self) -> bool {
+        self.0
+            .get("store")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn generate(&self) -> bool {
+        self.0
+            .get("generate")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn previous_response_id(&self) -> Option<&'a str> {
+        self.0.get("previous_response_id").and_then(Value::as_str)
+    }
+
+    pub(crate) fn service_tier(&self) -> Option<&'a str> {
+        self.0.get("service_tier").and_then(Value::as_str)
+    }
+
+    fn subagent_kind(&self, turn_metadata: Option<&str>) -> Option<String> {
+        gateway_protocol::openai::codex::turn_subagent_kind(self.0, turn_metadata).or_else(|| {
+            self.0
+                .get("client_metadata")
+                .and_then(Value::as_object)
+                .and_then(|metadata| metadata.get("x-openai-subagent"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
+    pub(crate) fn incoming_guardian(&self, context: &Map<String, Value>) -> bool {
+        self.subagent_kind(gateway_protocol::openai::context_turn_metadata(
+            self.0, context,
+        ))
+        .as_deref()
+            == Some(GUARDIAN_SUBAGENT_KIND)
+    }
+
+    pub(crate) fn incoming_transport(&self, context: &Map<String, Value>) -> TransportRequirement {
+        self.transport_requirement(
+            context.get("use_websocket").and_then(Value::as_bool) == Some(false),
+            context
+                .get("downstream_websocket_connection_id")
+                .is_some_and(Value::is_string),
+            None,
+        )
+    }
+
+    fn transport_requirement(
+        &self,
+        force_http_sse: bool,
+        downstream_websocket: bool,
+        scope: Option<PreviousResponseScope>,
+    ) -> TransportRequirement {
+        let store = self.store();
+        let warmup = !self.generate() && !store;
+        if force_http_sse && !warmup {
+            return TransportRequirement::HttpRequired;
         }
-        _ if warmup => TransportRequirement::ExplicitWebSocketWarmup,
-        (Some(_), Some(PreviousResponseScope::Persisted)) => {
-            TransportRequirement::PersistedContinuation
+        match (self.previous_response_id(), scope) {
+            // 预热同样会使用已有历史，原连接约束优先于普通预热
+            (Some(_), Some(PreviousResponseScope::ConnectionLocal)) => {
+                TransportRequirement::ExactWebSocketContinuation
+            }
+            _ if warmup => TransportRequirement::ExplicitWebSocketWarmup,
+            (Some(_), Some(PreviousResponseScope::Persisted)) => {
+                TransportRequirement::PersistedContinuation
+            }
+            (Some(_), _) => TransportRequirement::ExternalUnknown,
+            // HTTP store=false 的成功响应无法在池化 WebSocket 上续接，默认不走 HTTP 快路径；
+            // Provider 的 OAuth 大新链预检例外通过客户端完整重放恢复后续请求
+            (None, _) if downstream_websocket && !store => TransportRequirement::WebSocketNewChain,
+            (None, _) => TransportRequirement::NewChain,
         }
-        (Some(_), _) => TransportRequirement::ExternalUnknown,
-        // HTTP store=false 的成功响应无法在池化 WebSocket 上续接，默认不走 HTTP 快路径；
-        // Provider 的 OAuth 大新链预检例外通过客户端完整重放恢复后续请求
-        (None, _) if request.downstream_websocket_connection_id.is_some() && !store => {
-            TransportRequirement::WebSocketNewChain
-        }
-        (None, _) => TransportRequirement::NewChain,
     }
 }
 
@@ -724,7 +830,6 @@ impl CodexResponsesRequest {
             client_api_key_id: None,
             history_protocol: HistoryProtocol::Responses,
             string_digests: std::sync::Weak::new(),
-            input_evidence: None,
             use_websocket: false,
             force_http_sse: false,
             turn_state: None,
@@ -738,6 +843,7 @@ impl CodexResponsesRequest {
             parent_thread_id: None,
             previous_response_scope: None,
             defer_failed_continuation: false,
+            socket_attempt: None,
         }
     }
 
@@ -787,18 +893,12 @@ impl CodexResponsesRequest {
 
     /// 是否要求上游存储响应
     pub fn store(&self) -> bool {
-        self.body
-            .get("store")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        ResponseFields(self.body()).store()
     }
 
     /// 是否实际生成模型响应；官方预热请求会显式传入 `false`
     pub fn generate(&self) -> bool {
-        self.body
-            .get("generate")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
+        ResponseFields(self.body()).generate()
     }
 
     /// reasoning 配置（透传，不规整）
@@ -822,14 +922,12 @@ impl CodexResponsesRequest {
 
     /// service tier（透传原值）
     pub fn service_tier(&self) -> Option<&str> {
-        self.body.get("service_tier").and_then(Value::as_str)
+        ResponseFields(self.body()).service_tier()
     }
 
     /// 前一个 response ID
     pub fn previous_response_id(&self) -> Option<&str> {
-        self.body
-            .get("previous_response_id")
-            .and_then(Value::as_str)
+        ResponseFields(self.body()).previous_response_id()
     }
 
     /// 设置 / 清除前一个 response ID
@@ -879,18 +977,11 @@ impl CodexResponsesRequest {
     /// 它不拆分根会话的账号首选项；
     /// `thread_spawn` 仍用它派生独立 WebSocket/continuation transport identity
     pub fn subagent_kind(&self) -> Option<String> {
-        self.semantics(None)
-            .subagent_kind
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                self.client_metadata()
-                    .and_then(Value::as_object)
-                    .and_then(|metadata| metadata.get("x-openai-subagent"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-            })
+        ResponseFields(self.body()).subagent_kind(gateway_protocol::openai::observed_turn_metadata(
+            self.body(),
+            self.turn_metadata.as_deref(),
+            self.websocket_frame,
+        ))
     }
 
     /// Codex 执行命令前的 Guardian 自动审批请求；客户端以 `guardian` 子代理类型声明

@@ -42,12 +42,12 @@ impl CallbackHandler for PluginCallbacks {
     }
 
     fn finish(&self, context: &CallContext) {
-        if let Some(call) = self
+        let call = self
             .calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&context.call_id)
-        {
+            .remove(&context.call_id);
+        if let Some(call) = call {
             call.close();
         }
     }
@@ -65,10 +65,16 @@ impl CallbackHandler for PluginCallbacks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&context.call_id)
             .cloned();
+        if method == host::LOG {
+            let log = Arc::clone(&self.log);
+            return Box::pin(async move {
+                let call = call.ok_or_else(denied)?;
+                log.record(&call, context, params, &payload)
+            });
+        }
         let http = self.http.clone();
         let network = self.network.clone();
-        let maximum_payload = self.maximum_payload;
-        let log = self.log.clone();
+        let maximum_buffered_body_bytes = self.maximum_buffered_body_bytes;
         let private_state = self.private_state.clone();
         let accounts = self.accounts.clone();
         let proxies = self.proxies.clone();
@@ -86,16 +92,7 @@ impl CallbackHandler for PluginCallbacks {
             let call = call.ok_or_else(denied)?;
             let scope = &call.scope;
             let (middleware, is_private_state) = {
-                let state = call
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.closed || call.deadline.is_elapsed() {
-                    return Err(denied());
-                }
-                if method == host::LOG {
-                    return log.record(&context, params, &payload);
-                }
+                let state = call.active_state()?;
                 // 只证明受管 HTTP 拒绝；其他能力即使只读，也不推测其业务副作用
                 if let Some(managed) = &scope.upstream
                     && !matches!(
@@ -139,13 +136,11 @@ impl CallbackHandler for PluginCallbacks {
                 return tokio::select! {
                     biased;
                     () = call.cancellation.cancelled() => Err(PluginFault::new(ErrorCode::Cancelled, "HTTP callback cancelled")),
-                    result = http::call(&services, &context, &call, &method, params, payload, maximum_payload) => result,
+                    result = http::call(&services, &context, &call, &method, params, payload) => result,
                 };
             }
             if let Some(middleware) = middleware {
-                return middleware
-                    .invoke(method, params, payload, maximum_payload)
-                    .await;
+                return middleware.invoke(method, params, payload).await;
             }
             if method == gateway_plugin_sdk::call::services::CALL_METHOD {
                 return services
@@ -223,6 +218,20 @@ impl CallbackHandler for PluginCallbacks {
             }
             if matches!(
                 method.as_str(),
+                host::BACKUP_CREATE | host::BACKUP_STREAM_READ | host::BACKUP_STREAM_CLOSE
+            ) {
+                return super::backup::call(
+                    services.backup.get(),
+                    &context,
+                    &call,
+                    &method,
+                    params,
+                    &payload,
+                )
+                .await;
+            }
+            if matches!(
+                method.as_str(),
                 host::AUTH_LIST | host::AUTH_GET | host::AUTH_GET_RUNTIME | host::AUTH_SAVE
             ) {
                 return accounts
@@ -234,7 +243,7 @@ impl CallbackHandler for PluginCallbacks {
                 network: &network,
                 scope,
                 call: &call,
-                maximum_payload,
+                maximum_buffered_body_bytes,
                 request_limits: &request_limits,
             };
             if method == host::PROXIES_LIST {

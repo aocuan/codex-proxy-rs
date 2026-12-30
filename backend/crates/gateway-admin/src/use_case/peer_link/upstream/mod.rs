@@ -54,11 +54,8 @@ pub fn initialize(
     transport: Arc<dyn PeerTransport>,
 ) -> Result<PeerUpstreamBundle, WorkerDefinitionError> {
     let service = Arc::new(PeerInfoService::new(accounts, providers, transport));
-    let worker = service.worker()?;
-    Ok(PeerUpstreamBundle {
-        service,
-        workers: vec![worker],
-    })
+    let workers = service.workers()?;
+    Ok(PeerUpstreamBundle { service, workers })
 }
 
 #[async_trait::async_trait]
@@ -108,6 +105,13 @@ impl PeerUpstreamService for PeerInfoService {
         account_id: &ProviderAccountId,
     ) -> Result<Option<ProviderQuota>, StoreError> {
         PeerInfoService::read_summary(self, account_id).await
+    }
+
+    async fn read_account_summaries(
+        &self,
+        ids: &[ProviderAccountId],
+    ) -> Result<Vec<(ProviderAccountId, ProviderQuota)>, StoreError> {
+        PeerInfoService::read_account_summaries(self, ids).await
     }
 
     async fn read_quotas(

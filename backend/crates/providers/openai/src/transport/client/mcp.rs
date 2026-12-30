@@ -25,7 +25,7 @@ use super::backend::{
     read_capped_response_body,
 };
 use crate::profile::CodexWireProfile;
-use crate::transport::{endpoint_url, response_meta};
+use crate::transport::response_meta;
 
 const SESSION: &str = "mcp-session-id";
 const VERSION: &str = "mcp-protocol-version";
@@ -128,10 +128,6 @@ impl CodexBackendClient {
         Err(protocol_error())
     }
 
-    pub(crate) fn media_url(&self, path: &str) -> Result<url::Url, url::ParseError> {
-        url::Url::parse(&endpoint_url(&self.base_url, path))
-    }
-
     async fn mcp_post(
         &self,
         url: &str,
@@ -188,7 +184,7 @@ impl CodexBackendClient {
         &self,
         url: &str,
         headers: &HeaderMap,
-        filter: mcp::ToolFilter,
+        filter: &mcp::ToolFilter,
         id: &Value,
     ) -> CodexClientResult<EndpointResponse> {
         let mut tools = mcp::ToolPages::default();
@@ -254,7 +250,8 @@ impl CodexBackendClient {
                     Ok(handshake)
                 }
                 AppsMcp::Discover(mcp::Discovery::ListTools(id), filter) => {
-                    self.list_media_tools(url, &headers, filter, id).await
+                    self.list_media_tools(url, &headers, filter.as_ref(), id)
+                        .await
                 }
                 AppsMcp::Call { id, preflight } => {
                     if let Some(check) = preflight {

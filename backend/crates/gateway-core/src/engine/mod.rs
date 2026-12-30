@@ -40,8 +40,8 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::account::{
-    AccountCandidate, AccountEligibilityPolicy, AccountSelection, AccountSelectionContext,
-    AccountSelectionPolicy, FastMode, ProviderAccountId,
+    AccountCandidate, AccountEligibilityPolicy, AccountRelation, AccountSelection,
+    AccountSelectionContext, AccountSelectionPolicy, FastMode, ProviderAccountId,
 };
 use crate::engine::continuation::{ContinuationBinding, NativeContinuationPin};
 use crate::error::{
@@ -614,10 +614,12 @@ impl RequestAttemptContext {
 #[derive(Debug, Clone)]
 pub struct AttemptContext {
     request: RequestAttemptContext,
+    journal: Option<Arc<dyn budget::ClientChargeJournal>>,
     attempt_index: NonZeroU32,
     deadline: Deadline,
     account_selection_policy: AccountSelectionPolicy,
     account: AccountAttemptContext,
+    account_relation: AccountRelation,
     continuation: Option<ContinuationBinding>,
     continuation_attempt: ContinuationAttempt,
     transport: AttemptTransport,
@@ -626,6 +628,17 @@ pub struct AttemptContext {
 }
 
 impl AttemptContext {
+    /// 账号队首在申请容量前复核登记时冻结的准入版本
+    pub async fn verify_admission_revision(&self) -> Result<(), ProviderError> {
+        if let Some(journal) = &self.journal {
+            journal
+                .verify_revision()
+                .await
+                .map_err(admission_unavailable)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub const fn request_body_limit(&self) -> Option<usize> {
         self.request.request_body_limit
@@ -795,6 +808,7 @@ impl AttemptContext {
         };
         Self {
             request,
+            journal: None,
             attempt_index,
             deadline: deadline.into(),
             account_selection_policy,
@@ -802,6 +816,7 @@ impl AttemptContext {
             continuation,
             continuation_attempt,
             transport: AttemptTransport::Default,
+            account_relation: AccountRelation::Unknown,
             continuation_retry_after_limit: None,
             cancellation,
         }
@@ -914,13 +929,20 @@ impl AttemptContext {
         // 入口已校验原请求，此处复查中间件最终提交的 operation，每次重试均生效
         let terminal: provider::ProviderMiddlewareTerminal = if let Some(scope) = self
             .account_scope()
-            .filter(|scope| !scope.allows_image_generation() || !scope.allows_subagents())
+            .filter(|scope| scope.needs_generation_filter())
         {
             let scope = Arc::clone(scope);
+            let selected = account_id.clone();
+            let upstream_model = model.clone();
             Box::new(move |operation, headers| {
                 Box::pin(async move {
-                    group_permissions::check_group_permissions(&scope, &operation, &headers)
-                        .map_err(ProviderError::group_feature_denied)?;
+                    group_permissions::scope_for_operation(
+                        &scope,
+                        &operation,
+                        &headers,
+                        Some((&selected, upstream_model.as_deref())),
+                    )
+                    .map_err(ProviderError::group_feature_denied)?;
                     terminal(operation, headers).await
                 })
             })
@@ -988,6 +1010,37 @@ impl AttemptContext {
             .then(|| middleware::outbound::Pipeline::new(plan.clone(), context))
     }
 
+    /// 合并原生续接、请求状态和 Provider 私有会话的归属，任一冲突都按跨账号处理
+    #[must_use]
+    pub fn state_owner_relation(
+        &self,
+        provider: &ProviderKind,
+        account: &ProviderAccountId,
+        provider_session_matches: Option<bool>,
+    ) -> AccountRelation {
+        let pinned = self.continuation().and_then(ContinuationBinding::pinned);
+        let matches = [
+            pinned.map(|owner| owner.matches(provider, account)),
+            self.account_state_owner()
+                .map(|owner| owner.matches(provider, account)),
+            provider_session_matches,
+        ];
+        if matches.contains(&Some(false)) {
+            AccountRelation::Different
+        } else if matches.contains(&Some(true)) {
+            AccountRelation::Same
+        } else {
+            AccountRelation::Unknown
+        }
+    }
+
+    /// Provider 取得租约后冻结，当前 attempt 与其所有出站准备共用
+    #[must_use]
+    pub const fn with_account_relation(mut self, relation: AccountRelation) -> Self {
+        self.account_relation = relation;
+        self
+    }
+
     fn middleware_context(
         &self,
         mount: middleware::MiddlewareMount,
@@ -1017,6 +1070,7 @@ impl AttemptContext {
                 execution_effects: self.request.execution_effects.as_ref().map(Arc::clone),
             },
         )
+        .with_account_relation(self.account_relation)
         .with_request_body_limit(self.request.request_body_limit)
     }
 
@@ -1083,6 +1137,23 @@ impl AttemptContext {
     #[must_use]
     pub const fn account_eligibility(&self) -> AccountEligibilityPolicy {
         self.account.eligibility
+    }
+
+    /// Provider 解析出端点所需功能后，只能进一步收窄本次尝试的账号范围
+    pub fn require_group_feature(
+        &mut self,
+        feature: crate::account::GroupFeature,
+    ) -> Result<(), ProviderError> {
+        if let Some(scope) = &mut self.account.account_scope
+            && !scope.common_permissions().allows(feature)
+        {
+            *scope = Arc::new(
+                scope
+                    .for_feature(feature)
+                    .map_err(ProviderError::group_feature_denied)?,
+            );
+        }
+        Ok(())
     }
 
     /// 当前路由候选的冻结账号范围；管理端诊断为 `None`
@@ -1301,10 +1372,12 @@ pub struct RecoveryReport {
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
     /// 会话持有期间刷新异常回收期限，结束或 Drop 后停止；观测失败不取消执行
+    /// initial_ttl 是新记录创建时已覆盖的租期，接管未知剩余租期的记录时传 None
     fn maintain_request(
         &self,
         _request_id: &ModelRequestId,
         _deadline: Deadline,
+        _initial_ttl: Option<Duration>,
     ) -> Box<dyn LeaseGuard> {
         Box::new(())
     }
@@ -1457,6 +1530,7 @@ pub enum EngineError {
 /// Engine 只组合 Store 与 Provider Registry；重试算法完全位于 coordinator
 pub struct GatewayEngine<S: ?Sized> {
     store: Arc<S>,
+    journal: Option<Arc<dyn budget::ClientChargeJournal>>,
     providers: provider::ProviderRegistry,
     client_retry: Option<Arc<dyn client_retry::ClientRetryStore>>,
     account_error_protection: Option<Arc<dyn crate::provider_ports::ProviderCooldownPort>>,
@@ -1467,6 +1541,7 @@ impl<S: ?Sized> GatewayEngine<S> {
     pub const fn new(store: Arc<S>, providers: provider::ProviderRegistry) -> Self {
         Self {
             store,
+            journal: None,
             providers,
             client_retry: None,
             account_error_protection: None,
@@ -1500,4 +1575,13 @@ impl<S: ?Sized> GatewayEngine<S> {
     pub const fn providers(&self) -> &provider::ProviderRegistry {
         &self.providers
     }
+}
+
+fn admission_unavailable(source: budget::ClientBudgetError) -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::ProviderInfrastructureUnavailable,
+        UpstreamSendState::NotSent,
+    )
+    .with_source(source)
+    .with_retry_prohibited()
 }

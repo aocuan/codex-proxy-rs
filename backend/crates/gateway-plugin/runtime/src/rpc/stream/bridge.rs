@@ -2,28 +2,87 @@
 
 use std::sync::Arc;
 
-use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use gateway_plugin_sdk::client::CallDeadline;
+use gateway_plugin_sdk::{MAX_STREAM_EVENT_BYTES, client::CallDeadline};
 
 use super::super::{RpcError, RpcReply, RpcSession, Shared};
 use super::flow_control::ReceiveWindow;
 
+struct Fragment {
+    payload: Vec<u8>,
+    more: bool,
+}
+
 pub(in crate::rpc) struct StreamIngress {
-    chunks: mpsc::Sender<Vec<u8>>,
+    chunks: mpsc::Sender<Fragment>,
     terminal: oneshot::Sender<Result<(), RpcError>>,
     window: ReceiveWindow,
 }
 
+pub(in crate::rpc) struct StreamReceiver {
+    chunks: mpsc::Receiver<Fragment>,
+    terminal: oneshot::Receiver<Result<(), RpcError>>,
+    // 保存在流中，取消单次 next 不能丢弃已经消费并归还信用的分片
+    partial: Vec<u8>,
+    reassembly: Arc<Semaphore>,
+    reservation: Option<OwnedSemaphorePermit>,
+}
+
+impl StreamReceiver {
+    fn append(&mut self, fragment: Fragment) -> Result<Option<Vec<u8>>, RpcError> {
+        let Fragment { payload, more } = fragment;
+        if self.partial.is_empty() {
+            if !more {
+                return Ok(Some(payload));
+            }
+            self.reserve(payload.capacity())?;
+            self.partial = payload;
+            return Ok(None);
+        }
+        let required = self.partial.len() + payload.len();
+        if required > self.partial.capacity() {
+            // 尽可能按倍数扩容，剩余额度不足时只要能容纳当前分片即可
+            let capacity = if more {
+                let current = self.partial.capacity();
+                (current * 2)
+                    .min(MAX_STREAM_EVENT_BYTES)
+                    .min(current + self.reassembly.available_permits())
+                    .max(required)
+            } else {
+                required
+            };
+            self.reserve(capacity - self.partial.capacity())?;
+            self.partial
+                .try_reserve_exact(capacity - self.partial.len())
+                .map_err(|_| RpcError::Capacity)?;
+        }
+        self.partial.extend_from_slice(&payload);
+        if more {
+            Ok(None)
+        } else {
+            self.reservation.take();
+            Ok(Some(std::mem::take(&mut self.partial)))
+        }
+    }
+
+    // 部分事件已经持有额度，彼此等待扩容会死锁，只撤销无法继续重组的调用
+    fn reserve(&mut self, bytes: usize) -> Result<(), RpcError> {
+        let extra = self
+            .reassembly
+            .clone()
+            .try_acquire_many_owned(bytes as u32)
+            .map_err(|_| RpcError::Overloaded)?;
+        match &mut self.reservation {
+            Some(held) => held.merge(extra),
+            None => self.reservation = Some(extra),
+        }
+        Ok(())
+    }
+}
+
 impl StreamIngress {
-    pub fn new(
-        bytes: u32,
-        frames: u32,
-    ) -> (
-        Self,
-        mpsc::Receiver<Vec<u8>>,
-        oneshot::Receiver<Result<(), RpcError>>,
-    ) {
+    pub fn new(bytes: u32, frames: u32, reassembly: Arc<Semaphore>) -> (Self, StreamReceiver) {
         let (chunks, received) = mpsc::channel(frames as usize);
         let (terminal, ended) = oneshot::channel();
         (
@@ -32,20 +91,33 @@ impl StreamIngress {
                 terminal,
                 window: ReceiveWindow::new(bytes, frames),
             },
-            received,
-            ended,
+            StreamReceiver {
+                chunks: received,
+                terminal: ended,
+                partial: Vec::new(),
+                reassembly,
+                reservation: None,
+            },
         )
     }
 
-    pub fn receive(&mut self, sequence: u64, payload: Vec<u8>) -> Result<(), RpcError> {
-        self.window.receive(sequence, payload.len())?;
+    pub fn receive(&mut self, sequence: u64, more: bool, payload: Vec<u8>) -> Result<(), RpcError> {
+        self.window.receive(sequence, payload.len(), more)?;
         self.chunks
-            .try_send(payload)
+            .try_send(Fragment { payload, more })
             .map_err(|_| RpcError::Protocol(None))
     }
 
-    pub fn release(&mut self, bytes: u32) -> Result<(), RpcError> {
+    pub fn has_partial_event(&self) -> bool {
+        self.window.has_partial_event()
+    }
+
+    pub fn release(&mut self, bytes: u32) -> bool {
         self.window.release(bytes)
+    }
+
+    pub fn take_credit(&mut self) -> (u32, u32) {
+        self.window.take_credit()
     }
 
     pub fn finish(self, result: Result<(), RpcError>) {
@@ -56,8 +128,7 @@ impl StreamIngress {
 /// 消费者读取后才补充窗口；终态走独立通道，不会排在满数据队列后等待
 pub struct RpcStream {
     pub initial: RpcReply,
-    pub(crate) chunks: mpsc::Receiver<Vec<u8>>,
-    pub(crate) terminal: Option<oneshot::Receiver<Result<(), RpcError>>>,
+    pub(in crate::rpc) receiver: Option<StreamReceiver>,
     pub(crate) deadline: CallDeadline,
     pub(crate) id: u64,
     pub(crate) shared: Arc<Shared>,
@@ -66,32 +137,40 @@ pub struct RpcStream {
 }
 
 impl RpcStream {
+    /// 每次只交付一个完整事件，等待后续分片时可安全取消本次读取
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, RpcError> {
-        if self.terminal.is_none() {
+        let Some(receiver) = &mut self.receiver else {
             return Ok(None);
-        }
-        let result = tokio::select! {
-            biased;
-            () = self.deadline.wait() => Err(()),
-            chunk = self.chunks.recv() => Ok(chunk),
         };
-        match result {
-            Ok(Some(chunk)) => {
-                self.shared
-                    .release_stream_credit(self.id, chunk.len() as u32)?;
-                Ok(Some(chunk))
-            }
-            Ok(None) => {
-                let Some(terminal) = self.terminal.take() else {
-                    return Ok(None);
-                };
-                terminal.await.map_err(|_| RpcError::Closed(None))??;
-                Ok(None)
-            }
-            Err(_) => {
-                self.shared.cancel(self.id, RpcError::Timeout);
-                self.terminal = None;
-                Err(RpcError::Timeout)
+        loop {
+            let fragment = tokio::select! {
+                biased;
+                () = self.deadline.wait() => {
+                    self.shared.cancel(self.id, RpcError::Timeout);
+                    self.receiver = None;
+                    return Err(RpcError::Timeout);
+                }
+                chunk = receiver.chunks.recv() => chunk,
+            };
+            let Some(fragment) = fragment else {
+                // 成功终态已由入口校验完整性，错误终态丢弃残片并保留原始错误
+                let terminal = (&mut receiver.terminal).await;
+                self.receiver = None;
+                terminal.map_err(|_| RpcError::Closed(None))??;
+                return Ok(None);
+            };
+            let bytes = fragment.payload.len() as u32;
+            let event = match receiver.append(fragment) {
+                Ok(event) => event,
+                Err(error) => {
+                    self.shared.cancel(self.id, error.clone());
+                    self.receiver = None;
+                    return Err(error);
+                }
+            };
+            self.shared.release_stream_credit(self.id, bytes)?;
+            if event.is_some() {
+                return Ok(event);
             }
         }
     }
@@ -99,8 +178,6 @@ impl RpcStream {
 
 impl Drop for RpcStream {
     fn drop(&mut self) {
-        if self.shared.context(self.id).is_some() {
-            self.shared.cancel(self.id, RpcError::Cancelled);
-        }
+        self.shared.cancel(self.id, RpcError::Cancelled);
     }
 }

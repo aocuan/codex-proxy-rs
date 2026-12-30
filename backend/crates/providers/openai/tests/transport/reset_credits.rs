@@ -26,6 +26,7 @@ fn client(base_url: &str) -> CodexBackendClient {
             codex_version: "0.115.0-alpha.11".to_owned(),
             desktop_version: "26.818.21641".to_owned(),
             desktop_build: "6849".to_owned(),
+            chromium_major: None,
             os_type: "Mac OS".to_owned(),
             os_version: "15.5.0".to_owned(),
             arch: "arm64".to_owned(),
@@ -48,12 +49,12 @@ fn context() -> CodexRequestContext<'static> {
         "Bearer oauth-access",
         Some("acct_workspace"),
         "req_reset_credit",
-        Some("must-not-be-attached"),
+        Some("account-device"),
     )
 }
 
 #[tokio::test]
-async fn list_should_match_official_core_account_profile() {
+async fn list_should_match_desktop_account_profile() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/codex/rate-limit-reset-credits"))
@@ -90,16 +91,18 @@ async fn list_should_match_official_core_account_profile() {
         header(request, "chatgpt-account-id"),
         Some("acct_workspace")
     );
-    assert_eq!(header(request, "originator"), None);
-    assert_eq!(header(request, "oai-language"), None);
+    assert_eq!(header(request, "originator"), Some("Codex Desktop"));
+    assert_eq!(header(request, "oai-language"), Some("en"));
+    assert_eq!(header(request, "oai-did"), Some("account-device"));
     assert_eq!(
         header(request, "user-agent"),
-        Some(
-            "Codex Desktop/0.115.0-alpha.11 (Mac OS 15.5.0; arm64) xterm-256color (Codex Desktop; 26.818.21641)"
-        )
+        Some("Codex Desktop/26.818.21641 (Mac OS; arm64)")
     );
     assert_eq!(header(request, "accept"), Some("*/*"));
     for name in [
+        "sec-ch-ua",
+        "sec-ch-ua-platform",
+        "sec-ch-ua-mobile",
         "content-type",
         "cookie",
         "x-openai-attach-auth",

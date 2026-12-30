@@ -2,11 +2,12 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use crate::client::FrameBudget;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, BufReader, BufWriter},
     sync::{Semaphore, mpsc},
-    task::JoinHandle,
+    task::{AbortHandle, JoinSet},
     time::Instant,
 };
 
@@ -24,13 +25,14 @@ use super::{
     output::{Output, writer_loop},
     registry::CallbackRegistry,
     scheduling::CallSchedule,
-    stream::validate_stream_chunk,
+    stream::{fragments, validate_stream_event},
 };
 
 /// 已读取并校验 Hello、尚未向宿主发送 Ready 的插件会话
 pub struct PluginSession<R, W> {
-    reader: R,
-    writer: W,
+    reader: BufReader<R>,
+    writer: BufWriter<W>,
+    data_bytes: FrameBudget,
     handshake: Handshake,
     config: SessionConfig,
     call_budgets: CallBudgets,
@@ -47,12 +49,12 @@ where
     /// # Errors
     ///
     /// 配置无效、握手超时、传输关闭或 Hello 不符合协议时失败
-    pub async fn accept(
-        mut reader: R,
-        writer: W,
-        config: SessionConfig,
-    ) -> Result<Self, SessionError> {
+    pub async fn accept(reader: R, writer: W, config: SessionConfig) -> Result<Self, SessionError> {
         let config = config.validate()?;
+        let data_bytes = FrameBudget::new(config.maximum_queued_payload_bytes)
+            .ok_or(SessionError::Configuration)?;
+        // 握手和运行阶段共用缓冲区，保留 Hello 后已预读的帧
+        let mut reader = BufReader::new(reader);
         let frame = tokio::time::timeout(config.handshake_timeout, read_frame(&mut reader))
             .await
             .map_err(|_| SessionError::Timeout)??;
@@ -70,7 +72,8 @@ where
         }
         Ok(Self {
             reader,
-            writer,
+            writer: BufWriter::new(writer),
+            data_bytes,
             handshake,
             config,
             call_budgets: CallBudgets::new(),
@@ -123,6 +126,7 @@ where
         let output = Output {
             sender: outbound,
             data_slots: Arc::new(Semaphore::new(data_capacity)),
+            data_bytes: self.data_bytes,
             failed: tokio::sync::watch::channel(false).0,
         };
         let callbacks = Arc::new(CallbackRegistry::new(self.config.maximum_callbacks));
@@ -137,8 +141,7 @@ where
             }),
         )
         .await?;
-        let writer = tokio::spawn(writer_loop(self.writer, received));
-        let (completed, completions) = mpsc::channel(self.config.maximum_calls);
+        let mut writer = tokio::spawn(writer_loop(self.writer, received));
         let mut driver = SessionDriver {
             config: self.config,
             call_budgets,
@@ -149,16 +152,22 @@ where
             callbacks,
             handler,
             lifecycle,
-            writer,
-            completed,
-            completions,
+            writer: writer.abort_handle(),
+            calls: JoinSet::new(),
             active: BTreeMap::new(),
             last_call: 0,
             quiescing: false,
         };
-        let result = driver.drive(self.reader).await;
-        driver.close().await;
-        result
+        // 写泵先退出时直接返回传输结果，读泵先退出时先撤销资源再确认写泵结束
+        tokio::select! {
+            biased;
+            result = &mut writer => result.map_err(|_| SessionError::Closed)?,
+            result = driver.drive(self.reader) => {
+                drop(driver);
+                let _ = writer.await;
+                result
+            }
+        }
     }
 }
 
@@ -166,55 +175,8 @@ struct ActiveCall {
     context: CallContext,
     credits: Arc<CreditWindow>,
     cancellation: CancellationSource,
-    task: JoinHandle<()>,
+    task: AbortHandle,
     schedule: Arc<CallSchedule>,
-}
-
-#[derive(Clone, Copy)]
-enum CallTaskOutcome {
-    Complete,
-    TransportFailed,
-    HandlerStopped,
-}
-
-struct CallFinished {
-    id: u64,
-    outcome: CallTaskOutcome,
-}
-
-struct CompletionGuard {
-    id: u64,
-    completed: mpsc::Sender<CallFinished>,
-    armed: bool,
-}
-
-impl CompletionGuard {
-    fn new(id: u64, completed: mpsc::Sender<CallFinished>) -> Self {
-        Self {
-            id,
-            completed,
-            armed: true,
-        }
-    }
-
-    fn finish(mut self, outcome: CallTaskOutcome) {
-        self.armed = false;
-        let _ = self.completed.try_send(CallFinished {
-            id: self.id,
-            outcome,
-        });
-    }
-}
-
-impl Drop for CompletionGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.completed.try_send(CallFinished {
-                id: self.id,
-                outcome: CallTaskOutcome::HandlerStopped,
-            });
-        }
-    }
 }
 
 struct SessionDriver {
@@ -227,9 +189,9 @@ struct SessionDriver {
     callbacks: Arc<CallbackRegistry>,
     handler: Arc<dyn PluginHandler>,
     lifecycle: LifecycleHooks,
-    writer: JoinHandle<Result<(), SessionError>>,
-    completed: mpsc::Sender<CallFinished>,
-    completions: mpsc::Receiver<CallFinished>,
+    writer: AbortHandle,
+    // 取消立即释放名额，但旧任务可能稍后才退出，不能让它挤掉新调用的完成通知
+    calls: JoinSet<(u64, Result<(), SessionError>)>,
     active: BTreeMap<u64, ActiveCall>,
     last_call: u64,
     quiescing: bool,
@@ -245,11 +207,21 @@ impl SessionDriver {
                 tokio::select! {
                     biased;
                     () = self.output.failed() => return Err(SessionError::Capacity),
-                    writer = &mut self.writer => {
-                        return writer.map_err(|_| SessionError::Closed)?;
-                    }
-                    Some(finished) = self.completions.recv() => {
-                        self.finish_call(finished)?;
+                    Some(finished) = self.calls.join_next() => {
+                        match finished {
+                            Ok((id, result)) => {
+                                if self.active.remove(&id).is_some() {
+                                    self.callbacks.finish_parent(id);
+                                    result.map_err(|_| SessionError::Closed)?;
+                                }
+                            }
+                            // 仅在途处理器的异常终止会关闭会话，已取消任务的迟到结果不再生效
+                            Err(error) if error.is_panic()
+                                && self.active.values().any(|call| call.task.id() == error.id()) => {
+                                return Err(SessionError::HandlerStopped);
+                            }
+                            Err(_) => {}
+                        }
                     }
                     frame = &mut incoming => {
                         break frame.map_err(|error| match error {
@@ -386,8 +358,6 @@ impl SessionDriver {
             cancellation: cancellation_signal.clone(),
             callbacks: Arc::clone(&self.callbacks),
             output: self.output.clone(),
-            maximum_stream_chunk_bytes: self.config.maximum_stream_chunk_bytes,
-            credits: credits.clone(),
             schedule: schedule.clone(),
         };
         let call = PluginCall {
@@ -400,7 +370,6 @@ impl SessionDriver {
         };
         let handler = Arc::clone(&self.handler);
         let output = self.output.clone();
-        let completed = self.completed.clone();
         let task_credits = Arc::clone(&credits);
         let maximum_stream_chunk_bytes = self.config.maximum_stream_chunk_bytes;
         let maximum_chunks = self.config.maximum_buffered_stream_chunks;
@@ -408,8 +377,7 @@ impl SessionDriver {
         let lifecycle = self.lifecycle.clone();
         let task_schedule = schedule.clone();
         let callbacks = Arc::clone(&self.callbacks);
-        let task = tokio::spawn(async move {
-            let guard = CompletionGuard::new(id, completed);
+        let task = self.calls.spawn(async move {
             let result = run_call(
                 handler,
                 call,
@@ -424,11 +392,7 @@ impl SessionDriver {
                 callbacks,
             )
             .await;
-            guard.finish(if result.is_ok() {
-                CallTaskOutcome::Complete
-            } else {
-                CallTaskOutcome::TransportFailed
-            });
+            (id, result)
         });
         self.active.insert(
             id,
@@ -456,20 +420,10 @@ impl SessionDriver {
         self.output
             .send_control(Frame::control(Message::Cancelled { id }))
     }
+}
 
-    fn finish_call(&mut self, finished: CallFinished) -> Result<(), SessionError> {
-        let Some(_active) = self.active.remove(&finished.id) else {
-            return Ok(());
-        };
-        self.callbacks.finish_parent(finished.id);
-        match finished.outcome {
-            CallTaskOutcome::Complete => Ok(()),
-            CallTaskOutcome::TransportFailed => Err(SessionError::Closed),
-            CallTaskOutcome::HandlerStopped => Err(SessionError::HandlerStopped),
-        }
-    }
-
-    async fn close(&mut self) {
+impl Drop for SessionDriver {
+    fn drop(&mut self) {
         for (id, active) in std::mem::take(&mut self.active) {
             active.cancellation.cancel();
             self.callbacks.finish_parent(id);
@@ -479,7 +433,6 @@ impl SessionDriver {
         self.callbacks.close();
         self.lifecycle.shutdown();
         self.writer.abort();
-        let _ = (&mut self.writer).await;
     }
 }
 
@@ -521,7 +474,7 @@ async fn run_call(
         Err(error) => {
             let _ = send_initial(
                 &output,
-                bounded_fault_frame(id, error)?,
+                EncodedFrame::new(fault_frame(id, error))?,
                 &context,
                 &lifecycle,
                 &deadline,
@@ -560,7 +513,10 @@ async fn run_call(
         .await?;
         return Ok(());
     };
-    let window_bytes = match credits.initial_window(&deadline, &cancellation).await {
+    let fragment_limit = match credits
+        .fragment_limit(maximum_stream_chunk_bytes, &deadline, &cancellation)
+        .await
+    {
         Ok(window) => window,
         Err(SessionError::Timeout) => {
             lifecycle.cancel(context.clone());
@@ -573,9 +529,7 @@ async fn run_call(
         Err(SessionError::Cancelled) => return Ok(()),
         Err(error) => return Err(error),
     };
-    if let Err(fault) =
-        stream.validate_buffered(maximum_chunks, maximum_stream_chunk_bytes, window_bytes)
-    {
+    if let Err(fault) = stream.validate_buffered(maximum_chunks) {
         output.send_control(fault_frame(id, fault))?;
         return Ok(());
     }
@@ -616,53 +570,31 @@ async fn run_call(
         let payload = match item {
             Ok(payload) => payload,
             Err(fault) => {
-                output.send_encoded_control(bounded_end_frame(id, fault)?)?;
+                output.send_encoded_control(EncodedFrame::new(end_frame(id, Some(fault)))?)?;
                 return Ok(());
             }
         };
-        if let Err(fault) =
-            validate_stream_chunk(&payload, maximum_stream_chunk_bytes, window_bytes)
-        {
+        if let Err(fault) = validate_stream_event(&payload) {
             output.send_control(end_frame(id, Some(fault)))?;
             return Ok(());
         }
-        match credits
-            .take(payload.len() as u64, &deadline, &cancellation)
-            .await
-        {
-            Ok(()) => {}
-            Err(SessionError::Timeout) => {
-                lifecycle.cancel(context.clone());
-                output.send_control(end_frame(
-                    id,
-                    Some(PluginFault::new(
-                        ErrorCode::Timeout,
-                        "stream credit timed out",
-                    )),
-                ))?;
+        for (payload, more) in fragments(payload, fragment_limit) {
+            let frame = EncodedFrame::from_parts(Message::Stream { id, sequence, more }, payload)?;
+            if !send_stream_data(
+                &output,
+                frame,
+                &credits,
+                &context,
+                &lifecycle,
+                &deadline,
+                &cancellation,
+            )
+            .await?
+            {
                 return Ok(());
             }
-            Err(SessionError::Cancelled) => return Ok(()),
-            Err(error) => return Err(error),
+            sequence = sequence.checked_add(1).ok_or(SessionError::Protocol)?;
         }
-        let frame = Frame {
-            message: Message::Stream { id, sequence },
-            payload,
-        };
-        if !send_stream_data(
-            &output,
-            frame,
-            id,
-            &context,
-            &lifecycle,
-            &deadline,
-            &cancellation,
-        )
-        .await?
-        {
-            return Ok(());
-        }
-        sequence = sequence.checked_add(1).ok_or(SessionError::Protocol)?;
     }
 }
 
@@ -691,23 +623,27 @@ async fn send_initial(
 
 async fn send_stream_data(
     output: &Output,
-    frame: Frame,
-    id: u64,
+    frame: EncodedFrame,
+    credits: &CreditWindow,
     context: &CallContext,
     lifecycle: &LifecycleHooks,
     deadline: &CallDeadline,
     cancellation: &CallCancellation,
 ) -> Result<bool, SessionError> {
-    match output
-        .send_data_until(EncodedFrame::new(frame)?, deadline, cancellation)
-        .await
-    {
+    let result = async {
+        credits
+            .take(frame.payload_bytes(), deadline, cancellation)
+            .await?;
+        output.send_data_until(frame, deadline, cancellation).await
+    }
+    .await;
+    match result {
         Ok(()) => Ok(true),
         Err(SessionError::Cancelled) => Ok(false),
         Err(SessionError::Timeout) => {
             lifecycle.cancel(context.clone());
             output.send_control(end_frame(
-                id,
+                context.call_id,
                 Some(PluginFault::new(
                     ErrorCode::Timeout,
                     "plugin stream timed out",
@@ -725,29 +661,4 @@ fn fault_frame(id: u64, error: PluginFault) -> Frame {
 
 fn end_frame(id: u64, error: Option<PluginFault>) -> Frame {
     Frame::control(Message::End { id, error })
-}
-
-fn bounded_fault_frame(id: u64, error: PluginFault) -> Result<EncodedFrame, SessionError> {
-    EncodedFrame::new(fault_frame(id, error))
-        .or_else(|_| {
-            EncodedFrame::new(fault_frame(
-                id,
-                PluginFault::new(ErrorCode::Fault, "plugin error metadata exceeds its limit"),
-            ))
-        })
-        .map_err(SessionError::from)
-}
-
-fn bounded_end_frame(id: u64, error: PluginFault) -> Result<EncodedFrame, SessionError> {
-    EncodedFrame::new(end_frame(id, Some(error)))
-        .or_else(|_| {
-            EncodedFrame::new(end_frame(
-                id,
-                Some(PluginFault::new(
-                    ErrorCode::Fault,
-                    "plugin stream error metadata exceeds its limit",
-                )),
-            ))
-        })
-        .map_err(SessionError::from)
 }

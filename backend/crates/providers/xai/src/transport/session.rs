@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gateway_core::account::{
-    AccountCapacitySnapshot, AccountEligibilityPolicy, AccountSelectionPolicy, CredentialRevision,
-    ProviderAccountId,
+    AccountCapacitySnapshot, AccountEligibilityPolicy, AccountRelation, AccountSelectionPolicy,
+    CredentialRevision, ProviderAccountId,
 };
 use gateway_core::engine::policy::RequestPolicyContext;
 use gateway_core::policy::ClientApiKeyId;
@@ -143,7 +143,7 @@ pub struct SelectedGrokSession {
     user_id: Option<SecretValue>,
     email: Option<SecretValue>,
     binding: GrokSessionBinding,
-    pub(crate) affinity_account_switched: bool,
+    pub(crate) affinity_relation: AccountRelation,
     allows_account_state_mutation: bool,
     capacity: Option<AccountCapacitySnapshot>,
     _guard: Box<dyn GrokSessionLeaseGuard>,
@@ -180,7 +180,7 @@ impl SelectedGrokSession {
             user_id: Some(user_id),
             email,
             binding,
-            affinity_account_switched: false,
+            affinity_relation: AccountRelation::Unknown,
             allows_account_state_mutation: true,
             capacity: None,
             _guard: Box::new(guard),
@@ -204,7 +204,7 @@ impl SelectedGrokSession {
             user_id: None,
             email: None,
             binding,
-            affinity_account_switched: false,
+            affinity_relation: AccountRelation::Unknown,
             allows_account_state_mutation: true,
             capacity: None,
             _guard: Box::new(()),
@@ -575,6 +575,8 @@ pub trait GrokSessionSelector: Send + Sync {
 /// 不含密钥的选择器失败
 #[derive(Debug, thiserror::Error)]
 pub enum GrokSessionSelectorError {
+    #[error("request authorization revision could not be confirmed")]
+    AdmissionUnavailable(#[source] gateway_core::error::ErrorSource),
     #[error(transparent)]
     QueueRejected(#[from] gateway_core::concurrency::QueueRejection),
     /// 没有会话同时满足模型、状态与排除约束

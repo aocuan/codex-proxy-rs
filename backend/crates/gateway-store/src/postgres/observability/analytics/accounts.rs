@@ -234,10 +234,14 @@ impl AnalyticsSnapshot<'_> {
         } else {
             ("account", "''::text")
         };
-        let (hours, quarters) = self.summary_buckets(range, true).await?;
-        for (table, seconds, buckets) in [
-            ("request_analytics_1h", 3600, hours),
-            ("request_analytics_15m", 900, quarters),
+        let BucketPlan {
+            hours,
+            quarters,
+            spans,
+        } = self.bucket_plan(range, true).await?;
+        for (table, buckets) in [
+            ("request_analytics_1h", hours),
+            ("request_analytics_15m", quarters),
         ] {
             if buckets.is_empty() {
                 continue;
@@ -252,7 +256,7 @@ impl AnalyticsSnapshot<'_> {
                 .push(" and dimensions[1]=any(")
                 .push_bind(account_ids)
                 .push("::text[])");
-            push_summary_buckets(&mut query, &buckets, seconds);
+            push_summary_buckets(&mut query, &buckets);
             let counters = usage_counter_names(by_model);
             let totals = counters
                 .iter()
@@ -276,7 +280,7 @@ impl AnalyticsSnapshot<'_> {
                 })?;
             merge_account_rows(&mut states, rows)?;
         }
-        for (start, end) in self.uncovered_spans(range).await? {
+        for (start, end) in spans {
             let boundary = self
                 .account_fact_states(
                     "request_analytics_facts",
@@ -434,12 +438,16 @@ impl AnalyticsSnapshot<'_> {
             merge_request_counts(&mut counts, rows, false)?;
             return Ok(counts);
         }
-        let (hours, quarters) = self
-            .summary_buckets(range, range.start.timestamp().rem_euclid(3600) == 0)
+        let BucketPlan {
+            hours,
+            quarters,
+            spans,
+        } = self
+            .bucket_plan(range, range.start.timestamp().rem_euclid(3600) == 0)
             .await?;
-        for (table, seconds, buckets) in [
-            ("request_analytics_1h", 3600, hours),
-            ("request_analytics_15m", 900, quarters),
+        for (table, buckets) in [
+            ("request_analytics_1h", hours),
+            ("request_analytics_15m", quarters),
         ] {
             if buckets.is_empty() {
                 continue;
@@ -450,7 +458,7 @@ impl AnalyticsSnapshot<'_> {
             query.push_bind(range.start).push("::timestamptz))/3600)::bigint as bucket_index,coalesce(sum((counts->>'completed_request_count')::bigint),0)::bigint as request_count from ")
                 .push(table).push(" a where collection='account' and schema_version=").push_bind(SCHEMA_VERSION)
                 .push(" and histogram_version=").push_bind(HISTOGRAM_VERSION).push(" and dimensions[1]=any(").push_bind(account_ids).push("::text[])");
-            push_summary_buckets(&mut query, &buckets, seconds);
+            push_summary_buckets(&mut query, &buckets);
             query.push(" group by dimensions[1],bucket_index");
             let rows = query
                 .build()
@@ -461,7 +469,7 @@ impl AnalyticsSnapshot<'_> {
                 })?;
             merge_request_counts(&mut counts, rows, false)?;
         }
-        for (start, end) in self.uncovered_spans(range).await? {
+        for (start, end) in spans {
             let rows = self
                 .account_request_fact_counts(
                     "request_analytics_facts",
@@ -720,12 +728,17 @@ pub(crate) async fn account_usage_windows(
         {
             let mut total = MetricState::default();
             let mut models = Vec::new();
-            for ((account, model), state) in &states {
-                if account != &window.account_id
-                    || window
-                        .models
-                        .as_ref()
-                        .is_some_and(|ids| !ids.contains(model))
+            // 状态按账号、模型排序，只遍历当前窗口所属账号的连续区间
+            for ((account, model), state) in
+                states.range((window.account_id.clone(), String::new())..)
+            {
+                if account != &window.account_id {
+                    break;
+                }
+                if window
+                    .models
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(model))
                 {
                     continue;
                 }
@@ -882,21 +895,19 @@ pub(crate) async fn account_group_usage(
             retained_total_usd: "0".parse().map_err(|_| invalid("invalid zero cost"))?,
         };
         for (_, account) in memberships.iter().filter(|(id, _)| id == group) {
+            // 不按模型分组时，一个账号只对应一个空模型键
+            let key = (account.clone(), String::new());
             for (states, total) in [
                 (&retained_states, &mut usage.retained_total_usd),
                 (&today_states, &mut usage.today_usd),
             ] {
-                for ((id, _), state) in states {
-                    if id == account
-                        && let Some(amount) = state.costs.get("USD")
-                    {
-                        let amount = amount
-                            .parse()
-                            .map_err(|_| invalid("invalid group usage cost"))?;
-                        *total = total
-                            .checked_add(&amount)
-                            .ok_or_else(|| invalid("group usage cost overflow"))?;
-                    }
+                if let Some(amount) = states.get(&key).and_then(|state| state.costs.get("USD")) {
+                    let amount = amount
+                        .parse()
+                        .map_err(|_| invalid("invalid group usage cost"))?;
+                    *total = total
+                        .checked_add(&amount)
+                        .ok_or_else(|| invalid("group usage cost overflow"))?;
                 }
             }
         }

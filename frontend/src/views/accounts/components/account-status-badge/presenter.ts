@@ -5,7 +5,7 @@ import { computed } from 'vue'
 import { quotaWindowLabel } from '@/components/account-usage-window/presenter'
 import { t } from '@/i18n'
 
-import { errorReasonLabels, statusLabels, statusTones } from '../../constants'
+import { errorReasonLabels, groupedAccountQuotaWindows, statusLabels, statusTones } from '../../constants'
 
 type AccountStatusTone = (typeof statusTones)[AccountStatus]
 
@@ -34,6 +34,7 @@ interface AccountStatusPresentation {
   errorText: string | null
   times: { key: string, label: string, value: string }[]
   protectionRules: AccountProtectionRule[]
+  limitedGroups: { key: string, label: string, untilDisplay: string }[]
   modelRateLimits: { model: string, remaining: string, untilDisplay: string }[]
   triggerLabel: string
 }
@@ -87,7 +88,13 @@ const statusStyles: Record<AccountStatusTone, AccountStatusStyle> = {
   },
 }
 
-const details = computed<Record<AccountStatus | 'refresh_backoff', AccountStatusDetail>>(() => ({
+const details = computed<Record<AccountStatus | 'refresh_backoff' | 'group_limit', AccountStatusDetail>>(() => ({
+  group_limit: {
+    title: t('accounts.status.groupQuotaLimited'),
+    description: t('accounts.status.groupLimitScope'),
+    recoveryHint: t('accounts.status.groupLimitRecovery'),
+    icon: Gauge,
+  },
   quota_paused: {
     description: t('accounts.quotaSettings.reached', {
       windows: t('accounts.quota.general'),
@@ -168,6 +175,15 @@ export function resolveAccountStatusPresentation(
   input: AccountStatusPresentationInput,
 ): AccountStatusPresentation {
   const { status, quota, health } = input
+  // 同组多个窗口共享一条拒绝，状态列覆盖所有组，不依赖用量列当前展示的组
+  const limitedGroups = groupedAccountQuotaWindows((quota?.windows ?? []).filter(window =>
+    window.groupDeniedUntil && Date.parse(window.groupDeniedUntil) > input.now,
+  )).map(({ key, label, windows }) => ({
+    key,
+    label: label ?? quotaWindowLabel(windows[0]!),
+    untilDisplay: windows[0]!.groupDeniedUntilDisplay ?? '—',
+  }))
+  // 状态标签和筛选同源，模型组限制只补充详情
   const paused = input.errorReason === 'health_check' && health?.pauseReason
   const pending = health && status === 'normal' && (health.needsVerification || health.connectionFailures > 0)
   const label = paused
@@ -204,9 +220,12 @@ export function resolveAccountStatusPresentation(
     : []
   const isProtected = status === 'rate_limited' && input.rateLimitReason === 'error_protection'
   const waitsForProbe = isProtected && input.recoveryProbeRequired
-  const detail = status === 'normal' && isBackoff
-    ? details.value.refresh_backoff
-    : details.value[status]
+  const groupLimit = status === 'rate_limited' && !input.rateLimitReason && !quota?.rateLimitedUntil && limitedGroups.length > 0
+  const detail = groupLimit
+    ? details.value.group_limit
+    : status === 'normal' && isBackoff
+      ? details.value.refresh_backoff
+      : details.value[status]
   let { title = label, description, recoveryHint } = detail
   if (paused) {
     title = healthReasons.value[paused].title
@@ -227,7 +246,11 @@ export function resolveAccountStatusPresentation(
       ? t('accounts.status.recoveryProbeHelp')
       : t('accounts.status.recoveryHelp')
   }
-  else if (status === 'rate_limited' && modelRateLimits.length && !quota?.rateLimitedUntil) {
+  else if (status === 'quota_exhausted' && limitedGroups.length) {
+    description = t('accounts.status.allGroupsExhausted')
+    recoveryHint = t('accounts.status.groupLimitRecovery')
+  }
+  else if (!groupLimit && status === 'rate_limited' && modelRateLimits.length && !quota?.rateLimitedUntil) {
     description = t('accounts.status.modelLimitScope')
   }
   else if (status === 'error' && input.errorReason) {
@@ -307,6 +330,7 @@ export function resolveAccountStatusPresentation(
     || status === 'quota_paused'
     || isBackoff
     || modelRateLimits.length > 0
+    || (status === 'quota_exhausted' && limitedGroups.length > 0)
   const retry = nextRefreshDisplay
     ? t('accounts.status.nextAttempt', { nextRefreshDisplay })
     : ''
@@ -316,6 +340,7 @@ export function resolveAccountStatusPresentation(
       : `${label} · ${title}`,
     description: [
       description,
+      ...limitedGroups.map(group => group.label),
       ...modelRateLimits.map(limit => limit.model),
     ].filter(Boolean).join(' · '),
     retry,
@@ -331,6 +356,7 @@ export function resolveAccountStatusPresentation(
     hasDetail,
     errorText: input.errorMessage || null,
     times,
+    limitedGroups,
     modelRateLimits,
     protectionRules: isProtected
       ? input.protectionRules

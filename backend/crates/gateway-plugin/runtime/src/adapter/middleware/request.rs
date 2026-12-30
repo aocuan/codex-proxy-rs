@@ -47,8 +47,9 @@ pub(super) async fn invoke(
     if context.deadline().is_elapsed() || context.cancellation().is_cancelled() {
         return Err(MiddlewareError::Fault);
     }
+    let parts = MiddlewareInvocation::request_parts(&request, entry.omit_body);
     let invocation = MiddlewareInvocation::new(&context, request, next, entry.instance_id.clone());
-    let (protocol, headers, payload) = match invocation.request_parts(entry.omit_body) {
+    let (protocol, headers, payload) = match parts {
         Ok(projection) => projection,
         Err(_) => return recover_rpc(&entry, &invocation, RpcError::Context(None)).await,
     };
@@ -128,6 +129,7 @@ pub(super) async fn invoke(
             .provider()
             .map(|provider| provider.as_str().to_owned()),
         model: context.model().map(str::to_owned),
+        account_relation: super::wire_account_relation(context.account_relation()),
         account_id: context
             .account_id()
             .map(|account| account.as_str().to_owned()),

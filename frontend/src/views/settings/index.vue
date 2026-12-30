@@ -13,11 +13,11 @@ import ProviderRequestProfilesEditor from '@/components/request-profile/index.vu
 
 import { isBuiltinProvider, PROVIDER_IDS } from '@/providers/catalog'
 import AccountAffinityCard from './components/AccountAffinityCard.vue'
+import AccountLimitCard from './components/AccountLimitCard.vue'
 import AccountWarmupCard from './components/AccountWarmupCard.vue'
 import AntigravityQueryCard from './components/AntigravityQueryCard.vue'
 import SettingsBackupSection from './components/backup/index.vue'
 import ClientVersionSettings from './components/client-version/index.vue'
-import ConcurrencyPolicyCard from './components/ConcurrencyPolicyCard.vue'
 import ErrorProtectionCard from './components/error-protection/index.vue'
 import GuardianReviewCard from './components/GuardianReviewCard.vue'
 import ModelAliasesCard from './components/ModelAliasesCard.vue'
@@ -27,6 +27,7 @@ import PrivacyPolicyCard from './components/privacy/index.vue'
 import PromptRewriteRulesCard from './components/prompt-rewrite/index.vue'
 import RequestHistoryCard from './components/RequestHistoryCard.vue'
 import RequestLocationCard from './components/RequestLocationCard.vue'
+import RequestQueueCard from './components/RequestQueueCard.vue'
 import ResetCreditCard from './components/ResetCreditCard.vue'
 import ResponseBodyLimitCard from './components/ResponseBodyLimitCard.vue'
 import RetryPolicyCard from './components/RetryPolicyCard.vue'
@@ -109,6 +110,7 @@ const {
   smartSchedulingDefaults,
   quotaResetWindowWeightsDefaults,
   maxConcurrentPerAccountValue,
+  maxRpmPerAccountValue,
   maxAccountRotationsValue,
   maxSameAccountRetriesValue,
   sessionAffinityTtlHoursValue,
@@ -193,7 +195,7 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
 </script>
 
 <template>
-  <ZConfigProvider :form="{ showDescriptionOverflowTooltip: true }">
+  <ZConfigProvider :form="{ showOverflowTooltip: true }">
     <div class="@container/settings w-full" :class="section === 'pricing' ? 'flex h-page flex-none! flex-col' : undefined">
       <ZPageHeader :title="t('navigation.settings')" :description="t('settings.page.description')" />
 
@@ -228,24 +230,29 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
             data-settings-section="runtime"
             class="grid min-w-0 gap-5"
           >
-            <RotationStrategyCard
-              v-model="form.rotationStrategy"
-              v-model:smart-scheduling="form.smartScheduling"
-              v-model:quota-reset-window-weights="form.quotaResetWindowWeights"
-              :smart-defaults="smartSchedulingDefaults"
-              :quota-reset-defaults="quotaResetWindowWeightsDefaults"
-              :disabled="disabled"
-              :options="rotationOptions"
-            />
-            <div class="grid min-w-0 gap-5 @6xl/settings:grid-cols-2">
-              <ConcurrencyPolicyCard
+            <!-- 中缝对齐下面重试区的第一道列缝，偏移量为 (卡片间距 5 + 内边距 5.5 - 两道列缝 9) / 3 -->
+            <div class="grid min-w-0 gap-x-4.5 gap-y-5 @min-[54rem]/settings:grid-cols-[calc(200%/3+var(--spacing)/2)_minmax(0,1fr)]">
+              <RotationStrategyCard
+                v-model="form.rotationStrategy"
+                v-model:smart-scheduling="form.smartScheduling"
+                v-model:quota-reset-window-weights="form.quotaResetWindowWeights"
+                :smart-defaults="smartSchedulingDefaults"
+                :quota-reset-defaults="quotaResetWindowWeightsDefaults"
+                :disabled="disabled"
+                :options="rotationOptions"
+              />
+              <AccountLimitCard
                 v-model:max-concurrent-per-account="maxConcurrentPerAccountValue"
+                v-model:max-rpm-per-account="maxRpmPerAccountValue"
+              />
+            </div>
+            <div class="grid min-w-0 gap-5 @5xl/settings:grid-cols-2">
+              <RequestQueueCard
                 v-model:max-waiting-per-key="maxWaitingPerKeyValue"
                 v-model:max-waiting-per-account="maxWaitingPerAccountValue"
                 v-model:key-queue-timeout-seconds="keyQueueTimeoutSecondsValue"
                 v-model:account-queue-timeout-seconds="accountQueueTimeoutSecondsValue"
                 v-model:switch-account-on-queue-failure="form.switchAccountOnQueueFailure"
-                class="col-span-full"
               />
               <RetryPolicyCard
                 v-model:max-retry-after-seconds="maxRetryAfterSecondsValue"
@@ -253,8 +260,9 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
                 v-model:overload-retry-delays-seconds="form.overloadRetryDelaysSeconds"
                 v-model:max-account-rotations="maxAccountRotationsValue"
                 v-model:max-same-account-retries="maxSameAccountRetriesValue"
-                class="col-span-full"
               />
+            </div>
+            <div class="grid min-w-0 gap-5 @6xl/settings:grid-cols-2">
               <AccountAffinityCard
                 v-model="form.accountAffinity"
                 v-model:migrate-session-on-account-loss="form.migrateSessionOnAccountLoss"
@@ -318,6 +326,7 @@ watch(() => !loading.value && route.hash === '#reset-credits', async (ready) => 
                   />
                   <OpenAiRequestCard
                     v-model:request-country="form.openaiRequestSettings.requestCountry"
+                    v-model:correlation-scope="form.openaiRequestSettings.correlationScope"
                     v-model:residency="form.openaiRequestSettings.residency"
                     v-model:account-routing-override="form.openaiRequestSettings.accountRoutingOverride"
                     :disabled="disabled"

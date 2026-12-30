@@ -1,5 +1,6 @@
 //! 请求级账号资格投影、反馈统计与选择算法
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +54,35 @@ impl RotationStrategy {
 /// 会话绑定与轮次关联共用的保留时长上限，单位小时
 pub const MAX_SESSION_AFFINITY_TTL_HOURS: u32 = 720;
 
+/// 本次选中账号相对已有状态或会话绑定的关系，不授予状态复用权限
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccountRelation {
+    Same,
+    Different,
+    #[default]
+    Unknown,
+}
+
+impl AccountRelation {
+    #[must_use]
+    pub fn from_binding(bound: Option<&ProviderAccountId>, selected: &ProviderAccountId) -> Self {
+        match bound {
+            Some(account) if account == selected => Self::Same,
+            Some(_) => Self::Different,
+            None => Self::Unknown,
+        }
+    }
+
+    /// 明确的状态归属优先，只有缺失时才参考会话绑定
+    #[must_use]
+    pub const fn or_binding(self, binding: Self) -> Self {
+        match self {
+            Self::Unknown => binding,
+            known => known,
+        }
+    }
+}
+
 /// 通用会话账号亲和；请求身份和账号迁移资格由 Provider 解释
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +118,7 @@ pub struct AccountSelectionPolicy {
     smart_scheduling: SmartSchedulingConfig,
     quota_reset_window_weights: QuotaResetConfig,
     max_concurrent_per_account: AccountConcurrency,
+    max_rpm_per_account: u32,
     queue_policy: ConcurrencyQueuePolicy,
     openai_guardian_reserved_concurrency: u32,
     account_affinity: AccountAffinity,
@@ -108,6 +139,7 @@ impl AccountSelectionPolicy {
             smart_scheduling: SmartSchedulingConfig::default(),
             quota_reset_window_weights: QuotaResetConfig::default(),
             max_concurrent_per_account: max_concurrent_per_account.into(),
+            max_rpm_per_account: 0,
             openai_guardian_reserved_concurrency: 0,
             account_affinity: AccountAffinity::default(),
             migrate_session_on_account_loss: true,
@@ -172,7 +204,10 @@ impl AccountSelectionPolicy {
         select: impl FnOnce(ConcurrencyQueuePolicy) -> F,
         no_account_available: impl FnOnce(&E) -> bool,
     ) -> Result<T, E> {
-        if !self.switch_account_on_queue_failure || remaining.is_some_and(|time| time.is_zero()) {
+        if rejection == QueueRejection::Unavailable
+            || !self.switch_account_on_queue_failure
+            || remaining.is_some_and(|time| time.is_zero())
+        {
             return Err(rejection.into());
         }
         let queue = ConcurrencyQueuePolicy {
@@ -213,6 +248,12 @@ impl AccountSelectionPolicy {
     #[must_use]
     pub const fn session_affinity_ttl(self) -> Duration {
         self.session_affinity_ttl
+    }
+
+    #[must_use]
+    pub const fn with_max_rpm_per_account(mut self, limit: u32) -> Self {
+        self.max_rpm_per_account = limit;
+        self
     }
 
     /// 只传递冻结的运行设置，Guardian 分类与预留策略由 OpenAI Provider 解释
@@ -289,12 +330,6 @@ pub enum AccountAttemptFeedback {
     Succeeded { first_output_ms: Option<u64> },
     Failed { first_output_ms: Option<u64> },
     CapacityRejected { first_output_ms: Option<u64> },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AccountFeedbackKey {
-    provider_kind: ProviderKind,
-    account_id: ProviderAccountId,
 }
 
 #[derive(Debug)]
@@ -378,8 +413,9 @@ impl AccountFeedback {
 /// 所有 Provider 共享、按 Provider 和账号隔离的进程内 Smart 健康反馈
 #[derive(Debug, Default)]
 pub struct AccountFeedbackStats {
-    accounts: RwLock<HashMap<AccountFeedbackKey, AccountFeedback>>,
+    accounts: RwLock<HashMap<ProviderKind, HashMap<ProviderAccountId, AccountFeedback>>>,
     requests: Mutex<super::recent_requests::RecentRequests>,
+    peer_requests: std::sync::OnceLock<Mutex<super::recent_requests::RecentRequests>>,
 }
 
 impl AccountFeedbackStats {
@@ -408,6 +444,24 @@ impl AccountFeedbackStats {
             .requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = restored;
+        Ok(())
+    }
+
+    /// 同步同部署其他进程的窗口，避免把读回的计数作为本机新增负载再次发布
+    pub(crate) fn replace_peer_requests(
+        &self,
+        snapshot: super::RecentRequestSnapshot,
+    ) -> Result<(), super::InvalidRecentRequestSnapshot> {
+        let peers = super::recent_requests::RecentRequests::restore(
+            snapshot,
+            Instant::now(),
+            SystemTime::now(),
+        )?;
+        *self
+            .peer_requests
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = peers;
         Ok(())
     }
 
@@ -448,10 +502,18 @@ impl AccountFeedbackStats {
         now: Instant,
     ) -> u64 {
         model.map_or(0, |model| {
-            self.requests
+            let local = self
+                .requests
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .count(provider, account, model, now)
+                .count(provider, account, model, now);
+            let peers = self.peer_requests.get().map_or(0, |requests| {
+                requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .count(provider, account, model, now)
+            });
+            local.saturating_add(peers)
         })
     }
 
@@ -474,14 +536,11 @@ impl AccountFeedbackStats {
         account_id: &ProviderAccountId,
         now: Instant,
     ) -> (Option<u16>, Option<u64>) {
-        let key = AccountFeedbackKey {
-            provider_kind: provider_kind.clone(),
-            account_id: account_id.clone(),
-        };
         self.accounts
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
+            .get(provider_kind)
+            .and_then(|accounts| accounts.get(account_id))
             .map(|account| account.scheduling_signals_at(now))
             .unwrap_or_default()
     }
@@ -505,15 +564,12 @@ impl AccountFeedbackStats {
         feedback: AccountAttemptFeedback,
         observed_at: Instant,
     ) {
-        let key = AccountFeedbackKey {
-            provider_kind: provider_kind.clone(),
-            account_id: account_id.clone(),
-        };
         if let Some(account) = self
             .accounts
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
+            .get(provider_kind)
+            .and_then(|accounts| accounts.get(account_id))
         {
             account.report_at(feedback, observed_at);
             return;
@@ -521,7 +577,9 @@ impl AccountFeedbackStats {
         self.accounts
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
+            .entry(provider_kind.clone())
+            .or_default()
+            .entry(account_id.clone())
             .or_default()
             .report_at(feedback, observed_at);
     }
@@ -755,6 +813,9 @@ impl AccountSelectionContext {
         let directory = self.account_scope.as_ref()?.directory();
         let id = candidate.account.id();
         let schedules = &directory.schedules;
+        if !schedules.is_active() {
+            return None;
+        }
         schedules
             .duty(
                 id,
@@ -784,12 +845,28 @@ impl AccountSelectionContext {
         let Some(id) = &self.bound_session_account else {
             return;
         };
+        if self
+            .account_scope
+            .as_ref()
+            .is_none_or(|scope| !scope.directory().schedules.is_active())
+        {
+            return;
+        }
         if let Some(candidate) = candidates.iter().find(|c| c.account.id() == id)
             && self.off_shift_policy(candidate) == Some(super::duty::OffShiftSession::Keep)
         {
             self.preferred_account = Some(id.clone());
             self.preferred_account_overrides_weight = true;
         }
+    }
+
+    /// 普通池和审批池共用账号 RPM，显式设置 0 时不继承全局限制
+    #[must_use]
+    pub fn rpm_limit(&self, candidate: &AccountCandidate) -> u32 {
+        candidate
+            .account
+            .rpm_limit()
+            .unwrap_or(self.policy.max_rpm_per_account)
     }
 
     /// 本请求在该账号上可使用的并发上限；资格判断、租约与策略投影必须共用这一口径
@@ -970,32 +1047,31 @@ impl AccountSelector {
         candidates: &'a [AccountCandidate],
         context: &AccountSelectionContext,
     ) -> Option<AccountSelection<'a>> {
-        let mut eligible = candidates
-            .iter()
-            .filter(|candidate| self.scheduling_blocker(candidate, context).is_none())
-            .collect::<Vec<_>>();
-        if eligible.is_empty() {
-            return None;
-        }
-        let highest_weight = eligible
-            .iter()
-            .map(|candidate| candidate.account.weight())
-            .max()?;
         let (mut preferred, preferred_candidate) = self.preferred_decision(candidates, context);
         if let Some(candidate) = preferred_candidate {
-            if !context.preferred_account_overrides_weight
-                && candidate.account.weight() < highest_weight
+            // 强绑定命中即可选定，软亲和只需排除仍可调度的更高权重账号
+            if context.preferred_account_overrides_weight
+                || !candidates.iter().any(|other| {
+                    other.account.weight() > candidate.account.weight()
+                        && self.scheduling_blocker(other, context).is_none()
+                })
             {
-                preferred =
-                    PreferredAccountSelection::Blocked(AccountSchedulingBlocker::LowerWeight);
-            } else {
                 return Some(AccountSelection {
                     candidate,
                     preferred: PreferredAccountSelection::Hit,
                     policy_choice: false,
                 });
             }
+            preferred = PreferredAccountSelection::Blocked(AccountSchedulingBlocker::LowerWeight);
         }
+        let mut eligible = candidates
+            .iter()
+            .filter(|candidate| self.scheduling_blocker(candidate, context).is_none())
+            .collect::<Vec<_>>();
+        let highest_weight = eligible
+            .iter()
+            .map(|candidate| candidate.account.weight())
+            .max()?;
         eligible.retain(|candidate| candidate.account.weight() == highest_weight);
 
         let candidate = match context.policy.strategy() {
@@ -1077,6 +1153,29 @@ impl AccountSelector {
             .collect()
     }
 
+    /// 已有队位仍然合格时只复用该账号，不为一次重查重新排序整个候选池
+    #[must_use]
+    pub fn wait_targets<'a>(
+        &self,
+        candidates: &'a [AccountCandidate],
+        context: &AccountSelectionContext,
+        waiting: &CapacityWait<'_, ProviderAccountId>,
+        required: Option<&ProviderAccountId>,
+    ) -> Cow<'a, [ProviderAccountId]> {
+        if let Some(target) = required.or_else(|| waiting.queued_key()) {
+            if let Some(candidate) = candidates.iter().find(|c| c.account.id() == target)
+                && self.can_wait_for(candidate, context)
+            {
+                return Cow::Borrowed(std::slice::from_ref(candidate.account.id()));
+            }
+            // 固定归属失效时不能将等待范围放宽到其他账号
+            if required.is_some() {
+                return Cow::Borrowed(&[]);
+            }
+        }
+        Cow::Owned(self.wait_candidates(candidates, context))
+    }
+
     /// Provider 先投影续写范围与资格，再将等待候选交给共用评分规则选择队列
     pub async fn wait_for_capacity(
         &self,
@@ -1087,7 +1186,10 @@ impl AccountSelector {
     ) -> Result<(), QueueRejection> {
         let config = context.policy.smart_scheduling();
         let queue_weight = config.weights()[5];
-        if context.policy.strategy() != RotationStrategy::Smart || queue_weight == 0.0 {
+        if keys.len() <= 1
+            || context.policy.strategy() != RotationStrategy::Smart
+            || queue_weight == 0.0
+        {
             return waiting.wait(keys).await;
         }
         // 账号信号在队列锁外评分，锁内只读取实时队长并查表，避免扫描候选阻塞其他等待者
@@ -1218,12 +1320,7 @@ fn select_quota_candidate<'a>(
             score(right).total_cmp(&score(left))
         } else {
             let earliest = |candidate: &AccountCandidate| {
-                let reset_at = candidate
-                    .signals
-                    .quota_reset_at
-                    .into_iter()
-                    .chain(candidate.planned_weekly_window(now).map(|w| w.reset_at))
-                    .min();
+                let reset_at = candidate.next_reset(config, now).map(|(at, _)| at);
                 (reset_at.is_none(), reset_at)
             };
             earliest(left).cmp(&earliest(right))

@@ -17,6 +17,11 @@ use super::{
 
 /// 快照存储只供启动与后台任务使用，数据面不依赖此端口
 pub trait RecentRequestStore: Send + Sync {
+    /// 集群写入本机确认的累计数，读回其他实例的合计
+    fn shared(&self) -> bool {
+        false
+    }
+
     fn load(&self) -> BoxFuture<'_, Result<Option<RecentRequestSnapshot>, StoreError>>;
     fn save<'a>(
         &'a self,
@@ -69,6 +74,23 @@ pub struct QuotaWarmupStateUpdate<'a> {
     pub data: serde_json::Map<String, serde_json::Value>,
 }
 
+/// 按输入顺序成功读出的凭据，以及紧接其后的首个单项错误
+#[derive(Debug)]
+pub struct CredentialBatch {
+    pub loaded: Vec<LoadedCredential>,
+    pub first_error: Option<StoreError>,
+}
+
+impl CredentialBatch {
+    /// 要求整批成功的调用方在解码前检查读取结果
+    pub fn into_complete(self) -> Result<Vec<LoadedCredential>, StoreError> {
+        match self.first_error {
+            Some(error) => Err(error),
+            None => Ok(self.loaded),
+        }
+    }
+}
+
 /// `provider_accounts` 的数据库中立端口
 #[async_trait]
 pub trait ProviderAccountStore: Send + Sync {
@@ -105,6 +127,23 @@ pub trait ProviderAccountStore: Send + Sync {
         &self,
         account: &ProviderAccountId,
     ) -> Result<Option<ProviderAccount>, StoreError>;
+
+    /// 按 ID 集合读取当前账号摘要，包含停用账号，跳过已删除账号，不保证返回顺序
+    async fn get_accounts(
+        &self,
+        accounts: &[ProviderAccountId],
+    ) -> Result<Vec<ProviderAccount>, StoreError> {
+        let mut selected = Vec::with_capacity(accounts.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for id in accounts {
+            if seen.insert(id)
+                && let Some(account) = self.get_account(id).await?
+            {
+                selected.push(account);
+            }
+        }
+        Ok(selected)
+    }
 
     async fn list_accounts(&self) -> Result<Vec<ProviderAccount>, StoreError>;
 
@@ -144,6 +183,33 @@ pub trait ProviderAccountStore: Send + Sync {
         expected_revision: CredentialRevision,
     ) -> Result<LoadedCredential, StoreError>;
 
+    /// 按输入顺序读取同一 Provider 已选定的凭据，重复项也独立校验版本
+    /// 遇到缺行、归属不符或版本冲突等单项错误即停止，保留此前的快照供调用方按序复核
+    /// 无法定位到具体输入的整批故障直接返回 Err
+    async fn load_credentials(
+        &self,
+        provider: &ProviderKind,
+        accounts: &[(&ProviderAccountId, CredentialRevision)],
+    ) -> Result<CredentialBatch, StoreError> {
+        let mut batch = CredentialBatch {
+            loaded: Vec::with_capacity(accounts.len()),
+            first_error: None,
+        };
+        for &(id, revision) in accounts {
+            let error = match self.load_credential(id, revision).await {
+                Ok(row) if row.account.provider() == provider && row.account.id() == id => {
+                    batch.loaded.push(row);
+                    continue;
+                }
+                Ok(_) => StoreError::new(crate::error::StoreErrorKind::InvalidData),
+                Err(error) => error,
+            };
+            batch.first_error = Some(error);
+            break;
+        }
+        Ok(batch)
+    }
+
     /// 读取账号当前 credential 及其 revision，不做任何版本比对
     ///
     /// 管理写入必须在临近 CAS 时用它取 fence，而不是携带调用方持有的旧 revision：
@@ -178,6 +244,28 @@ pub trait ProviderAccountStore: Send + Sync {
         _accounts: &[ProviderAccountId],
     ) -> Result<BTreeMap<ProviderAccountId, SystemTime>, StoreError> {
         Ok(BTreeMap::new())
+    }
+
+    /// 后台投影按认证方式筛选已启用账号，只在快照变化时读正文
+    async fn list_quota_versions(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<Vec<(QuotaObservationVersion, String)>, StoreError> {
+        let accounts = self.list_for_provider(provider, false).await?;
+        let kinds = accounts
+            .iter()
+            .map(|a| (a.id(), a.authentication_kind()))
+            .collect::<BTreeMap<_, _>>();
+        let ids = kinds.keys().copied().cloned().collect::<Vec<_>>();
+        Ok(self
+            .get_quota_versions(&ids)
+            .await?
+            .into_iter()
+            .filter_map(|version| {
+                let kind = kinds.get(&version.account_id)?;
+                Some((version, (*kind).to_owned()))
+            })
+            .collect())
     }
 
     /// 仅查询快照版本，列表缓存校验不物化额度正文

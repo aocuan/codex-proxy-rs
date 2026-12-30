@@ -6,6 +6,7 @@ mod usage_data;
 
 use gateway_plugin_sdk::{
     Capability, ContributionDeclaration, Contributions, Stage,
+    call::middleware::AccountRelation,
     client::{MiddlewarePlugin, PluginSession, RequestCall, SessionConfig},
 };
 
@@ -29,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use gateway_plugin_sdk::client::{MiddlewareCall, MiddlewareResult};
         let contributes = serde_json::from_value(serde_json::json!({
             "middleware": {
-                "id":"test.example.middleware", "version":6,
+                "id":"test.example.middleware", "version":7,
                 "stages":["request","attempt","websocket"],
                 "inputFormats":["openai","websocket"], "outputFormats":["openai","websocket"],
                 "omitBodyAt":["attempt"], "websocketErrorCodes":["concurrency_queue_timeout"]
@@ -44,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         assert_eq!(request.head.request_id, "req_attempt_http");
                         assert_eq!(request.head.account_id.as_deref(), Some("acct_openai"));
                         assert_eq!(request.head.attempt_index, Some(1));
+                        assert_eq!(request.head.account_relation, AccountRelation::Different);
                         if request
                             .head
                             .headers
@@ -54,6 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else {
                         assert!(!request.head.body_omitted);
+                        assert_eq!(request.head.account_relation, AccountRelation::Unknown);
                         assert_eq!(request.body.len(), 5 * 1024 * 1024);
                     }
                     let mut response = call.next.run(call.request).await?;
@@ -75,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 http_paths: Default::default(),
                 websocket_error_codes: Default::default(),
                 id: "test.example.middleware".into(),
-                version: 6,
+                version: 7,
                 stages: vec![
                     Stage::Http,
                     Stage::WebSocket,
@@ -111,7 +114,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     assert_eq!(request.peer_addr.as_deref(), Some("192.0.2.1:42000"));
                     assert_eq!(request.client_ip.as_deref(), Some("203.0.113.7"));
                     assert_eq!(request.headers.len(), 2);
+                    assert_eq!(request.headers[0].value, b"one");
                     assert_eq!(request.headers[1].value, b"two");
+                    if let gateway_plugin_sdk::client::MiddlewareCall::WebSocket(ws) = &call {
+                        assert_eq!(ws.headers.len(), 2);
+                        assert!(ws.headers.iter().all(|header| header.name == "x-repeat"));
+                        assert_eq!(ws.headers[0].value, b"current");
+                        assert_eq!(ws.headers[1].value, [255, 128]);
+                    }
                     let record = |phase| {
                         let mut file = std::fs::OpenOptions::new()
                             .create(true)
@@ -144,7 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             id: "test.example.middleware".into(),
             version: configuration["middleware_version"]
                 .as_u64()
-                .unwrap_or(6)
+                .unwrap_or(7)
                 .try_into()?,
             stages: vec![if configuration["service"] == true {
                 Stage::Service
@@ -328,7 +338,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let mut message = call.message;
                     if mode == "map" {
-                        let bytes = message.payload.collect().await?.to_ascii_uppercase();
+                        let bytes = message.payload.read().await?.unwrap().to_ascii_uppercase();
+                        assert!(message.payload.read().await?.is_none());
                         message = WebSocketMessage::new(message.kind, bytes);
                     }
                     let result = call.next.run(message).await?;
@@ -613,7 +624,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gateway_plugin_sdk::ErrorCode::Rejected,
                     "plugin rejection details",
                 );
-                fault.details = Some(serde_json::json!({"reason":"fixture","disabled":false}));
+                fault.details = Some(
+                    serde_json::json!({"reason":"fixture","disabled":false,"data":"x".repeat(512 * 1024)}),
+                );
+                fault.http_status = Some(403);
                 return Err(fault);
             }
             if mode == "downstream_error" {
@@ -632,14 +646,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &configuration["expected_details"]
                     );
                     assert_eq!(fault.code, gateway_plugin_sdk::ErrorCode::Rejected);
+                    assert_eq!(fault.http_status, Some(403));
                 } else {
+                    let response = fault.response.as_ref().unwrap();
+                    assert_eq!(response.status, 429);
                     assert_eq!(
-                        fault.details.as_ref().unwrap()["provider"]["response"]["body"],
-                        configuration["expected_body"]
+                        response.content_type.as_deref(),
+                        Some(b"application/octet-stream".as_slice())
+                    );
+                    assert_eq!(response.headers.len(), 2);
+                    assert_eq!(response.headers[0].name, "x-repeat");
+                    assert_eq!(response.headers[0].value, [0xff, 0x80]);
+                    assert_eq!(response.headers[1].name, "x-repeat");
+                    assert_eq!(response.headers[1].value, b"second");
+                    assert_eq!(
+                        response.body,
+                        b"\0opaque upstream error\xff".repeat(16 * 1024)
+                    );
+                    assert!(
+                        fault.details.as_ref().unwrap()["provider"]
+                            .get("response")
+                            .is_none()
                     );
                     assert_eq!(fault.http_status, Some(429));
                     assert_eq!(fault.send_state, gateway_plugin_sdk::SendState::Sent);
                 }
+                std::fs::write(configuration["checked"].as_str().unwrap(), b"verified").unwrap();
                 return Err(error);
             }
             let mut response = call.next.run(call.request).await?;

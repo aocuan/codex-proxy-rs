@@ -2,6 +2,83 @@
 
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn first_catalog_sync_honors_successful_startup_restore_and_cancellation() {
+    use gateway_core::task::WorkerCycleContext;
+
+    let bundle = provider_openai::initialize(
+        valid_config().config,
+        provider_ports(),
+        Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+    )
+    .await
+    .unwrap();
+    let registration = bundle
+        .workers
+        .into_iter()
+        .find_map(|item| match item {
+            WorkerContribution::Registration(worker)
+                if worker.id.kind() == WorkerKind::SharedCacheSync =>
+            {
+                Some(worker)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let WorkerRunnable::Scheduled { schedule, task, .. } = registration.runnable else {
+        panic!("expected a shared catalog task")
+    };
+    let cancellation = CancellationToken::new();
+    let run = || {
+        task.run_cycle(WorkerCycleContext::new(
+            registration.id.clone(),
+            None,
+            cancellation.clone(),
+        ))
+    };
+    let interval = schedule.interval();
+    tokio::time::advance(interval / 2).await;
+    let mut first = run();
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::time::timeout(interval / 2 + Duration::from_millis(1), first)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut waiting = run();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    cancellation.cancel();
+    assert!(futures::poll!(&mut waiting).is_ready());
+}
+
+#[tokio::test]
+async fn shared_identity_is_required_and_never_generated_per_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("identity_hmac_secret");
+    let config = valid_config().config.with_shared_identity(file.clone());
+    let initialize = || {
+        provider_openai::initialize(
+            config.clone(),
+            provider_ports(),
+            Arc::new(gateway_core::account::UpstreamInfoReader::default()),
+        )
+    };
+    assert!(matches!(
+        initialize().await,
+        Err(provider_openai::OpenAiInitializeError::SessionIdentity)
+    ));
+    assert!(!file.exists());
+    std::fs::write(&file, "malformed").unwrap();
+    assert!(matches!(
+        initialize().await,
+        Err(provider_openai::OpenAiInitializeError::SessionIdentity)
+    ));
+    let secret = "42".repeat(32);
+    std::fs::write(&file, &secret).unwrap();
+    initialize().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), secret);
+}
+
 #[tokio::test]
 async fn registered_privacy_compiler_and_preview_apply_the_same_policy() {
     use crate::transport::privacy::{policy, rule};
@@ -268,7 +345,16 @@ async fn openai_bundle_exposes_one_core_provider_and_drains_worker_contributions
     assert_eq!(bundle.core.clone().name(), "openai");
     assert_eq!(bundle.admin.provider_kind().as_str(), "openai");
     let contributions = std::mem::take(&mut bundle.workers);
-    assert_eq!(contributions.len(), 8);
+    assert_eq!(contributions.len(), 9);
+    for (owner, kind) in [
+        ("openai", WorkerKind::SharedCacheSync),
+        ("openai-model-etag", WorkerKind::ProviderRuntime),
+    ] {
+        assert!(contributions.iter().any(|item| matches!(item,
+            WorkerContribution::Registration(registration)
+                if registration.id.owner() == owner && registration.id.kind() == kind
+                    && !matches!(&registration.runnable, WorkerRunnable::Scheduled { lease: Some(_), .. }))));
+    }
     assert!(
         contributions
             .iter()
@@ -290,8 +376,13 @@ async fn openai_bundle_exposes_one_core_provider_and_drains_worker_contributions
             WorkerContribution::Registration(_) | WorkerContribution::Disabled { .. } => None,
         })
         .expect("Desktop release worker");
-    assert_eq!(release_worker.id.kind(), WorkerKind::QuotaCatalogHealth);
-    let WorkerRunnable::Scheduled { schedule, .. } = &release_worker.runnable else {
+    assert_eq!(release_worker.id.kind(), WorkerKind::ProviderRuntime);
+    let WorkerRunnable::Scheduled {
+        schedule,
+        lease: None,
+        ..
+    } = &release_worker.runnable
+    else {
         panic!("Desktop release worker must be scheduled");
     };
     assert_eq!(schedule.interval(), APPCAST_POLL_INTERVAL);
@@ -305,15 +396,29 @@ async fn openai_bundle_exposes_one_core_provider_and_drains_worker_contributions
             config.config.quota_refresh_policy().interval(),
         ),
     ] {
+        let local = matches!(
+            owner,
+            "openai-cli-release" | "openai-platform-desktop-release"
+        );
+        let expected_kind = if local {
+            WorkerKind::ProviderRuntime
+        } else {
+            WorkerKind::QuotaCatalogHealth
+        };
         let schedule = contributions
             .iter()
             .find_map(|contribution| match contribution {
                 WorkerContribution::Registration(registration)
-                    if registration.id.kind() == WorkerKind::QuotaCatalogHealth
+                    if registration.id.kind() == expected_kind
                         && registration.id.owner() == owner =>
                 {
                     match &registration.runnable {
-                        WorkerRunnable::Scheduled { schedule, .. } => Some(schedule),
+                        WorkerRunnable::Scheduled {
+                            schedule, lease, ..
+                        } => {
+                            assert_eq!(lease.is_none(), local);
+                            Some(schedule)
+                        }
                         WorkerRunnable::Daemon { .. } => None,
                     }
                 }
@@ -469,6 +574,201 @@ async fn quota_forecast_observation_reuses_protocol_parser_and_keeps_window_iden
             .quota_forecast_observation(&malformed, &window)
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn local_conversation_skips_only_complete_leading_reminders_and_preserves_empty_fallback() {
+    let account_id = "acct_initialized_anchor";
+    let store = Arc::new(MemoryAccountStore::default());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("at-initialized-anchor"),
+            verified_account: profile("chatgpt-initialized-anchor"),
+            next_refresh_at: Some(Utc::now() + chrono::Duration::minutes(30)),
+            enabled: true,
+        })
+        .await;
+    let server = MockServer::builder().start().await;
+    let inputs = [
+        json!("正文"),
+        json!(
+            "  <sYstem-reminder>前缀</SYSTEM-reminder>\n<system-reminder>b</system-reminder> 正文"
+        ),
+        json!([{"role":"user","content":[
+            {"type":"input_text","text":"<system-rem"},
+            {"type":"input_text","text":"inder>提醒</system-reminder>正文"}
+        ]}]),
+        json!("<system-reminder>正文"),
+        json!("正文<system-reminder>结尾</system-reminder>"),
+        json!("<system-reminder>a</system-reminder>"),
+        json!("<system-reminder>b</system-reminder>"),
+        // 嵌套提醒只跳过到首个闭标签，剩余文本仍参与会话匹配
+        json!("<system-reminder>外<system-reminder>内</system-reminder>尾</system-reminder>正文"),
+        json!("尾</system-reminder>正文"),
+        // 首条用户消息为空时，后续消息不能代替它建立本地会话
+        json!([
+            {"role":"user","content":""},
+            {"role":"user","content":"正文"}
+        ]),
+    ];
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(COMPLETED_SESSION_SSE),
+        )
+        .expect(inputs.len() as u64)
+        .mount(&server)
+        .await;
+    let provider = initialized_test_provider(store, server.uri()).await;
+    let mut ids = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            Map::from_iter([
+                ("model".to_owned(), json!("gpt-5.4")),
+                ("input".to_owned(), input.clone()),
+            ]),
+        )
+        .unwrap()
+        .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))]));
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+        let mut stream = Arc::clone(&provider)
+            .execute(
+                initialized_provider_request(operation, account_id),
+                initialized_attempt_context(&format!("req_initialized_anchor_{index}"), account_id),
+            )
+            .await
+            .unwrap();
+        let mut id = None;
+        while let Some(event) = stream.next().await {
+            if let Some(update) = event.unwrap().session_update() {
+                id = update.payload().get("conversation_id").cloned();
+            }
+        }
+        ids.push(id.expect("conversation_id in session update"));
+    }
+    let (empty, ids) = ids.split_last().unwrap();
+    assert_eq!(empty, &Value::Null);
+    assert!(ids.iter().all(Value::is_string));
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[0], ids[2]);
+    assert_eq!(ids[7], ids[8]);
+    assert_eq!(
+        ids[2..]
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        6
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), inputs.len());
+    for (request, input) in requests.iter().zip(inputs) {
+        let bytes = zstd::decode_all(request.body.as_slice()).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let expected = match input {
+            Value::String(text) => json!([{
+                "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+            }]),
+            items => items,
+        };
+        assert_eq!(body["input"], expected);
+    }
+}
+
+#[tokio::test]
+async fn repeated_session_hints_select_by_first_nonempty_value_and_preserve_wire_order() {
+    use base64::engine::general_purpose::STANDARD;
+
+    let account_id = "acct_initialized_session_hints";
+    let store = Arc::new(MemoryAccountStore::default());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret("at-initialized-session-hints"),
+            verified_account: profile("chatgpt-initialized-session-hints"),
+            next_refresh_at: Some(Utc::now() + chrono::Duration::minutes(30)),
+            enabled: true,
+        })
+        .await;
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(COMPLETED_SESSION_SSE),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let bundle = initialized_bundle_with_affinity(store, server.uri(), affinity.clone()).await;
+    let mut keys = Vec::new();
+    for (request_id, headers) in [
+        (
+            "req_repeated_session_hints",
+            json!([
+                ["X-Conversation-ID", STANDARD.encode("fallback")],
+                ["X-Session-ID", STANDARD.encode("")],
+                ["X-Session-ID", STANDARD.encode("first")],
+                ["X-Session-ID", STANDARD.encode("last")]
+            ]),
+        ),
+        (
+            "req_single_session_hint",
+            json!([["X-Session-ID", STANDARD.encode("first")]]),
+        ),
+    ] {
+        // 使用不同的首条消息，避免正文回退也能命中同一个选号键
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            Map::from_iter([
+                ("model".to_owned(), json!("gpt-5.4")),
+                ("input".to_owned(), json!(request_id)),
+            ]),
+        )
+        .unwrap()
+        .with_context(Map::from_iter([
+            ("use_websocket".to_owned(), json!(false)),
+            ("opaque_request_headers".to_owned(), headers),
+        ]));
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+        let before = affinity.lookup_keys().len();
+        let mut stream = bundle
+            .core
+            .clone()
+            .execute(
+                initialized_provider_request(operation, account_id),
+                initialized_attempt_context(request_id, account_id),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        keys.push(affinity.lookup_keys()[before].clone());
+    }
+    assert_eq!(keys[0], keys[1]);
+
+    let requests = server.received_requests().await.unwrap();
+    let headers = &requests[0].headers;
+    assert_eq!(
+        headers
+            .get_all("x-session-id")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["", "first", "last"]
+    );
+    assert_eq!(headers["x-conversation-id"], "fallback");
+    assert!(!headers.contains_key("session-id"));
 }
 
 #[tokio::test]
@@ -1536,6 +1836,53 @@ async fn openai_admin_quota_refresh_updates_the_account_plan() {
             store.account("acct_upgraded_plan").unwrap().plan_type(),
             Some("pro")
         );
+    }
+}
+
+#[tokio::test]
+async fn weekly_recovery_waits_for_confirmation_on_refresh_and_cached_reads() {
+    let server = MockServer::start().await;
+    let (bundle, account_id, _config) = reset_credit_admin(&server).await;
+    let now = Utc::now().timestamp();
+    // 周窗口未滚动时，连续两次未触顶才能放行，后续单独耗尽短窗口不影响周额度
+    for (short, weekly, exhausted, pending) in [
+        (0, 100, true, true),
+        (0, 18, true, true),
+        (0, 18, false, false),
+        (100, 18, true, false),
+    ] {
+        let denied = short == 100 || weekly == 100;
+        let _mock = Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "rate_limit": {
+                    "allowed": !denied, "limit_reached": denied,
+                    "primary_window": {
+                        "used_percent": short, "reset_at": now + 18_000,
+                        "limit_window_seconds": 18_000
+                    },
+                    "secondary_window": {
+                        "used_percent": weekly, "reset_at": now + 604_800,
+                        "limit_window_seconds": 604_800
+                    }
+                }
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        for refresh in [true, false] {
+            let quota = bundle
+                .admin
+                .quota(ProviderQuotaRequest {
+                    account_id: account_id.clone(),
+                    refresh,
+                    rolling_usage: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(quota.limit_reached, exhausted);
+            assert_eq!(quota.weekly_recovery_pending, pending);
+        }
     }
 }
 

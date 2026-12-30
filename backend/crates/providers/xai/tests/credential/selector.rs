@@ -1,6 +1,7 @@
 //! 验证 xAI 选号边界、账号容量与失败冷却反馈
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -37,6 +38,7 @@ use crate::support::{
 
 struct SchedulingCoordinator {
     signals: Mutex<BTreeMap<ProviderAccountId, AccountRuntimeSignals>>,
+    scheduling_reads: AtomicU64,
     denied: Mutex<BTreeSet<ProviderAccountId>>,
     requests: Mutex<Vec<ProviderSchedulingLeaseRequest>>,
 }
@@ -64,7 +66,7 @@ impl ProviderLeasePort for SchedulingCoordinator {
         Box::pin(async move {
             Ok(ProviderSchedulingState::new(
                 self.signals.lock().expect("signals").clone(),
-                0,
+                self.scheduling_reads.fetch_add(1, Ordering::SeqCst),
             ))
         })
     }
@@ -153,6 +155,7 @@ impl SelectorFixture {
         }
         let coordinator = Arc::new(SchedulingCoordinator {
             signals: Mutex::new(signals),
+            scheduling_reads: AtomicU64::default(),
             denied: Mutex::new(BTreeSet::new()),
             requests: Mutex::new(Vec::new()),
         });
@@ -286,6 +289,20 @@ impl SelectorFixture {
             .await
             .expect("persist quota");
         assert_eq!(outcome, QuotaWriteOutcome::Updated);
+    }
+}
+
+#[tokio::test]
+async fn empty_frozen_scope_does_not_read_the_full_provider_pool() {
+    let fixture = SelectorFixture::new(&["outside"]).await;
+    fixture.coordinator.signals.lock().unwrap().clear();
+    fixture.store.fail_provider_listing();
+    for required in [None, Some(account_id("outside"))] {
+        let request = fixture.request_with_required(BTreeSet::new(), required);
+        assert!(matches!(
+            fixture.selector.select(request).await,
+            Err(GrokSessionSelectorError::NoEligibleSession)
+        ));
     }
 }
 
@@ -583,6 +600,37 @@ async fn model_quota_feedback_writes_model_scoped_cooldown_without_blocking_othe
         .await
         .expect("model-scoped cooldown must not block other models");
     assert_eq!(other_model.account_id(), &selected);
+
+    // 同批内另一个账号的整号冷却更长，未固定账号时仍按先恢复的模型返回
+    let available = fixture
+        .selector
+        .select(fixture.request(BTreeSet::new()))
+        .await
+        .expect("the other account can still serve grok-4.5");
+    assert_ne!(available.account_id(), &selected);
+    fixture
+        .selector
+        .record_failure(
+            &available,
+            GrokCredentialFailure::RateLimited {
+                retry_after: Some(Duration::from_secs(1800)),
+            },
+        )
+        .await;
+    assert!(matches!(
+        fixture
+            .selector
+            .select(fixture.request(BTreeSet::new()))
+            .await,
+        Err(GrokSessionSelectorError::ModelCoolingDown { .. })
+    ));
+    assert!(matches!(
+        fixture
+            .selector
+            .select(fixture.request_for_model("grok-4.5", Some(available.account_id().clone())))
+            .await,
+        Err(GrokSessionSelectorError::AccountCoolingDown { .. })
+    ));
 }
 
 #[tokio::test]
@@ -1238,7 +1286,7 @@ async fn smart_queue_weight_changes_the_selected_wait_queue_and_respects_require
             None => assert_eq!(queue_weight, 0.0),
             other => panic!("unexpected queue probe: {other:?}"),
         }
-        drop((next, probe));
+        drop(probe);
         // 其他账号先空闲不能解除 required account 限制
         fixture
             .coordinator
@@ -1248,7 +1296,8 @@ async fn smart_queue_weight_changes_the_selected_wait_queue_and_respects_require
             .get_mut(&account_id("unhealthy"))
             .unwrap()
             .in_flight = 0;
-        tokio::time::sleep(Duration::from_millis(110)).await;
+        // 普通请求即使排在固定账号请求之后，也能在晋升前取得其他账号的空位
+        assert_eq!(next.await.unwrap().account_id(), &account_id("unhealthy"));
         assert!(head.as_mut().now_or_never().is_none());
         fixture
             .coordinator
@@ -1536,6 +1585,51 @@ fn affinity_request_with_migration(
         request.client_api_key_id().clone(),
     )
     .with_affinity(encoded.affinity().cloned())
+}
+
+#[tokio::test]
+async fn round_robin_only_advances_for_a_new_assignment() {
+    use gateway_core::account::AccountAffinity;
+
+    let fixture = SelectorFixture::new(&["a", "b"]).await;
+    let select = |session| {
+        let request =
+            fixture.request_with_policy(BTreeSet::new(), None, RotationStrategy::RoundRobin);
+        let identity = affinity_request_with_migration(
+            &fixture,
+            AccountAffinity::Strict,
+            false,
+            true,
+            Some(session),
+        );
+        fixture
+            .selector
+            .select(request.with_affinity(identity.affinity().cloned()))
+    };
+    let first = select("session-1").await.unwrap();
+    let repeat = select("session-1").await.unwrap();
+    assert_eq!(repeat.account_id(), first.account_id());
+    let next = select("session-2").await.unwrap();
+    assert_ne!(next.account_id(), first.account_id());
+    let select_unbound = |required| {
+        fixture.selector.select(fixture.request_with_policy(
+            BTreeSet::new(),
+            required,
+            RotationStrategy::RoundRobin,
+        ))
+    };
+    let pinned = select_unbound(Some(next.account_id().clone()))
+        .await
+        .unwrap();
+    assert_eq!(pinned.account_id(), next.account_id());
+    fixture
+        .affinity
+        .reject_next_claim
+        .store(true, Ordering::SeqCst);
+    let unbound = select_unbound(None).await.unwrap();
+    assert_eq!(unbound.account_id(), first.account_id());
+    let other = select_unbound(None).await.unwrap();
+    assert_eq!(other.account_id(), next.account_id());
 }
 
 #[tokio::test]

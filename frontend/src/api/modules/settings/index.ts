@@ -46,6 +46,8 @@ export interface SmartSchedulingConfig {
   resetWindowWeights: ResetWindowWeights
 }
 
+export type OpenAiCorrelationScope = 'client_account' | 'client_key'
+
 export type OpenAiRequestCountry
   = | { mode: 'default' | 'passthrough' | 'follow_location' }
     | { mode: 'custom', country: string }
@@ -93,6 +95,7 @@ export interface RuntimeSettings {
   codexPrivacyPolicy: CodexPrivacyPolicy
   openaiRequestSettings: {
     requestCountry: OpenAiRequestCountry
+    correlationScope: OpenAiCorrelationScope
     oauthGuardianReviewModel: boolean
     residency: string | null
     accountRoutingOverride: string | null
@@ -103,6 +106,7 @@ export interface RuntimeSettings {
   refreshMarginSeconds: number
   refreshConcurrency: number
   maxConcurrentPerAccount: number
+  maxRpmPerAccount: number
   openaiGuardianReservedConcurrency: number
   accountAffinity: AccountAffinity
   migrateSessionOnAccountLoss: boolean

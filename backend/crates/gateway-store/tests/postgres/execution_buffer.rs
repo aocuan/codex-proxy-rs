@@ -18,7 +18,7 @@ use gateway_core::lifecycle::CancellationToken;
 use gateway_core::routing::{ProviderKind, UpstreamModelId};
 use gateway_core::task::{DaemonTask as _, WorkerDaemonContext};
 use gateway_core::upstream::UpstreamSendState;
-use gateway_store::postgres::{BufferedExecutionStore, PgExecutionStore};
+use gateway_store::postgres::BufferedExecutionStore;
 use tokio::sync::{Notify, Semaphore};
 
 use super::{
@@ -267,53 +267,6 @@ async fn full_observation_queue_never_waits_for_the_database() {
 }
 
 #[tokio::test]
-async fn observation_writer_persists_commands_in_enqueue_order() {
-    let inner = Arc::new(RecordingStore::default());
-    let (store, writer) = BufferedExecutionStore::with_capacity(
-        Arc::clone(&inner),
-        NonZeroUsize::new(8).expect("capacity"),
-    );
-    let request_id = ModelRequestId::new("req_queue_order").expect("request id");
-    store
-        .mark_send_state(&request_id, UpstreamSendState::Sent)
-        .await
-        .expect("enqueue send state");
-    store
-        .record_client_status(&request_id, 200)
-        .await
-        .expect("enqueue client status");
-
-    let cancellation = CancellationToken::new();
-    let writer = Arc::new(writer);
-    let task = tokio::spawn({
-        let writer = Arc::clone(&writer);
-        let cancellation = cancellation.clone();
-        async move { writer.run(WorkerDaemonContext::new(cancellation)).await }
-    });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if inner.operations.lock().expect("operations lock").len() == 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("writer should drain queued observations");
-    cancellation.cancel();
-    task.await
-        .expect("writer task")
-        .expect("writer cancellation");
-
-    assert_eq!(
-        *inner.operations.lock().expect("operations lock"),
-        ["send", "status"]
-    );
-    assert_eq!(store.stats().persisted_total, 2);
-    assert_eq!(store.stats().queued_items, 0);
-}
-
-#[tokio::test]
 async fn request_affine_lanes_run_independently_and_preserve_each_request_order() {
     let inner = Arc::new(BlockingStore::default());
     let (store, writer) = BufferedExecutionStore::with_capacity(
@@ -362,6 +315,7 @@ async fn request_affine_lanes_run_independently_and_preserve_each_request_order(
 
     assert_eq!(inner.operations_for(first.as_str()), ["send", "status"]);
     assert_eq!(inner.operations_for(second.as_str()), ["send", "status"]);
+    assert_eq!(store.stats().persisted_total, 4);
     assert_eq!(store.stats().dropped_total, 0);
     assert_eq!(store.stats().queued_items, 0);
 }
@@ -454,6 +408,44 @@ async fn global_item_budget_includes_writes_running_in_every_lane() {
         .expect("writer task")
         .expect("writer cancellation");
     assert_eq!(store.stats().queued_items, 0);
+}
+
+#[tokio::test]
+async fn observation_backlog_leaves_connections_for_business_queries() {
+    for (pool_size, expected_writers) in [(2, 1), (7, 3), (20, 5)] {
+        let inner = Arc::new(BlockingStore::default());
+        let (store, writer) =
+            BufferedExecutionStore::with_pool_limit(Arc::clone(&inner), pool_size);
+        let writer = Arc::new(writer);
+        let cancellation = CancellationToken::new();
+        for index in 0..32 {
+            let id = ModelRequestId::new(format!("req_budget_{index}")).expect("request id");
+            store
+                .mark_send_state(&id, UpstreamSendState::Sent)
+                .await
+                .expect("enqueue");
+        }
+        let task = tokio::spawn({
+            let writer = Arc::clone(&writer);
+            let cancellation = cancellation.clone();
+            async move { writer.run(WorkerDaemonContext::new(cancellation)).await }
+        });
+        inner.wait_for_started(expected_writers).await;
+        inner.releases.add_permits(32);
+        assert!(
+            writer
+                .wait_until_idle(Instant::now() + Duration::from_secs(2))
+                .await
+        );
+        cancellation.cancel();
+        task.await.expect("writer task").expect("writer shutdown");
+        assert_eq!(
+            inner.maximum_active.load(Ordering::Acquire),
+            expected_writers
+        );
+        assert_eq!(store.stats().persisted_total, 32);
+        assert_eq!(store.stats().dropped_total, 0);
+    }
 }
 
 #[tokio::test]
@@ -624,7 +616,7 @@ async fn zero_attempt_create_and_finalize_drain_in_order_with_trace() {
         return;
     };
     let (store, writer) = BufferedExecutionStore::with_capacity(
-        Arc::new(PgExecutionStore::new(database.pool.clone())),
+        Arc::new(crate::postgres::execution_store(&database.pool)),
         NonZeroUsize::new(2).expect("capacity"),
     );
     let request = accepted_request("req_zero_attempt_queue_order");
@@ -683,7 +675,7 @@ async fn request_affine_lanes_persist_a_postgres_lifecycle_burst_without_orphans
         return;
     };
     let (store, writer) =
-        BufferedExecutionStore::new(Arc::new(PgExecutionStore::new(database.pool.clone())));
+        BufferedExecutionStore::new(Arc::new(crate::postgres::execution_store(&database.pool)));
     for index in 0..REQUESTS {
         let request = accepted_request(&format!("req_execution_lane_burst_{index}"));
         store
@@ -740,7 +732,7 @@ async fn zero_attempt_dropped_finalize_is_fail_open_and_recoverable_at_deadline(
         return;
     };
     let (store, writer) = BufferedExecutionStore::with_capacity(
-        Arc::new(PgExecutionStore::new(database.pool.clone())),
+        Arc::new(crate::postgres::execution_store(&database.pool)),
         NonZeroUsize::new(1).expect("capacity"),
     );
     let request = accepted_request("req_zero_attempt_queue_full");
@@ -825,7 +817,7 @@ async fn zero_attempt_dropped_create_does_not_make_finalize_an_upsert() {
         return;
     };
     let (store, writer) = BufferedExecutionStore::with_limits(
-        Arc::new(PgExecutionStore::new(database.pool.clone())),
+        Arc::new(crate::postgres::execution_store(&database.pool)),
         NonZeroUsize::new(2).expect("capacity"),
         NonZeroUsize::new(8_192).expect("byte budget"),
     );
@@ -893,7 +885,7 @@ async fn zero_attempt_postgres_write_failures_are_not_retried_and_do_not_stop_th
     .await
     .expect("install isolated write failure");
     let (store, writer) = BufferedExecutionStore::with_capacity(
-        Arc::new(PgExecutionStore::new(database.pool.clone())),
+        Arc::new(crate::postgres::execution_store(&database.pool)),
         NonZeroUsize::new(6).expect("capacity"),
     );
     let request = accepted_request("req_zero_attempt_create_rejected");
@@ -998,7 +990,7 @@ async fn operational_failure_uses_the_bounded_queue_without_creating_a_model_req
     let Some(database) = TestDatabase::create("operational_details").await else {
         return;
     };
-    let inner = Arc::new(PgExecutionStore::new(database.pool.clone()));
+    let inner = Arc::new(crate::postgres::execution_store(&database.pool));
     let (store, writer) =
         BufferedExecutionStore::with_capacity(inner, NonZeroUsize::new(1).unwrap());
     let mut failure =
@@ -1067,7 +1059,7 @@ async fn progress_congestion_preserves_failure_reserve_without_waiting() {
     let Some(database) = TestDatabase::create("failure_reserve").await else {
         return;
     };
-    let inner = Arc::new(PgExecutionStore::new(database.pool.clone()));
+    let inner = Arc::new(crate::postgres::execution_store(&database.pool));
     let mut request_ids = Vec::new();
     for index in 0..4 {
         let request = accepted_request(&format!("req_reserved_failure_{index}"));

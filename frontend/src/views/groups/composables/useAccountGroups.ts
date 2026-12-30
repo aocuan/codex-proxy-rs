@@ -1,4 +1,4 @@
-import type { AccountGroup, AccountModelAccess, FastMode } from '@/api'
+import type { AccountGroup, AccountGroupPermissions, AccountModelAccess, FastMode } from '@/api'
 import { normalizeRgbaHexColor } from '@codex-proxy/ui'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import {
@@ -20,8 +20,7 @@ import { DEFAULT_ACCOUNT_GROUP_COLOR } from '../constants'
 
 export interface AccountGroupFormValue {
   fastMode: FastMode
-  allowImageGeneration: boolean
-  allowSubagents: boolean
+  permissions: AccountGroupPermissions
   modelAccess: AccountModelAccess
   name: string
   description: string
@@ -87,8 +86,14 @@ export function useAccountGroups() {
       description: group.description ?? '',
       color: group.color,
       fastMode: group.fastMode,
-      allowImageGeneration: group.allowImageGeneration,
-      allowSubagents: group.allowSubagents,
+      permissions: {
+        allowImageGeneration: group.allowImageGeneration,
+        allowSubagents: group.allowSubagents,
+        allowSound: group.allowSound,
+        allowVideoUnderstanding: group.allowVideoUnderstanding,
+        allowLive: group.allowLive,
+        allowTranscription: group.allowTranscription,
+      },
       modelAccess: {
         ...group.modelAccess,
         models: [...group.modelAccess.models],
@@ -107,8 +112,15 @@ export function useAccountGroups() {
 
     await savingAction.run(async () => {
       const updating = Boolean(editingGroup.value)
+      const { permissions, ...fields } = form.value
+      const changed: Partial<AccountGroupPermissions> = {}
+      for (const key of Object.keys(permissions) as (keyof AccountGroupPermissions)[]) {
+        if (permissions[key] !== editingGroup.value?.[key])
+          changed[key] = permissions[key]
+      }
       const payload = {
-        ...form.value,
+        ...fields,
+        ...changed,
         name,
         color,
         description: form.value.description.trim() || null,
@@ -284,8 +296,14 @@ function emptyForm(): AccountGroupFormValue {
     description: '',
     color: DEFAULT_ACCOUNT_GROUP_COLOR,
     fastMode: 'default',
-    allowImageGeneration: true,
-    allowSubagents: true,
+    permissions: {
+      allowImageGeneration: true,
+      allowSubagents: true,
+      allowSound: true,
+      allowVideoUnderstanding: true,
+      allowLive: true,
+      allowTranscription: true,
+    },
     modelAccess: { mode: 'all', models: [] },
   }
 }

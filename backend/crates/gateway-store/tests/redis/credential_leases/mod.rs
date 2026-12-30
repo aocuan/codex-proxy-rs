@@ -1,6 +1,7 @@
 //! 验证账号调度租约的容量、续租、失效与释放
 
 mod cleanup;
+mod cluster;
 mod details;
 
 use std::collections::BTreeMap;
@@ -35,6 +36,80 @@ fn only_account_scheduling_leases_allow_unlimited_concurrency() {
         request.scope = scope;
         assert!(request.validate().is_err());
     }
+}
+
+#[tokio::test]
+async fn local_release_only_notifies_the_matching_account_and_pool_after_removal() {
+    use futures::FutureExt;
+    use gateway_core::{account::ProviderAccountId, provider_ports::ProviderConcurrencyPool};
+
+    let Some((repository, _, _)) = repository().await else {
+        return;
+    };
+    let request = scheduling_request("acct_wait", "worker", 1);
+    let guard = acquired(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+    );
+    let grant = guard.grant().unwrap().clone();
+    let account = ProviderAccountId::new(&request.resource_id).unwrap();
+    let ordinary = repository.wait_queue(ProviderConcurrencyPool::Shared);
+    let reserved = repository.wait_queue(ProviderConcurrencyPool::Reserved);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let head = ordinary
+        .enqueue(std::slice::from_ref(&account), 1, deadline)
+        .unwrap();
+    let other_pool = reserved
+        .enqueue(std::slice::from_ref(&account), 1, deadline)
+        .unwrap();
+    let other_account = ordinary
+        .enqueue(
+            &[ProviderAccountId::new("acct_other").unwrap()],
+            1,
+            deadline,
+        )
+        .unwrap();
+    // 各选择器的等待上限与队位仍独立
+    let second = repository.wait_queue(ProviderConcurrencyPool::Shared);
+    assert!(!second.has_waiters(&account));
+    let second_head = second
+        .enqueue(std::slice::from_ref(&account), 1, deadline)
+        .unwrap();
+    assert!(head.retry().now_or_never().is_none());
+    assert!(second_head.retry().now_or_never().is_none());
+    assert!(guard.release().await.unwrap());
+    assert_eq!(head.retry().now_or_never(), Some(Ok(())));
+    assert_eq!(second_head.retry().now_or_never(), Some(Ok(())));
+    assert!(other_account.retry().now_or_never().is_none());
+    assert!(other_pool.retry().now_or_never().is_none());
+    let raw = CredentialLeaseRequest {
+        scope: request.scope,
+        resource_id: request.resource_id.clone(),
+        owner_id: request.owner_id.clone(),
+        ttl: request.ttl,
+    };
+    assert!(
+        !repository
+            .release_credential_lease(&raw, &grant)
+            .await
+            .unwrap()
+    );
+    assert!(head.retry().now_or_never().is_none());
+    let guard = acquired(
+        repository
+            .try_acquire_bounded_lease(&CredentialBoundedLeaseRequest {
+                scope: CredentialLeaseScope::ProviderAccountReserved,
+                ..request
+            })
+            .await
+            .unwrap(),
+    );
+    assert!(guard.release().await.unwrap());
+    assert_eq!(other_pool.retry().now_or_never(), Some(Ok(())));
+    assert!(head.retry().now_or_never().is_none());
+    assert!(second_head.retry().now_or_never().is_none());
 }
 
 #[tokio::test]
@@ -123,6 +198,72 @@ async fn reserved_and_normal_leases_enforce_independent_atomic_limits_and_releas
 }
 
 #[tokio::test]
+async fn account_rpm_counts_only_grants_and_expires_each_slot_independently() {
+    let Some((repository, mut connection, namespace)) = repository().await else {
+        return;
+    };
+    let mut request = scheduling_request("acct_rpm", "worker", 1);
+    request.rpm_limit = 2;
+    let first = acquired(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+    );
+    assert!(matches!(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+        CredentialBoundedLeaseAcquisition::Busy { .. }
+    ));
+    first.release().await.unwrap();
+    acquired(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+    )
+    .release()
+    .await
+    .unwrap();
+    assert!(matches!(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+        CredentialBoundedLeaseAcquisition::Busy {
+            retry_after: Some(_)
+        }
+    ));
+
+    // 只把最早一次准入移出窗口，无需等待整分钟
+    let keys = redis::cmd("KEYS")
+        .arg(format!("{namespace}:*:rpm"))
+        .query_async::<Vec<String>>(&mut connection)
+        .await
+        .unwrap();
+    redis::Script::new("local key = KEYS[1]; local oldest = redis.call('ZRANGE',key,0,0)[1]; redis.call('ZINCRBY',key,-60000,oldest)")
+        .key(&keys[0]).invoke_async::<()>(&mut connection).await.unwrap();
+    acquired(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+    )
+    .release()
+    .await
+    .unwrap();
+    assert!(matches!(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+        CredentialBoundedLeaseAcquisition::Busy { .. }
+    ));
+}
+
+#[tokio::test]
 async fn independent_capacity_pools_share_last_started_signal_without_blocking() {
     let Some((repository, _, _)) = repository().await else {
         return;
@@ -187,6 +328,43 @@ async fn scheduling_lease_ignores_future_last_started_signal() {
     ));
     first.release().await.unwrap();
     second.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_acquisition_releases_a_grant_that_redis_has_already_created() {
+    let Some((repository, _, _)) = repository().await else {
+        return;
+    };
+    let request = scheduling_request("acct_pending", "worker-pending", 1);
+    // 先加载脚本，下一次申请只需一次 Redis 往返
+    acquired(
+        repository
+            .try_acquire_bounded_lease(&request)
+            .await
+            .unwrap(),
+    )
+    .release()
+    .await
+    .unwrap();
+    let mut pending = repository.try_acquire_bounded_lease(&request);
+    assert!(futures::poll!(&mut pending).is_pending());
+    let in_flight = || async {
+        repository
+            .credential_runtime_signals(std::slice::from_ref(&request.resource_id))
+            .await
+            .unwrap()[0]
+            .in_flight
+    };
+    // 不再轮询申请 future，独立确认 Redis 已占用名额
+    assert_eq!(in_flight().await, 1);
+    drop(pending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while in_flight().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("取消不能让账号一直占用并发直至租约到期");
 }
 
 #[tokio::test]
@@ -647,10 +825,12 @@ async fn refresh_capacity_is_shared_across_provider_callers() {
         return;
     };
     let request = |owner_id: &str| CredentialBoundedLeaseRequest {
+        queue_claim: Default::default(),
         scope: CredentialLeaseScope::OAuthRefreshCapacity,
         resource_id: "oauth-refresh-global".to_owned(),
         owner_id: owner_id.to_owned(),
         max_concurrent: 2,
+        rpm_limit: 0,
         ttl: Duration::from_secs(60),
     };
 
@@ -706,10 +886,12 @@ fn scheduling_request(
     max_concurrent: u32,
 ) -> CredentialBoundedLeaseRequest {
     CredentialBoundedLeaseRequest {
+        queue_claim: Default::default(),
         scope: CredentialLeaseScope::ProviderAccount,
         resource_id: resource_id.to_owned(),
         owner_id: owner_id.to_owned(),
         max_concurrent,
+        rpm_limit: 0,
         ttl: Duration::from_secs(60),
     }
 }
@@ -789,7 +971,7 @@ async fn runtime_signals_preserve_order_and_counts_across_batches() {
             .unwrap(),
     );
     guards.push(expired);
-    // 长租约保留同一个 ZSET，确保读取会清除已过期成员而非只依赖整个 key 到期
+    // 长租约保留同一个 ZSET，短租约到期后仍在集合内但不再计入并发
     let live_request = scheduling_request(&ids[256], "live-batch-test", 2);
     let live = acquired(
         repository
@@ -858,6 +1040,30 @@ async fn runtime_signals_reject_invalid_data_instead_of_returning_a_partial_pool
             .await
             .unwrap_err(),
         gateway_store::StoreError::InvalidData { .. }
+    ));
+    // 非字符串键与缺失键都可能读到空值，前者必须使整批信号不可用
+    redis::pipe()
+        .cmd("DEL")
+        .arg(&keys[0])
+        .ignore()
+        .cmd("HSET")
+        .arg(&keys[0])
+        .arg("invalid")
+        .arg(1)
+        .ignore()
+        .cmd("EXPIRE")
+        .arg(&keys[0])
+        .arg(60)
+        .ignore()
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repository.credential_runtime_signals(&ids).await,
+        Err(gateway_store::StoreError::Unavailable {
+            backend: gateway_store::StoreBackend::Redis,
+            ..
+        })
     ));
     guard.release().await.unwrap();
 }

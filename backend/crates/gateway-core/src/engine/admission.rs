@@ -4,11 +4,17 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 
+use crate::concurrency::{ConcurrencyWaitQueue, QueueClaim};
 use crate::lifecycle::{CancellationToken, Deadline, LeaseGuard};
-
 use crate::policy::{ClientApiKeyId, RateLimits};
 
 use super::{ExecutionStore, ModelRequestId};
+
+impl crate::concurrency::WaitCancellation for CancellationToken {
+    fn wait_cancelled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.cancelled())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientAdmissionRequest {
@@ -17,6 +23,7 @@ pub struct ClientAdmissionRequest {
     pub lease_ttl: Duration,
     /// 有等待者时只允许队首取得槽位，RPM 仍由原子准入检查
     pub allow_concurrency_acquire: bool,
+    pub queue_claim: QueueClaim,
     pub limits: RateLimits,
 }
 
@@ -62,12 +69,19 @@ pub struct ClientAdmissionRestoreResult {
 pub struct ClientAdmissionError(#[source] pub Option<crate::error::ErrorSource>);
 
 pub trait ClientAdmissionPort: Send + Sync {
+    /// 执行服务在构造时取得等待队列。支持释放通知的实现共享同一队列，其他实现依赖定时重查
+    fn admission_wait_queue(&self) -> ConcurrencyWaitQueue<ClientApiKeyId> {
+        ConcurrencyWaitQueue::default()
+    }
+
     /// 仅续期已经准入的并发槽位，不重复消费 RPM
+    /// 刚准入时传入扣除本次申请耗时的剩余租期，接管未知租期的槽位时立即核验
     fn maintain(
         &self,
         _key: &ClientApiKeyId,
         _request: &ModelRequestId,
         _deadline: Deadline,
+        _initial_ttl: Option<Duration>,
         _cancellation: CancellationToken,
     ) -> Box<dyn LeaseGuard> {
         Box::new(())
@@ -115,6 +129,10 @@ pub async fn restore_client_admission_startup(
     admissions: &dyn ClientAdmissionPort,
     now: SystemTime,
 ) -> Result<ClientAdmissionStartupRecoveryReport, ClientAdmissionError> {
+    // 集群加入只验证已建立的协调状态，不能靠请求观测重放其他实例正在收尾的占位
+    if admissions.admission_wait_queue().is_shared() {
+        return Ok(ClientAdmissionStartupRecoveryReport::default());
+    }
     let expired = execution
         .recover_expired(now)
         .await

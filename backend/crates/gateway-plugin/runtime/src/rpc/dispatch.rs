@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gateway_plugin_sdk::{
-    ErrorCode, Frame, Message, PluginFault,
+    ErrorCode, Frame, FrameHeader, Message, PluginFault,
     client::{EncodedFrame, read_frame},
 };
 use tokio::{
@@ -13,10 +13,13 @@ use tokio::{
 
 use super::{CallbackHandler, RpcError, RpcReply, Shared};
 
+// 初始 Credit 与 Call 排在同一队列，只有 Call 的载荷占字节额度
+pub(super) type QueuedFrame = (EncodedFrame, Option<tokio::sync::OwnedSemaphorePermit>);
+
 pub(super) fn start<W, R>(
     writer: W,
     reader: R,
-    data: mpsc::Receiver<EncodedFrame>,
+    data: mpsc::Receiver<QueuedFrame>,
     control: mpsc::Receiver<EncodedFrame>,
     shared: Arc<Shared>,
     callbacks: Arc<dyn CallbackHandler>,
@@ -30,7 +33,7 @@ pub(super) fn start<W, R>(
 
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
-    mut data: mpsc::Receiver<EncodedFrame>,
+    mut data: mpsc::Receiver<QueuedFrame>,
     mut control: mpsc::Receiver<EncodedFrame>,
     shared: Arc<Shared>,
 ) {
@@ -42,22 +45,34 @@ async fn write_loop<W: AsyncWrite + Unpin>(
         let frame = tokio::select! {
             biased;
             _ = stopped.changed() => return,
-            frame = control.recv() => frame,
+            frame = control.recv() => frame.map(|frame| (frame, None)),
             frame = data.recv() => frame,
         };
-        let Some(frame) = frame else {
+        let Some((mut frame, _bytes)) = frame else {
             shared.fail(RpcError::Closed(None));
             return;
         };
         // 撤销尚未发送的调用时丢弃排队帧；已开始写入的 Call 必须先于 Cancel
-        if let Message::Call { id, .. } = frame.message() {
+        if let FrameHeader::Call { id, .. } = frame.header() {
             if !shared.mark_transmitted(*id) {
                 continue;
             }
-        } else if let Message::Credit { id, .. } = frame.message()
-            && shared.context(*id).is_none()
-        {
-            continue;
+        } else if let FrameHeader::Credit { id, bytes, frames } = *frame.header() {
+            let Some(credit) = shared.take_stream_credit(id) else {
+                continue;
+            };
+            if credit != (bytes, frames) {
+                let merged = Frame::control(Message::Credit {
+                    id,
+                    bytes: credit.0,
+                    frames: credit.1,
+                });
+                let Ok(merged) = EncodedFrame::new(merged) else {
+                    shared.fail(RpcError::Protocol(None));
+                    return;
+                };
+                frame = merged;
+            }
         }
         let written = tokio::select! {
             biased;
@@ -70,7 +85,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
             )));
             return;
         }
-        if let Message::Cancel { id } = frame.message() {
+        if let FrameHeader::Cancel { id } = frame.header() {
             // 确认预算从控制帧完整写出后开始，不包含其他帧造成的发送排队
             shared.cancellation_transmitted(*id);
         }
@@ -135,7 +150,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
             Message::Cancelled { id } if frame.payload.is_empty() => {
                 shared.acknowledge_cancellation(id)
             }
-            Message::Stream { id, sequence } => shared.stream_chunk(id, sequence, frame.payload),
+            Message::Stream { id, sequence, more } => {
+                shared.stream_chunk(id, sequence, more, frame.payload)
+            }
             Message::End { id, error } if frame.payload.is_empty() => shared.stream_end(id, error),
             Message::Result { id, result } => shared.finish(
                 id,
@@ -161,12 +178,14 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         let handler = Arc::clone(&callbacks);
                         let response = Arc::clone(&shared);
                         let (ready, started) = oneshot::channel();
-                        let callback_method = method.clone();
+                        let task_permit = Arc::clone(&permit);
                         let task = tokio::spawn(async move {
+                            // 登记项负责等消费确认；任务侧须在回调 future 析构后才归还名额
+                            let _permit = task_permit;
                             // 先把任务归属登记到父调用，再允许执行宿主操作
-                            if started.await.is_err() {
+                            let Ok(method) = started.await else {
                                 return;
-                            }
+                            };
                             let result = handler.call(context, method, params, frame.payload).await;
                             let reply = match result {
                                 Ok(reply) => Frame {
@@ -176,9 +195,14 @@ async fn read_loop<R: AsyncRead + Unpin>(
                                     },
                                     payload: reply.payload,
                                 },
-                                Err(error) => Frame::control(Message::Error { id, error }),
+                                Err(error) => {
+                                    // 错误详情降级由帧编码器统一处理，保留原始拒绝和发送事实
+                                    response
+                                        .send_control(Frame::control(Message::Error { id, error }));
+                                    return;
+                                }
                             };
-                            // 宿主回调的局部编码错误只能结束该调用，不能关闭共享写通道
+                            // 正常返回值的编码错误只能结束该调用，不能关闭共享写通道
                             match EncodedFrame::new(reply) {
                                 Ok(reply) => response.send_encoded_control(reply),
                                 Err(_) => response.send_control(Frame::control(Message::Error {
@@ -193,11 +217,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         if shared.track_callback(
                             parent_id,
                             id,
-                            &callback_method,
+                            &method,
                             task.abort_handle(),
                             permit,
                         ) {
-                            let _ = ready.send(());
+                            let _ = ready.send(method);
                         }
                     } else {
                         shared.send_control(Frame::control(Message::Error {

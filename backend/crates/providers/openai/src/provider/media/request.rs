@@ -11,10 +11,13 @@ use crate::credential::{
     CodexSelectionModel, CodexSessionAffinity, MediaAccess, root_session_affinity,
     session_affinity_with_headers,
 };
-use crate::transport::client::{AppsMcp, JsonEndpoint};
+use crate::transport::{
+    CorrelationScope,
+    client::{AppsMcp, JsonEndpoint},
+};
 use bytes::Bytes;
 use gateway_core::{
-    account::{ProviderAccount, ProviderAccountId},
+    account::{GroupPermissions, ProviderAccount},
     engine::middleware::MiddlewareHeader,
     error::ProviderError,
     operation::{ProviderHttpMethod, ProviderHttpRequest},
@@ -56,7 +59,7 @@ enum Action {
         connector: Connector,
     },
     Confirm(FileOwner),
-    Discover(mcp::Discovery),
+    Discover(mcp::Discovery, GroupPermissions),
     Call(CheckedCall),
 }
 
@@ -73,6 +76,7 @@ impl ResourceBindings {
         &self,
         request: &ProviderHttpRequest,
         key: &ClientApiKeyId,
+        permissions: GroupPermissions,
     ) -> Result<MediaRequest, ProviderError> {
         if request.method() != ProviderHttpMethod::Post
             || request.payload().protocol() != OPENAI_PROTOCOL
@@ -90,6 +94,9 @@ impl ResourceBindings {
                     context.codex_action_name.as_deref(),
                 )
                 .ok_or_else(invalid)?;
+                connector
+                    .authorize(permissions)
+                    .map_err(ProviderError::group_feature_denied)?;
                 let model = context
                     .codex_model
                     .map(PublicModelId::new)
@@ -115,6 +122,12 @@ impl ResourceBindings {
                     .and_then(Value::as_str)
                     .ok_or_else(invalid)?;
                 let owner = self.lookup_file(id, key).await?;
+                owner
+                    .record
+                    .data
+                    .connector
+                    .authorize(permissions)
+                    .map_err(ProviderError::group_feature_denied)?;
                 let model = owner.record.data.model()?;
                 (
                     Action::Confirm(owner),
@@ -124,13 +137,21 @@ impl ResourceBindings {
             }
             "video-mcp" => {
                 let (action, model) = match mcp::client_request(body).ok_or_else(invalid)? {
-                    mcp::ClientRequest::Discover(request) => (Action::Discover(request), None),
+                    mcp::ClientRequest::Discover(request) => {
+                        (Action::Discover(request, permissions), None)
+                    }
                     mcp::ClientRequest::Call { id, params } => {
                         let tool: ToolParams<'_> =
                             serde_json::from_str(params).map_err(|_| invalid())?;
-                        let call =
-                            CheckedCall::prepare(id, &tool.name, tool.arguments.get(), self, key)
-                                .await?;
+                        let call = CheckedCall::prepare(
+                            id,
+                            &tool.name,
+                            tool.arguments.get(),
+                            self,
+                            key,
+                            permissions,
+                        )
+                        .await?;
                         let model = call.model()?;
                         (Action::Call(call), model)
                     }
@@ -153,8 +174,7 @@ impl MediaRequest {
     fn scoped_tool_call(
         &self,
         allowed: Tool,
-        key: &ClientApiKeyId,
-        account: &ProviderAccountId,
+        scope: CorrelationScope<'_>,
     ) -> Result<Bytes, ProviderError> {
         let body = &self.body;
         let Some(mcp::ClientRequest::Call { params, .. }) = mcp::client_request(body) else {
@@ -166,7 +186,7 @@ impl MediaRequest {
             Some(raw) => serde_json::from_str(raw.get()).map_err(|_| invalid())?,
             None => Map::new(),
         };
-        crate::transport::scope_mcp_metadata(&mut meta, key, account);
+        crate::transport::scope_mcp_metadata(&mut meta, scope);
         meta.insert("_codex_apps".into(), allowed.route());
         let meta = Value::Object(meta);
         let wire = if let Some(raw) = tool.meta {
@@ -182,11 +202,10 @@ impl MediaRequest {
 
     pub(in crate::provider) fn scoped_body(
         &self,
-        key: &ClientApiKeyId,
-        account: &ProviderAccountId,
+        scope: CorrelationScope<'_>,
     ) -> Result<Bytes, ProviderError> {
         if let Action::Call(call) = &self.action {
-            return self.scoped_tool_call(call.tool, key, account);
+            return self.scoped_tool_call(call.tool, scope);
         }
         let Action::Create {
             thread: Some(thread),
@@ -198,18 +217,57 @@ impl MediaRequest {
         // 创建文件的账号在选号后才确定，与该账号的模型请求使用同一线程映射
         let context: FileContext<'_> = serde_json::from_slice(&self.body).map_err(|_| invalid())?;
         let raw = context.codex_thread_id.ok_or_else(invalid)?;
-        Ok(crate::transport::scope_file_thread(
-            &self.body, raw, thread, key, account,
+        Ok(crate::transport::scope_body_id(
+            &self.body, raw, thread, scope,
         ))
+    }
+
+    pub(super) fn video_discovery(&self) -> Option<(Value, Self)> {
+        let Action::Discover(mcp::Discovery::ListTools(id), permissions) = &self.action else {
+            return None;
+        };
+        if !permissions.sound || !permissions.video_understanding {
+            return None;
+        }
+        let video = Self {
+            action: Action::Discover(
+                mcp::Discovery::ListTools(id.clone()),
+                GroupPermissions {
+                    sound: false,
+                    ..*permissions
+                },
+            ),
+            resources: self.resources.clone(),
+            model: None,
+            path: self.path.clone(),
+            body: self.body.clone(),
+        };
+        Some((id.clone(), video))
+    }
+
+    pub(in crate::provider) fn feature(&self) -> Option<gateway_core::account::GroupFeature> {
+        let connector = match &self.action {
+            Action::Create { connector, .. } => *connector,
+            Action::Confirm(owner) => owner.record.data.connector,
+            Action::Call(call) => call.tool.connector(),
+            Action::Discover(_, permissions) => {
+                match (permissions.sound, permissions.video_understanding) {
+                    (true, false) => Connector::Sound,
+                    (false, true) => Connector::Video,
+                    _ => return None,
+                }
+            }
+        };
+        Some(connector.feature())
     }
 
     pub(in crate::provider) fn selection(&self) -> CodexSelectionModel<'_> {
         let model = self.model.as_ref().map(PublicModelId::as_str);
         let (owner, access) = match &self.action {
-            Action::Discover(mcp::Discovery::ListTools(_)) => {
+            Action::Discover(mcp::Discovery::ListTools(_), permissions) if permissions.sound => {
                 return CodexSelectionModel::McpDiscovery;
             }
-            Action::Discover(_) => (None, MediaAccess::OAuth),
+            Action::Discover(..) => (None, MediaAccess::OAuth),
             Action::Create { connector, .. } => (None, connector.access()),
             Action::Confirm(owner) => (Some(&owner.account), owner.record.data.connector.access()),
             Action::Call(call) => (call.owner(), call.tool.connector().access()),
@@ -258,9 +316,9 @@ impl MediaRequest {
 
     pub(in crate::provider) fn endpoint(&self, account: &ProviderAccount) -> JsonEndpoint<'_> {
         match &self.action {
-            Action::Discover(request) => JsonEndpoint::AppsMcp(
+            Action::Discover(request, permissions) => JsonEndpoint::AppsMcp(
                 &self.path,
-                AppsMcp::Discover(request, discovery_filter(account)),
+                AppsMcp::Discover(request, discovery_filter(account, *permissions)),
             ),
             Action::Call(call) => JsonEndpoint::AppsMcp(
                 &self.path,
@@ -288,7 +346,7 @@ impl MediaRequest {
             }
             Action::Confirm(owner) => self.resources.record_confirmation(owner, body).await,
             Action::Call(call) => call.observe(&self.resources, account, key, ttl, body).await,
-            Action::Discover(_) => Ok(()),
+            Action::Discover(..) => Ok(()),
         }
     }
 }

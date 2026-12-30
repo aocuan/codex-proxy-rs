@@ -23,7 +23,7 @@ Rust 插件只需依赖 `gateway-plugin-sdk`。SDK `0.1.0` 处于实验阶段，
 | `call::catalog` | 直接指向上游模型的别名，以及由同实例适配器提供的模型，见[模型目录](docs/capabilities.md#模型目录) |
 | `call::data` | 账号事实、当前额度与历史额度观测 |
 | `call::observation` | 请求完成、用量、费用与实际上游 WebSocket 响应事件的统一观察合同 |
-| `call::host` | 账号、私有状态、受管 HTTP、模型、亲和、日志及调用内流的宿主回调合同 |
+| `call::host` | 账号、私有状态、[业务归档](docs/capabilities.md#业务归档)、受管 HTTP、模型、亲和、日志及调用内流的宿主回调合同 |
 | `call::management` | 管理 API、页面与资源声明、公开回调，以及 CLI 命令与待保存账号 |
 | `client` | 通过 `io` feature 开启的 `PluginBuilder`、会话、中间件与异步帧收发 |
 
@@ -37,8 +37,8 @@ use gateway_plugin_sdk::client::{read_frame, write_frame};
 默认 feature 不引入异步运行时。启用 `io` 后，用 `PluginBuilder` 按清单组合处理器，再交给 `PluginSession::run` 管理握手、父调用关联、回调、流控、取消和关闭。仅实现中间件时也可使用 `MiddlewarePlugin`。参见[类型化作者入口](docs/capabilities.md#类型化作者入口)和[洋葱中间件](docs/capabilities.md#洋葱中间件)。
 
 `ResponseStream::channel` 提供有界流生产入口，`ResponseStream::pull` 按消费进度驱动生产者。`PluginCall` 的宿主客户端和资源仅在当前父调用内有效。插件程序自行选择运行时和启动入口。
-`SessionConfig.maximum_stream_chunk_bytes` 默认 1 MiB，只约束单个业务流分块；
-流式响应还需满足宿主实际授予的信用窗口。普通调用与回调的正文不受此预算限制。
+`SessionConfig.maximum_stream_chunk_bytes` 默认 1 MiB，决定单个传输分片的最大字节数。
+SDK 按宿主授予的信用切分大事件，插件按完整事件生产和消费。不同能力的业务限制见[能力合同](docs/capabilities.md)
 模型请求中间件默认接收完整正文，内存占用随正文增长。`request` 和 `attempt` 可按阶段省略正文，WebSocket 可只订阅指定下行错误，见[清单](docs/manifest.md#扩展项简写)。HTTP 与下游 WebSocket 中间件使用惰性正文句柄，透传不复制正文
 
 ## 通信边界
@@ -66,7 +66,12 @@ sequenceDiagram
 ### 并发与期限
 
 每个宿主插件会话默认允许 64 个执行中的 RPC 调用、64 个初次排队调用和 256 个总在途上下文。
-初次排队和恢复排队各限 30 秒；恢复等待占总在途名额，不占初次排队名额
+初次排队和恢复排队各限 30 秒。恢复等待占总在途名额，不占初次排队名额
+
+宿主和 SDK 分别通过 `RpcLimits.maximum_queued_payload_bytes` 和 `SessionConfig.maximum_queued_payload_bytes` 设置每个会话的待写数据预算，默认各 16 MiB。
+宿主对 `Call` 计量。SDK 对 `Callback`、插件处理函数返回的首个结果或错误、`Stream` 分片计量。每帧按实际编码的上下文、参数和二进制段计算。
+单帧超过预算时独占额度，写完或丢弃后归还。取消、信用、`End` 和宿主发回的回调结果不等待这份字节额度。
+上述预算不包含编码前的输入、等待取得额度的帧、共享切片对应的完整缓冲区或已经交付的结果
 
 SDK 只在父处理 future 返回 `Pending` 后报告挂起，Runtime 随即归还执行名额。
 收到唤醒后，SDK 请求恢复，取得授权才继续驱动父任务；并行回调只完成一个也遵守这一边界。
@@ -75,7 +80,7 @@ SDK 只在父处理 future 返回 `Pending` 后报告挂起，Runtime 随即归�
 
 插件侧 `SessionConfig.maximum_calls` 默认 256，限制包含下游等待和响应流在内的在途调用。
 SDK 和宿主的 `maximum_callbacks` 默认 320、最大 512，统一限制全部宿主回调，包含已返回但尚未消费的结果。
-取消或丢弃回调 future 会释放该回调；宿主不保证已发出的业务操作可以撤销，不自动重试或补偿。
+取消或丢弃回调 future 会通知宿主回收该回调。宿主在回调登记撤销且处理任务析构后才归还名额。已经发出的业务操作可能无法撤销，宿主不会自动重试或补偿。
 已返回响应头的流继续占用总在途预算，不占首结果执行名额，由正文或连接的 owner 管理真实寿命
 
 取消控制帧的发送排队与确认等待分别使用宿主排队期限，默认各 30 秒；确认期限从控制帧完整写出后开始计算。
@@ -137,37 +142,57 @@ session.run(handler).await?;
 普通调用受 `CallContext.timeout_ms` 限制。对标记为 `resource_stream` 的调用，初始期限只到首个流式结果成功返回。
 其后的正文、会话及回调由资源终态或取消回收，仍受并发容量、Credit 和父调用约束
 
-协议 v7 的帧头由大端 `u32` 元数据长度和大端 `u64` 载荷长度组成，随后依次传输 JSON 元数据和二进制载荷。
-元数据保留 64 KiB 上限；正文总量不由插件传输层额外限制。传输内部以 256 KiB 为单次 I/O 块，
-不逐块发起 RPC，也不要求插件配置与宿主同步。读取按进度扩展缓冲区；截断正文必须报错，不能作为完整消息交付
+RPC v9 按顺序传输大端 `u32` 帧头长度、大端 `u64` 载荷长度、JSON 帧头和载荷。
+`FrameHeader` 只记录消息类别、调用关联、方法、分段长度及调度或握手控制字段，编码后限 1 至 65,536 字节。
+接收方校验声明的分段长度后按进度分配内存。普通调用和回调的正文总量由各业务合同决定，单次 I/O 最多 256 KiB
 
-JSON 元数据只承载消息类别、调用关联及分段长度。载荷依次包含入口快照 JSON、业务 JSON 和原始二进制正文：
+| 消息 | 载荷顺序 |
+| --- | --- |
+| `Hello` | `data_bytes` 字节的完整 `Handshake` JSON，包含配置和全部贡献声明 |
+| `Call` | `context_bytes` 字节的完整 `CallContext` JSON、`data_bytes` 字节的参数 JSON、原始正文 |
+| `Callback`、`Result` | `data_bytes` 字节的参数或结果 JSON、原始正文 |
+| `Error`、失败的 `End` | `data_bytes` 字节的错误 JSON，随后按需附加上游响应字节 |
+| `Stream` | 单个非空二进制分片 |
+| 成功的 `End` | `data_bytes` 为 0，载荷为空 |
+| 其他控制消息 | 载荷为空 |
 
-- `request_context_bytes` 指定 `CallContext.request` 的快照长度；无快照时省略
-- `data_bytes` 指定 `Hello.configuration`、`Call.params`、`Callback.params` 或 `Result.result` 的 JSON 长度；这些消息必须携带该段，其他消息省略
-- 两个 JSON 段之后的剩余字节是 `Frame.payload`，其内容不经过 JSON 编码
+入口快照、中间件、受管 HTTP 和受管上游适配器的字节型头值在 JSON 中使用标准带填充的 Base64 字符串。
+具名头保留 `{name, value}`，二元组保留 `[name, value]`，追加操作和尾部头使用相同编码。顺序、重复项和非 UTF-8 字节原样保留，Rust 字节值类型为 `Vec<u8>`。
+错误 JSON 保存 `code`、`send_state`、`http_status`、`message` 和可选的 `details`。
+有原始响应时，`response` 描述状态码 `status`、可空的 `content_type_bytes`、有序的 `headers[{name, value_bytes}]` 和 `body_bytes`。
+其后的二进制段依次为 Content-Type、各头值和正文，SDK 还原为 `PluginFault.response`。
+各段 JSON 最多嵌套 127 层对象或数组，收发双方执行相同检查。
+错误对象占一层，`details` 超过剩余深度时只省略详情，保留错误分类、消息、发送状态、HTTP 状态和响应
 
-入口快照的 `headers[].value` 使用标准带填充 base64 字符串，保留重复头与任意字节；Rust API 仍为 `Vec<u8>`。这个表示法仅用于 `RequestContext`，不改变中间件业务数据的头值合同
+每个流的初始信用为 256 KiB 和 32 帧，两者须同时满足。一个逻辑事件最多 16 MiB，具体业务可规定更小的上限。
+`Stream.sequence` 从 0 开始逐分片递增，`more = true` 表示下一片属于同一事件。
+宿主在消费分片时补充信用，收到 `more = false` 才交付完整事件。
+`RpcLimits.maximum_reassembly_bytes` 限制每个会话用于跨片重组的缓冲区总容量，默认 64 MiB。单片事件直接交付。
+中断一次 `next()` 等待会保留已接收的分片和额度。交付、结束或丢弃流时释放额度。扩容遇到额度不足时，宿主以过载错误结束该调用，其他调用仍可继续。
+半个事件后收到错误终态时丢弃残片并传递原始错误，收到成功终态则按协议错误处理。
+序号不连续、越窗、超限、截断或分段不符都会终止会话
 
-SDK 帧读写器自动拆装这些字段，不拼接复制二进制正文。`Message` 与 `Handshake` 的 serde 表示只包含控制字段；完整消息应通过 `read_frame` / `write_frame` 读写
-
-帧写入队列前用 `EncodedFrame::new` 完成编码和校验，写泵通过 `EncodedFrame::write` 复用编码结果，
-避免重复序列化或让本地输入错误关闭共享传输。编码帧不保留业务 JSON 与入口快照的原始副本，
-`EncodedFrame::message` 仅供关联消息类别和 ID。只需校验时可使用 `validate_frame`。
+完整消息通过 `read_frame` 和 `write_frame` 读写。入队前用 `EncodedFrame::new` 编码并校验，
+已有共享正文时可用 `EncodedFrame::from_parts` 传入 `bytes::Bytes`。写泵通过 `EncodedFrame::header` 关联消息类别和 ID，通过 `EncodedFrame::write` 复用编码结果。
+宿主和 `PluginSession` 从握手起复用读写缓冲，每帧写完立即刷新。标准输出专用于协议帧，插件日志须写到其他位置。
+编码帧只持有一份业务数据，二进制正文分段写入。仅做校验时可用 `validate_frame`
 协议校验不会自动重试业务调用；部分读写中断后不能把当前位置当作新帧边界。
 底层帧读写方法不是取消安全的；自行编排会话时，不能在 `select!` 的其他分支完成后
 重建半途中的帧读写。`PluginSession` 会在处理调用完成通知时保留同一个读取 future，直到完整帧到达或会话关闭
 
-RPC v7 的调度控制消息没有载荷：`Suspend { id, epoch }` 归还执行名额，`Resume { id, epoch }`
+调度控制消息中，`Suspend { id, epoch }` 归还执行名额，`Resume { id, epoch }`
 请求同一轮恢复，宿主 `Resumed { id, epoch }` 授权后才能继续首结果前的处理。`epoch` 从 1 递增，
 每次挂起与恢复严格配对。插件发出的控制消息和业务帧使用同一有界 FIFO，保证回调登记先于挂起
 
-`CallbackConsumed { id, parent_id }` 表示回调结果已消费或 future 已丢弃，宿主据此释放驻留额度并取消尚未完成的回调。
+`CallbackConsumed { id, parent_id }` 表示回调结果已消费或 future 已丢弃，宿主据此撤销登记并取消尚未完成的回调。
 结果接收本身不恢复父任务、不释放驻留额度；父调用终结统一回收剩余回调。
 取消、恢复授权和结果可能交错，终结后的消息不得重新打开调用
 
-宿主只接受 RPC v7，插件须校验 `Hello` 的协议版本并遵守上述挂起、恢复和回调回收合同。
+宿主只接受 RPC v9，插件须校验 `Hello` 的协议版本并遵守上述挂起、恢复和回调回收合同。
 一次 `Call` 的结果、错误和流帧按 ID 关联；实例、代次、阶段、账号或资源 ID 用于关联调用和管理资源生命周期
+
+需要定位延迟时，可在宿主的 DEBUG 事件中查看准入等待、调用编码、写入额度等待、已占用额度及取消耗时。
+SDK 的 TRACE 事件 `plugin.rpc.decode` 记录 JSON 数据段的字节数和解码耗时，`plugin.rpc.credit_wait` 记录信用不足时每次等待的耗时。调用方自行配置 `tracing` 订阅器
 
 ## 本地验证
 

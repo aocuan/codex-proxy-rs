@@ -129,6 +129,7 @@ async fn setup_instances(
         store.clone(),
         store.clone(),
         PluginRuntimeConfig {
+            shared_calls: true,
             cache_directory: cache.path().to_owned(),
             host_version: "1.0.0".parse().unwrap(),
             package_limits: PackageLimits::default(),
@@ -184,11 +185,15 @@ fn observation_with_scope(
     })
 }
 
-fn websocket_observation(
+fn websocket_wire(body: serde_json::Value) -> ProtocolWireEvent {
+    ProtocolWireEvent::json("openai", Some("response.output_text.delta".into()), body).unwrap()
+}
+
+fn websocket_observation<'a>(
     id: &str,
     sequence: u64,
-    body: serde_json::Value,
-) -> WebSocketResponseObservation {
+    wire: &'a ProtocolWireEvent,
+) -> WebSocketResponseObservation<'a> {
     WebSocketResponseObservation::new(
         ModelRequestId::new(id).unwrap(),
         ConfigRevision::new(1).unwrap(),
@@ -203,7 +208,7 @@ fn websocket_observation(
             NonZeroU32::new(2).unwrap(),
         ),
         sequence,
-        ProtocolWireEvent::json("openai", Some("response.output_text.delta".into()), body).unwrap(),
+        wire,
     )
     .with_requested_model(PublicModelId::new("gpt-observed").unwrap())
 }
@@ -264,7 +269,7 @@ async fn frozen_plan_applies_scope_order_and_instance_deduplication() {
         observation("req_observed", RequestObservationOutcome::Succeeded)
             .with_extension_scope(
                 gateway_core::engine::extensions::ExtensionCallScope::default().with_request(
-                    Arc::new(gateway_core::engine::extensions::RequestContext {
+                    gateway_core::engine::extensions::RequestFacts {
                         method: "POST".into(),
                         uri: "/v1/responses?observer=1".into(),
                         http_version: "HTTP/1.1".into(),
@@ -274,7 +279,8 @@ async fn frozen_plan_applies_scope_order_and_instance_deduplication() {
                         )],
                         peer_addr: Some("[2001:db8::1]:42000".parse().unwrap()),
                         client_ip: Some("203.0.113.7".parse().unwrap()),
-                    }),
+                    }
+                    .freeze(),
                 ),
             )
             .with_provider(ProviderKind::new("openai").unwrap()),
@@ -355,14 +361,16 @@ async fn websocket_observer_preserves_order_generation_and_complete_payload() {
     .await
     .unwrap();
     let plan = runtime.observer_registry().resolve(&generation).unwrap();
-    for (sequence, secret) in [(1, "first"), (2, "second")] {
+    let messages = [
+        r#"{ "type": "response.output_text.delta", "secret": "first" }"#,
+        r#"{ "type": "response.output_text.delta", "secret": "second" }"#,
+    ];
+    for (sequence, raw) in (1..).zip(messages) {
+        let wire =
+            websocket_wire(serde_json::from_str(raw).unwrap()).with_raw_websocket_message(raw);
         plan.dispatch_websocket_response(
-            generation.clone(),
-            websocket_observation(
-                "req_websocket_ordered",
-                sequence,
-                serde_json::json!({"type":"response.output_text.delta","secret":secret}),
-            ),
+            &generation,
+            websocket_observation("req_websocket_ordered", sequence, &wire),
         );
     }
     plan.dispatch(
@@ -403,19 +411,15 @@ async fn websocket_observer_preserves_order_generation_and_complete_payload() {
             && line["observation"]["event_type"] == "response.output_text.delta"
             && line["observation"]["account_id"] == "acct_observed"
     }));
-    assert_eq!(
-        readable
-            .iter()
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line["payload_text"].as_str().unwrap())
-                    .unwrap()["secret"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>(),
-        vec!["first", "second"]
-    );
+    for (index, raw) in messages.into_iter().enumerate() {
+        for event in [&hidden[index], &readable[index]] {
+            assert_eq!(event["payload_text"], raw);
+            assert_eq!(
+                event["observation"]["event_id"],
+                format!("req_websocket_ordered:websocket:2:{}", index + 1)
+            );
+        }
+    }
     super::wait_until_empty(cache.path()).await;
 }
 
@@ -453,21 +457,21 @@ async fn websocket_observer_bounds_event_count_and_payload_bytes_without_blockin
         .resolve(&count_generation)
         .unwrap();
     count_plan.dispatch_websocket_response(
-        count_generation.clone(),
+        &count_generation,
         websocket_observation(
             "req_websocket_count",
             1,
-            serde_json::json!({"type":"response.delta","value":1}),
+            &websocket_wire(serde_json::json!({"type":"response.delta","value":1})),
         ),
     );
     wait_for_lines(&count_started, 1).await;
     for sequence in [2, 3] {
         count_plan.dispatch_websocket_response(
-            count_generation.clone(),
+            &count_generation,
             websocket_observation(
                 "req_websocket_count",
                 sequence,
-                serde_json::json!({"type":"response.delta","value":sequence}),
+                &websocket_wire(serde_json::json!({"type":"response.delta","value":sequence})),
             ),
         );
     }
@@ -488,6 +492,10 @@ async fn websocket_observer_bounds_event_count_and_payload_bytes_without_blockin
     let byte_started = marker_directory.path().join("byte-started.jsonl");
     let fault_completed = marker_directory.path().join("fault-completed.jsonl");
     let healthy_completed = marker_directory.path().join("healthy-completed.jsonl");
+    let body =
+        |length: usize| serde_json::json!({"type":"response.delta","content":"x".repeat(length)});
+    let exact = body(4096);
+    let maximum_observer_queue_bytes = serde_json::to_vec(&exact).unwrap().len();
     let (byte_cache, _byte_store, byte_runtime) = setup_instances(
         vec![
             InstanceFixture {
@@ -510,7 +518,11 @@ async fn websocket_observer_bounds_event_count_and_payload_bytes_without_blockin
                 bindings: vec![binding(EventKind::WebSocketResponse, 2)],
             },
         ],
-        RpcLimits::default(),
+        RpcLimits {
+            maximum_buffered_body_bytes: 1024,
+            maximum_observer_queue_bytes,
+            ..RpcLimits::default()
+        },
     )
     .await;
     let byte_generation = gateway_core::routing::extensions::ExtensionPreparationPort::prepare(
@@ -523,20 +535,20 @@ async fn websocket_observer_bounds_event_count_and_payload_bytes_without_blockin
         .observer_registry()
         .resolve(&byte_generation)
         .unwrap();
-    let large_body = || {
-        serde_json::json!({
-            "type":"response.delta",
-            "content":"x".repeat(600_000),
-        })
-    };
+    // 超出队列预算一字节的消息直接丢弃，恰好填满预算的消息不受非流式正文上限影响
     byte_plan.dispatch_websocket_response(
-        byte_generation.clone(),
-        websocket_observation("req_websocket_bytes", 1, large_body()),
+        &byte_generation,
+        websocket_observation("req_websocket_bytes", 1, &websocket_wire(body(4097))),
+    );
+    byte_plan.dispatch_websocket_response(
+        &byte_generation,
+        websocket_observation("req_websocket_bytes", 2, &websocket_wire(exact)),
     );
     wait_for_lines(&byte_started, 1).await;
+    // 首条投递还在执行，队列的字节预算尚未归还
     byte_plan.dispatch_websocket_response(
-        byte_generation.clone(),
-        websocket_observation("req_websocket_bytes", 2, large_body()),
+        &byte_generation,
+        websocket_observation("req_websocket_bytes", 3, &websocket_wire(body(1))),
     );
     byte_plan.dispatch(
         byte_generation.clone(),
@@ -547,10 +559,10 @@ async fn websocket_observer_bounds_event_count_and_payload_bytes_without_blockin
     assert_eq!(wait_for_lines(&fault_completed, 1).await.len(), 1);
     let healthy = wait_for_lines(&healthy_completed, 1).await;
     assert_eq!(healthy.len(), 1, "观察失败不能阻断同批后续订阅者");
-    assert_eq!(healthy[0]["observation"]["sequence"], 1);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(wait_for_lines(&healthy_completed, 1).await.len(), 1);
+    assert_eq!(healthy[0]["observation"]["sequence"], 2);
+    assert_eq!(healthy[0]["payload_bytes"], maximum_observer_queue_bytes);
     super::wait_until_empty(byte_cache.path()).await;
+    assert_eq!(wait_for_lines(&healthy_completed, 1).await.len(), 1);
 }
 
 #[tokio::test]
@@ -1045,8 +1057,8 @@ async fn one_observer_matches_completed_and_websocket_scopes_independently() {
         ("req_missed_ws", "gpt-completed"),
     ] {
         plan.dispatch_websocket_response(
-            generation.clone(),
-            websocket_observation(id, 1, serde_json::json!({"delta":"test"}))
+            &generation,
+            websocket_observation(id, 1, &websocket_wire(serde_json::json!({"delta":"test"})))
                 .with_requested_model(PublicModelId::new(model).unwrap()),
         );
     }

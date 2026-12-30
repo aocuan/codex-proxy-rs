@@ -33,6 +33,10 @@ use gateway_store::postgres::{
 
 use super::TestDatabase;
 
+pub(super) fn initial_revision() -> gateway_core::routing::ConfigRevision {
+    gateway_core::routing::ConfigRevision::new(1).unwrap()
+}
+
 pub(super) fn key_id(key: &str) -> ClientApiKeyId {
     ClientApiKeyId::new(key).unwrap()
 }
@@ -128,6 +132,7 @@ fn budget_update(
 }
 
 mod buffer;
+mod journal;
 mod windows;
 
 mod store;

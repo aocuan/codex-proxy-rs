@@ -23,7 +23,7 @@ fn source_manifest() -> Manifest {
         "contributes": {
             "middleware": {
                 "id": "9acme.request-tags.tagRequest",
-                "version": 6,
+                "version": 7,
                 "stages": ["request"],
                 "inputFormats": ["openai"],
                 "outputFormats": ["openai"]
@@ -76,6 +76,7 @@ fn declared_files_share_one_portable_namespace_with_the_manifest() {
     for path in [
         "Plugin.JSON",
         "Plugin.JSON/logo",
+        "bin",
         "BIN",
         "BIN/Worker",
         "Bin/Worker/icon",
@@ -174,7 +175,7 @@ fn author_manifest_fills_default_ids_versions_and_fixed_stages() {
         "main": "bin/worker",
         "runtime": "trustedProcess",
         "contributes": {
-            "middleware": {"version": 6, "stages": ["attempt"]},
+            "middleware": {"version": 7, "stages": ["attempt"]},
             "management": {"version": 2}
         }
     });
@@ -183,7 +184,7 @@ fn author_manifest_fills_default_ids_versions_and_fixed_stages() {
     let management = &manifest.contributes[&Capability::Management];
 
     assert_eq!(middleware.id, "9acme.request-tags.middleware");
-    assert_eq!(middleware.version, 6);
+    assert_eq!(middleware.version, 7);
     assert_eq!(middleware.stages, [Stage::Attempt]);
     assert_eq!(management.id, "9acme.request-tags.management");
     assert_eq!(management.version, 2);
@@ -211,7 +212,7 @@ fn installation_checks_protocol_engine_and_target() {
 #[test]
 fn capability_contract_versions_are_checked_independently_of_rpc_version() {
     for (capability, stage, supported, needs_formats) in [
-        (Capability::Middleware, Stage::Request, 6, true),
+        (Capability::Middleware, Stage::Request, 7, true),
         (Capability::Management, Stage::Management, 2, false),
         (Capability::UpstreamAdapter, Stage::Upstream, 5, true),
         (Capability::Scheduler, Stage::Scheduling, 4, false),
@@ -251,16 +252,7 @@ fn capability_contract_versions_are_checked_independently_of_rpc_version() {
 }
 
 #[test]
-fn package_rejects_file_directory_conflicts_and_missing_declared_files() {
-    let mut manifest = packaged_manifest();
-    manifest
-        .package
-        .as_mut()
-        .unwrap()
-        .files
-        .insert("bin".into(), "b".repeat(64));
-    assert_eq!(manifest.validate(), Err(ManifestError::Invalid));
-
+fn package_requires_declared_resources_and_executable() {
     let mut manifest = packaged_manifest();
     manifest
         .resources
@@ -273,13 +265,17 @@ fn package_rejects_file_directory_conflicts_and_missing_declared_files() {
 }
 
 #[test]
-fn icon_accepts_declared_image_resources_and_rejects_unsafe_shapes() {
+fn icon_requires_declared_resources_for_single_and_themed_paths() {
     let mut manifest = source_manifest();
     manifest
         .resources
         .insert("assets/icon.png".into(), "image/png".into());
     manifest.icon = Some(PluginIcon::Path("assets/icon.png".into()));
     assert!(manifest.validate().is_ok());
+    assert_eq!(
+        serde_json::to_value(&manifest).unwrap()["icon"],
+        "assets/icon.png"
+    );
 
     manifest
         .resources
@@ -289,24 +285,26 @@ fn icon_accepts_declared_image_resources_and_rejects_unsafe_shapes() {
         dark: "assets/icon-dark.webp".into(),
     }));
     assert!(manifest.validate().is_ok());
+    let mut value = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(
+        value["icon"],
+        json!({"light":"assets/icon.png","dark":"assets/icon-dark.webp"})
+    );
+    assert_eq!(
+        serde_json::from_value::<Manifest>(value.clone()).unwrap(),
+        manifest
+    );
+    value["icon"]["extra"] = json!(true);
+    assert!(serde_json::from_value::<Manifest>(value).is_err());
 
     manifest.icon = Some(PluginIcon::Path("assets/missing.png".into()));
-    assert_eq!(manifest.validate(), Err(ManifestError::Invalid));
-    manifest
-        .resources
-        .insert("assets/icon.svg".into(), "image/svg+xml".into());
-    manifest.icon = Some(PluginIcon::Path("assets/icon.svg".into()));
-    assert!(manifest.validate().is_ok());
-    manifest.icon = Some(PluginIcon::Path("assets/icon.png".into()));
-    manifest
-        .resources
-        .insert("assets/icon.png".into(), "image/jpeg".into());
     assert_eq!(manifest.validate(), Err(ManifestError::Invalid));
 }
 
 #[test]
 fn icon_accepts_common_extensions_and_mime_aliases() {
     for (extension, mime) in [
+        ("svg", "image/svg+xml"),
         ("SVG", "image/svg+xml"),
         ("PNG", "image/png"),
         ("jpeg", "image/jpeg"),
@@ -327,37 +325,17 @@ fn icon_accepts_common_extensions_and_mime_aliases() {
 }
 
 #[test]
-fn icon_rejects_non_image_resources_even_when_declared() {
+fn icon_rejects_unsupported_extensions_and_mismatched_mime_types() {
     for (path, mime) in [
         ("assets/icon.html", "text/html"),
         ("assets/icon.svg", "text/xml"),
+        ("assets/icon.png", "image/jpeg"),
     ] {
         let mut manifest = source_manifest();
         manifest.resources.insert(path.into(), mime.into());
         manifest.icon = Some(PluginIcon::Path(path.into()));
         assert_eq!(manifest.validate(), Err(ManifestError::Invalid));
     }
-}
-
-#[test]
-fn icon_wire_is_a_path_or_exact_light_dark_object() {
-    let mut manifest = source_manifest();
-    manifest
-        .resources
-        .insert("assets/icon.png".into(), "image/png".into());
-    manifest.icon = Some(PluginIcon::Path("assets/icon.png".into()));
-    assert_eq!(
-        serde_json::to_value(&manifest).unwrap()["icon"],
-        json!("assets/icon.png")
-    );
-
-    let mut value = serde_json::to_value(&manifest).unwrap();
-    value["icon"] = json!({
-        "light": "assets/icon.png",
-        "dark": "assets/icon.png",
-        "builtin": "puzzle"
-    });
-    assert!(serde_json::from_value::<Manifest>(value).is_err());
 }
 
 #[test]
@@ -479,7 +457,7 @@ fn manifest_round_trips_public_fields_and_rejects_unknown_fields() {
 #[test]
 fn contributes_rejects_duplicate_capability_keys_in_direct_json_parsing() {
     let declaration = r#"{
-        "id":"test.example.middleware","version":6,"stages":["request"],
+        "id":"test.example.middleware","version":7,"stages":["request"],
         "inputFormats":["openai"],"outputFormats":["openai"]
     }"#;
     let manifest = format!(
@@ -499,7 +477,7 @@ fn contributes_rejects_duplicate_capability_keys_in_direct_json_parsing() {
     let handshake = format!(
         r#"{{
             "protocol_version":{PROTOCOL_VERSION},"artifact_sha256":"digest","plugin_id":"test.example",
-            "instance_id":"instance","generation":1,"incarnation":"incarnation",
+            "instance_id":"instance","generation":1,"incarnation":"incarnation","configuration":{{}},
             "contributes":{{"middleware":{declaration},"middleware":{declaration}}}
         }}"#
     );
@@ -517,7 +495,7 @@ fn contribution_declaration_uses_camel_case_description_fields() {
         http_paths: Default::default(),
         websocket_error_codes: Default::default(),
         id: "test.example.middleware".into(),
-        version: 6,
+        version: 7,
         stages: vec![Stage::Request],
         input_formats: vec!["openai".into()],
         output_formats: vec!["openai".into()],
@@ -526,10 +504,77 @@ fn contribution_declaration_uses_camel_case_description_fields() {
         serde_json::to_value(declaration).unwrap(),
         json!({
             "id":"test.example.middleware",
-            "version":6,
+            "version":7,
             "stages":["request"],
             "inputFormats":["openai"],
             "outputFormats":["openai"]
         })
     );
+}
+
+#[cfg(feature = "io")]
+#[tokio::test]
+async fn compact_installed_manifest_can_expand_past_the_header_budget_during_handshake() {
+    use gateway_plugin_sdk::{
+        Frame, Message,
+        client::{PluginSession, SessionConfig, write_frame},
+    };
+
+    // 安装包可省略空数组，反序列化补齐默认值后握手对象可以大于原始清单
+    let mut compact = serde_json::to_value(packaged_manifest()).unwrap();
+    compact["contributes"]["middleware"] = json!({
+        "id":"9acme.request-tags.http", "version":7, "stages":["http"],
+        "httpPaths":(0..16).map(|n| format!("/{n:02}/{}", "p".repeat(if n == 15 { 0 } else { 4092 }))).collect::<Vec<_>>()
+    });
+    for capability in [
+        Capability::FrontendAuthentication,
+        Capability::ModelRouter,
+        Capability::Scheduler,
+        Capability::RetryPolicy,
+        Capability::Observer,
+        Capability::CommandLine,
+        Capability::Management,
+        Capability::Maintenance,
+    ] {
+        let name = capability.identifier();
+        compact["contributes"][name] = json!({
+            "id":format!("9acme.request-tags.{}",name.replace('_',"-")),
+            "version":capability.contract_versions()[0], "stages":capability.fixed_stages()
+        });
+    }
+    let padding = 64 * 1024 - serde_json::to_vec(&compact).unwrap().len();
+    compact["contributes"]["middleware"]["httpPaths"][15] =
+        json!(format!("/15/{}", "p".repeat(padding)));
+    let source = serde_json::to_vec(&compact).unwrap();
+    assert_eq!(source.len(), 64 * 1024);
+    let manifest: Manifest = serde_json::from_slice(&source).unwrap();
+    manifest.validate().unwrap();
+    let handshake = Handshake {
+        protocol_version: PROTOCOL_VERSION,
+        artifact_sha256: "a".repeat(64),
+        plugin_id: manifest.plugin_id().unwrap(),
+        instance_id: "i".repeat(64),
+        generation: 1,
+        incarnation: "0".repeat(64),
+        configuration: json!({}),
+        contributes: manifest.contributes,
+    };
+    assert!(serde_json::to_vec(&handshake).unwrap().len() > 64 * 1024);
+    let mut bytes = Vec::new();
+    write_frame(
+        &mut bytes,
+        &Frame::control(Message::Hello {
+            handshake: handshake.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let session = PluginSession::accept(
+        std::io::Cursor::new(bytes),
+        tokio::io::sink(),
+        SessionConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.handshake(), &handshake);
 }

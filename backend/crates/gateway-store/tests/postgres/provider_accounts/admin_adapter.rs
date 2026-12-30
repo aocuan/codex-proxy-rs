@@ -127,7 +127,7 @@ async fn quota_deadline_agrees_across_account_filters_summary_and_detail() {
                     group_filter: None,
                     search: None,
                     status: Some(status),
-                    sort: None,
+                    sort: Vec::new(),
                 },
                 Default::default(),
             )
@@ -174,6 +174,7 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
         "acct_stale",
         "acct_expired",
         "acct_model",
+        "acct_group",
         "acct_whole",
         "acct_disabled",
     ] {
@@ -185,6 +186,29 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
             record.concurrency_limit = AccountConcurrencyLimit::new(3);
         }
         repository.insert_provider_account(record).await.unwrap();
+    }
+    // 组限流随额度快照写入，已过期的组和整号停用不归入限流中
+    for (id, deadline) in [
+        ("acct_group", until),
+        ("acct_expired", now.into()),
+        ("acct_disabled", until),
+    ] {
+        let observed_at = SystemTime::from(now - TimeDelta::minutes(1));
+        let result = repository
+            .compare_and_swap_quota(QuotaObservation {
+                account_id: ProviderAccountId::new(id).unwrap(),
+                expected_revision: CredentialRevision::new(1).unwrap(),
+                expected_connection: None,
+                merge_base: None,
+                quota_pause: None,
+                plan_type: None,
+                quota: OpaqueProviderData::new(Default::default()),
+                observed_at,
+                state: QuotaState::allowed(observed_at).with_group_limited_until(Some(deadline)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, QuotaWriteOutcome::Updated);
     }
     runtime.cooldown.insert("acct_whole".into(), until.into());
     for id in ["acct_model", "acct_stale", "acct_expired", "acct_disabled"] {
@@ -213,14 +237,14 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
     drain_analytics(&database.pool).await;
     let dashboard = dashboard_repository_with_snapshot(&database.pool, runtime.clone());
     let expected = AccountPoolMetrics {
-        total: 6,
+        total: 7,
         normal: 3,
-        rate_limited: 2,
+        rate_limited: 3,
         disabled: 1,
         ..Default::default()
     };
     // 模型限流优先展示，叠加通用额度暂停时才扣除此账号的独立槽位
-    for (paused, available, slots) in [(false, 4, 3), (true, 3, 0)] {
+    for (paused, available, slots) in [(false, 5, 3), (true, 4, 0)] {
         sqlx::query(
             "update provider_accounts set quota_settings = $1, quota_paused = $2 where id = 'acct_model'",
         )
@@ -243,7 +267,7 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
         assert_eq!(observation.provider_accounts, expected);
         let capacity = observation.runtime_slots;
         assert_eq!(capacity.available_accounts, available);
-        assert_eq!(capacity.inherited_accounts, 3);
+        assert_eq!(capacity.inherited_accounts, 4);
         assert_eq!(capacity.overridden_slots, slots);
 
         for (status, account_ids, ids) in [
@@ -255,7 +279,7 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
             (
                 AccountStatus::RateLimited,
                 None,
-                &["acct_model", "acct_whole"],
+                &["acct_group", "acct_model", "acct_whole"],
             ),
             (AccountStatus::Disabled, None, &["acct_disabled"]),
             // 测票范围与模型限流筛选取交集，统计和容量仍覆盖全池
@@ -275,7 +299,7 @@ async fn account_filters_details_and_dashboard_distinguish_model_limits_from_una
                         group_filter: None,
                         search: None,
                         status: Some(status),
-                        sort: None,
+                        sort: Vec::new(),
                     },
                     gateway_admin::ports::store::AccountListContext {
                         runtime: runtime.clone(),
@@ -349,6 +373,7 @@ async fn import_name_only_overrides_a_single_account_and_keeps_batch_names() {
                     model_access: Default::default(),
                     enabled: true,
                     concurrency_limit: None,
+                    rpm_limit: None,
                     weight: gateway_core::account::AccountWeight::DEFAULT,
                     group_ids: vec![],
                 }),
@@ -377,6 +402,51 @@ async fn import_name_only_overrides_a_single_account_and_keeps_batch_names() {
             );
         }
     }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn manual_proxy_location_keeps_the_last_detection_in_account_details() {
+    use gateway_admin::model::proxies::DetectedProxyLocation;
+    use gateway_core::account::{OutboundProxy, RequestLocation};
+
+    let Some(database) = TestDatabase::create("account_manual_proxy_location").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let id = ProviderAccountId::new("acct_manual_location").unwrap();
+    let mut fixture = account(id.as_str(), "manual-location");
+    fixture.outbound_proxy = Some(OutboundProxy::parse("http://127.0.0.1:19090").unwrap());
+    repository.insert_provider_account(fixture).await.unwrap();
+    let detection = DetectedProxyLocation {
+        location: RequestLocation::default(),
+        exit_ipv4: Some("192.0.2.1".parse().unwrap()),
+        exit_ipv6: None,
+        detected_at: Utc::now(),
+    };
+    sqlx::query(
+        "update outbound_proxies set auto_location=false,
+             location_country='JP', location_region='Tokyo', location_city='Tokyo',
+             location_timezone='Asia/Tokyo', detected_location_json=$2
+         where id=(select outbound_proxy_id from provider_accounts where id=$1)",
+    )
+    .bind(id.as_str())
+    .bind(sqlx::types::Json(&detection))
+    .execute(&database.pool)
+    .await
+    .unwrap();
+
+    let current = repository.get_account(&id).await.unwrap().unwrap();
+    assert_eq!(current.request_location().unwrap().city, "Tokyo");
+    let detail = admin_account_store(&database.pool)
+        .load_account(id.as_str(), Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail.outbound_proxy_summary.unwrap().detected_location,
+        Some(detection)
+    );
     database.close().await;
 }
 
@@ -490,7 +560,53 @@ async fn scoped_account_reads_follow_current_enabled_groups_without_losing_admin
 }
 
 #[tokio::test]
+async fn credential_details_check_provider_and_keep_config_and_credential_revisions_separate() {
+    let Some(database) = TestDatabase::create("account_credential_details").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    let store = admin_account_store(&database.pool);
+    let id = ProviderAccountId::new("acct_details").unwrap();
+    let provider = ProviderKind::new("openai").unwrap();
+    assert!(store.credential_details_by_id(&id).await.unwrap().is_none());
+    repository
+        .insert_provider_account(account(id.as_str(), "user-details"))
+        .await
+        .unwrap();
+    let initial = store
+        .credential_details(&provider, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        initial.config_revision.get(),
+        current_revision(&database.pool).await as u64
+    );
+    assert!(
+        store
+            .credential_details(&ProviderKind::new("xai").unwrap(), &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let revision = repository
+        .compare_and_swap_credentials(credential_update(id.as_str(), 1, "rotated"))
+        .await
+        .unwrap();
+    let current = store.credential_details_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(current.config_revision, initial.config_revision);
+    assert_eq!(current.credential.credential_revision.get(), revision.get());
+    assert_eq!(
+        current.credential,
+        store.load_account_record(&id).await.unwrap().unwrap()
+    );
+    database.close().await;
+}
+
+#[tokio::test]
 async fn lightweight_account_reads_do_not_require_capacity_settings() {
+    use gateway_admin::ports::store::AdminStoreErrorKind;
+
     let Some(database) = TestDatabase::create("account_existence").await else {
         return;
     };
@@ -504,16 +620,28 @@ async fn lightweight_account_reads_do_not_require_capacity_settings() {
         .await
         .unwrap();
     let store = admin_account_store(&database.pool);
+    let id = ProviderAccountId::new("acct_exists").unwrap();
     assert!(store.account_exists("acct_exists").await.unwrap());
     assert!(!store.account_exists("acct_missing").await.unwrap());
     assert_eq!(
-        store
-            .load_account_record(&ProviderAccountId::new("acct_exists").unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
+        store.load_account_record(&id).await.unwrap().unwrap().id,
         "acct_exists"
+    );
+    assert_eq!(
+        store
+            .credential_details_by_id(&id)
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminStoreErrorKind::NotFound
+    );
+    assert_eq!(
+        store
+            .load_account(id.as_str(), Default::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminStoreErrorKind::Unavailable
     );
     assert!(
         store
@@ -562,7 +690,7 @@ async fn account_capacity_should_resolve_limits_for_list_and_detail() {
                         group_filter: None,
                         search: None,
                         status: None,
-                        sort: None,
+                        sort: Vec::new(),
                     },
                     gateway_admin::ports::store::AccountListContext {
                         runtime: runtime.clone(),
@@ -639,7 +767,7 @@ async fn account_search_matches_only_name_and_email_literal_substrings() {
                     group_filter: None,
                     search: Some(search.to_owned()),
                     status: None,
-                    sort: None,
+                    sort: Vec::new(),
                 },
                 Default::default(),
             )
@@ -655,7 +783,7 @@ async fn account_search_matches_only_name_and_email_literal_substrings() {
 }
 
 #[tokio::test]
-async fn directory_orders_by_creation_plan_and_group_names_before_paging() {
+async fn directory_applies_sort_rules_in_priority_order_before_paging() {
     use gateway_admin::ports::{
         provider::{AccountPlan, AccountPlanSort, ProviderAdminRegistry, QuotaPlanFields},
         store::AccountListContext,
@@ -696,6 +824,7 @@ async fn directory_orders_by_creation_plan_and_group_names_before_paging() {
     ] {
         let mut item = account(id, id);
         item.authentication_kind = auth.into();
+        item.enabled = id != "z";
         item.plan_type = plan.map(str::to_owned);
         repository.insert_provider_account(item).await.unwrap();
         sqlx::query(
@@ -735,20 +864,54 @@ async fn directory_orders_by_creation_plan_and_group_names_before_paging() {
     .await
     .unwrap();
 
-    let plan = AccountSortField::PlanType;
-    let groups = AccountSortField::Groups;
+    // 同套餐下 b 的用量高于先入库的 x，停用的 z 用量最高
+    for (id, tokens) in [("x", 10), ("b", 50), ("z", 80)] {
+        seed_model_request(
+            &database.pool,
+            ModelRequestSeed {
+                request_id: id,
+                account_id: id,
+                provider_kind: "openai",
+                model: "gpt-list",
+                total_tokens: tokens,
+                cost_amount: "0",
+                started_at: start,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    use AccountSortField::{Groups, LastUsedAt, Name, PlanType, Status, Usage};
+    use SortDirection::{Asc, Desc};
     for (sort, expected) in [
-        (None, ["z", "y", "x", "a", "b"]),
-        (Some((plan, SortDirection::Asc)), ["y", "z", "x", "b", "a"]),
-        (Some((plan, SortDirection::Desc)), ["a", "b", "x", "z", "y"]),
+        (vec![], ["z", "y", "x", "a", "b"]),
+        (vec![(PlanType, Asc)], ["y", "z", "x", "b", "a"]),
+        (vec![(PlanType, Desc)], ["a", "b", "x", "z", "y"]),
+        (vec![(Groups, Asc)], ["b", "y", "x", "z", "a"]),
+        (vec![(Groups, Desc)], ["a", "z", "x", "y", "b"]),
         (
-            Some((groups, SortDirection::Asc)),
-            ["b", "y", "x", "z", "a"],
+            vec![(Status, Asc), (PlanType, Desc), (Usage, Desc)],
+            ["a", "b", "x", "y", "z"],
         ),
         (
-            Some((groups, SortDirection::Desc)),
-            ["a", "z", "x", "y", "b"],
+            vec![(PlanType, Desc), (Status, Asc), (Usage, Asc)],
+            ["a", "x", "b", "z", "y"],
         ),
+        (
+            vec![
+                (Groups, Asc),
+                (PlanType, Desc),
+                (Usage, Desc),
+                (LastUsedAt, Asc),
+            ],
+            ["b", "x", "y", "z", "a"],
+        ),
+        (
+            vec![(LastUsedAt, Desc), (Usage, Asc)],
+            ["x", "b", "z", "a", "y"],
+        ),
+        (vec![(Status, Asc), (Name, Desc)], ["y", "x", "b", "a", "z"]),
     ] {
         let mut actual = Vec::new();
         for page in 1..=3 {
@@ -762,7 +925,10 @@ async fn directory_orders_by_creation_plan_and_group_names_before_paging() {
                         group_filter: None,
                         search: None,
                         status: None,
-                        sort: sort.map(|(field, direction)| AccountSort { field, direction }),
+                        sort: sort
+                            .iter()
+                            .map(|&(field, direction)| AccountSort { field, direction })
+                            .collect(),
                     },
                     AccountListContext {
                         plan_sort: Some(&plans),
@@ -801,7 +967,7 @@ async fn provider_filter_applies_before_pagination_even_on_an_empty_page() {
         group_filter: None,
         search: None,
         status: None,
-        sort: None,
+        sort: Vec::new(),
     };
     let store = admin_account_store(&database.pool);
     let page = store
@@ -1106,6 +1272,107 @@ async fn authorization_conflict_preserves_accounts_revision_and_audit() {
 }
 
 #[tokio::test]
+async fn reset_credit_guard_excludes_other_instances_and_releases_the_session_on_drop() {
+    let Some(database) = TestDatabase::create("reset_credit_lock").await else {
+        return;
+    };
+    let gateway = admin_account_store(&database.pool);
+    let worker = admin_account_store(&database.pool);
+    let mut first = gateway
+        .try_lock_reset_credit("acct_a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        worker
+            .try_lock_reset_credit("acct_a")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let second = worker
+        .try_lock_reset_credit("acct_b")
+        .await
+        .unwrap()
+        .unwrap();
+    first.check().await.unwrap();
+    // 两个锁会话不能占用测试业务池仅有的两个名额
+    let pooled = tokio::time::timeout(Duration::from_secs(2), database.pool.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(pooled);
+    drop(first);
+    // 专用连接归还时异步清锁，等待同一账号实际可用
+    let mut next = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(guard) = worker.try_lock_reset_credit("acct_a").await.unwrap() {
+                break guard;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    next.check().await.unwrap();
+    drop((next, second));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn reset_credit_session_is_bounded_cleared_before_reuse_and_replaced_after_disconnect() {
+    use gateway_admin::ports::store::AdminStoreErrorKind;
+
+    let Some(database) = TestDatabase::create("reset_credit_session").await else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*database.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let store = admin_account_store(&pool);
+    let owner = |account: &'static str| {
+        sqlx::query_scalar::<_, i32>(
+            "select pid from pg_locks
+             where locktype='advisory' and granted and objsubid=1
+               and database=(select oid from pg_database where datname=current_database())
+               and classid::bigint=((hashtextextended(current_schema() || ':' || $1::text,739223)>>32)&4294967295)
+               and objid::bigint=(hashtextextended(current_schema() || ':' || $1::text,739223)&4294967295)",
+        )
+        .bind(account)
+        .fetch_optional(&database.pool)
+    };
+    let first = store.try_lock_reset_credit("a").await.unwrap().unwrap();
+    let pid = owner("a").await.unwrap().unwrap();
+    assert!(matches!(store.try_lock_reset_credit("b").await,
+        Err(error) if error.kind() == AdminStoreErrorKind::Unavailable));
+    drop(first);
+    let mut second = store.try_lock_reset_credit("b").await.unwrap().unwrap();
+    assert_eq!(owner("b").await.unwrap(), Some(pid));
+    assert_eq!(owner("a").await.unwrap(), None);
+
+    // 只终止本测试独立 schema 中已经持锁的会话
+    let terminated: bool = sqlx::query_scalar("select pg_terminate_backend($1, 2000)")
+        .bind(pid)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+    assert!(terminated);
+    assert_eq!(
+        second.check().await.unwrap_err().kind(),
+        AdminStoreErrorKind::Unavailable
+    );
+    drop(second);
+    let mut recovered = store.try_lock_reset_credit("b").await.unwrap().unwrap();
+    recovered.check().await.unwrap();
+    assert_ne!(owner("b").await.unwrap().unwrap(), pid);
+    drop(recovered);
+    pool.close().await;
+    database.close().await;
+}
+
+#[tokio::test]
 async fn reset_credit_automation_persists_pending_checks_cas_and_follows_account_lifecycle() {
     use gateway_admin::{
         model::reset_credit_automation::*,
@@ -1316,6 +1583,7 @@ async fn platform_icon_is_owned_by_account_and_survives_credential_changes() {
         notes: None,
         enabled: true,
         concurrency_limit: None,
+        rpm_limit: None,
         weight: gateway_core::account::AccountWeight::DEFAULT,
         model_access: None,
         group_ids: vec![],
@@ -1346,6 +1614,7 @@ async fn platform_icon_is_owned_by_account_and_survives_credential_changes() {
             notes: None,
             enabled: true,
             concurrency_limit: None,
+            rpm_limit: None,
             weight: gateway_core::account::AccountWeight::DEFAULT,
             model_access: None,
             group_ids: vec![],
@@ -1486,7 +1755,7 @@ async fn health_holds_filter_before_pagination_and_survive_stale_feedback() {
                 group_filter: None,
                 search: None,
                 status: Some(AccountStatus::Error),
-                sort: None,
+                sort: Vec::new(),
             },
             Default::default(),
         )

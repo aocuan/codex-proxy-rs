@@ -8,13 +8,13 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use thiserror::Error;
 
+use super::cookie::MAX_COOKIES;
 use super::types::{
     CodexAccountProfile, CodexCookie, CodexCredentialData, CodexCredentialPrincipal,
     CodexOAuthCredentialData, CodexOAuthSecret, RuntimeCodexCookie,
 };
 
 const MAX_CREDENTIAL_BYTES: usize = 256 * 1024;
-const MAX_COOKIES: usize = 128;
 
 pub(super) struct OAuthRegistration {
     pub installation_id: String,
@@ -68,16 +68,31 @@ impl CodexRuntimeAuthentication {
         }
     }
 
-    /// 出口、API 地址与 OAuth 路由声明必须来自同一个被选账号
+    /// 账号请求和模型请求共用同一份凭据决定路由
+    pub(super) fn fedramp_routing(&self) -> bool {
+        match self {
+            Self::OAuth(secret) => secret.fedramp_routing(),
+            Self::ApiKey(auth) => {
+                let key = auth.secret.expose_secret();
+                auth.configuration.protocol == super::ApiKeyProtocol::Responses
+                    && (key.starts_with("sk-proj-fedramp-")
+                        || key.starts_with("sk-svcacct-fedramp-"))
+            }
+        }
+    }
+
+    /// 出口、API 地址与路由声明必须来自同一个被选账号
     pub(crate) fn model_client_for_account(
         &self,
         client: &CodexBackendClient,
         account: &ProviderAccount,
     ) -> CodexClientResult<CodexBackendClient> {
-        let client = client.for_account(account)?;
+        let client = client
+            .for_account(account)?
+            .with_fedramp_routing(self.fedramp_routing());
         Ok(match self {
             Self::ApiKey(auth) => client.with_responses_api_base_url(&auth.configuration.base_url),
-            Self::OAuth(secret) => client.with_fedramp_routing(secret.has_fedramp_routing_claim()),
+            Self::OAuth(_) => client,
         })
     }
 
@@ -160,6 +175,7 @@ impl CodexCredentialCodec {
             transport: registration.transport,
             principal,
             installation_id: registration.installation_id,
+            pat_fedramp: secret.pat_fedramp,
             access_token: secret.access_token.expose_secret().to_owned(),
             refresh_token: secret
                 .refresh_token
@@ -176,8 +192,11 @@ impl CodexCredentialCodec {
     }
 
     pub fn encode_complete(
-        data: CodexCredentialData,
+        mut data: CodexCredentialData,
     ) -> Result<PlaintextCredential, CodexCredentialDataError> {
+        if let Some(cookies) = data.cookies_mut() {
+            cookies.retain(CodexCookie::is_credential);
+        }
         validate(&data)?;
         let Value::Object(object) =
             serde_json::to_value(&data).map_err(|_| CodexCredentialDataError::Invalid)?
@@ -198,9 +217,12 @@ impl CodexCredentialCodec {
         credential: &PlaintextCredential,
     ) -> Result<CodexCredentialData, CodexCredentialDataError> {
         let value = Value::Object(credential.expose_to_provider().clone());
-        let data = serde_json::from_value::<CodexCredentialData>(value)
+        let mut data = serde_json::from_value::<CodexCredentialData>(value)
             .map_err(|_| CodexCredentialDataError::Invalid)?;
         validate_size(&data, credential.expose_to_provider())?;
+        if let Some(cookies) = data.cookies_mut() {
+            cookies.retain(CodexCookie::is_credential);
+        }
         validate(&data)?;
         Ok(data)
     }
@@ -243,6 +265,7 @@ impl CodexCredentialData {
             ),
             CodexCredentialData::OAuth(data) => (
                 CodexRuntimeAuthentication::OAuth(CodexOAuthSecret {
+                    pat_fedramp: data.pat_fedramp,
                     access_token: SecretString::from(data.access_token),
                     refresh_token: data.refresh_token.map(SecretString::from),
                     id_token: data.id_token.map(SecretString::from),
@@ -257,18 +280,7 @@ impl CodexCredentialData {
             authentication,
             principal,
             installation_id,
-            cookies: cookies
-                .into_iter()
-                .map(|cookie| RuntimeCodexCookie {
-                    name: cookie.name,
-                    value: SecretString::from(cookie.value),
-                    domain: cookie.domain,
-                    path: cookie.path,
-                    host_only: cookie.host_only,
-                    secure: cookie.secure,
-                    expires_at: cookie.expires_at,
-                })
-                .collect(),
+            cookies: cookies.into_iter().map(RuntimeCodexCookie::from).collect(),
         }
     }
 }
@@ -299,7 +311,9 @@ fn validate(data: &CodexCredentialData) -> Result<(), CodexCredentialDataError> 
                 .ok_or(CodexCredentialDataError::Invalid);
         }
         CodexCredentialData::OAuth(data) => {
-            if data.schema_version != CREDENTIAL_SCHEMA_VERSION {
+            if data.schema_version != CREDENTIAL_SCHEMA_VERSION
+                || (data.pat_fedramp && !data.access_token.starts_with("at-"))
+            {
                 return Err(CodexCredentialDataError::Invalid);
             }
             (&data.installation_id, &data.cookies)
@@ -307,16 +321,7 @@ fn validate(data: &CodexCredentialData) -> Result<(), CodexCredentialDataError> 
     };
     if !valid_installation_id(installation_id)
         || cookies.len() > MAX_COOKIES
-        || cookies.iter().any(|cookie| {
-            cookie.name.is_empty()
-                || cookie.name.len() > 256
-                || cookie.value.is_empty()
-                || cookie.value.len() > 16 * 1024
-                || cookie.name.chars().any(char::is_control)
-                || cookie.value.chars().any(char::is_control)
-                || cookie.domain.chars().any(char::is_control)
-                || cookie.path.chars().any(char::is_control)
-        })
+        || cookies.iter().any(|cookie| !cookie.valid_fields())
     {
         return Err(CodexCredentialDataError::Invalid);
     }

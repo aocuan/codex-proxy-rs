@@ -32,6 +32,7 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
             refresh_margin_seconds,
             refresh_concurrency: 2,
             max_concurrent_per_account: 3,
+            max_rpm_per_account: 0,
             max_waiting_per_key: 0,
             max_waiting_per_account: 0,
             key_queue_timeout_seconds: 30,
@@ -627,7 +628,7 @@ async fn retry_limits_default_and_updates_reach_the_runtime_snapshot() {
 
 #[tokio::test]
 async fn openai_request_settings_round_trip_into_snapshot() {
-    use gateway_core::settings::OpenAiRequestCountry;
+    use gateway_core::settings::{OpenAiCorrelationScope, OpenAiRequestCountry};
     use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
     let Some(database) = TestDatabase::create("openai_request_settings").await else {
         return;
@@ -654,20 +655,38 @@ async fn openai_request_settings_round_trip_into_snapshot() {
         OpenAiRequestCountry::Default {}
     );
 
-    for (enabled, country) in [
+    assert_eq!(
+        initial.settings.openai_request_settings().correlation_scope,
+        OpenAiCorrelationScope::ClientAccount
+    );
+    for (enabled, country, correlation_scope) in [
         (
             true,
             OpenAiRequestCountry::Custom {
                 country: "CA".into(),
             },
+            OpenAiCorrelationScope::ClientKey,
         ),
-        (true, OpenAiRequestCountry::FollowLocation {}),
-        (false, OpenAiRequestCountry::Passthrough {}),
-        (false, OpenAiRequestCountry::Default {}),
+        (
+            true,
+            OpenAiRequestCountry::FollowLocation {},
+            OpenAiCorrelationScope::ClientAccount,
+        ),
+        (
+            false,
+            OpenAiRequestCountry::Passthrough {},
+            OpenAiCorrelationScope::ClientKey,
+        ),
+        (
+            false,
+            OpenAiRequestCountry::Default {},
+            OpenAiCorrelationScope::ClientAccount,
+        ),
     ] {
         let mut update = settings_with_margin(600);
         let headers = gateway_core::settings::OpenAiRequestSettings {
             request_country: country.clone(),
+            correlation_scope,
             oauth_guardian_review_model: enabled,
             residency: enabled.then(|| "us".to_owned()),
             account_routing_override: enabled.then(|| "us_cr".to_owned()),
@@ -751,6 +770,7 @@ async fn concurrency_queue_settings_round_trip_into_the_runtime_snapshot() {
     );
     let mut update = settings_with_margin(1234);
     update.values.max_concurrent_per_account = 7;
+    update.values.max_rpm_per_account = 29;
     update.values.refresh_concurrency = 12;
     update.values.max_waiting_per_key = 5;
     update.values.max_waiting_per_account = 7;
@@ -779,6 +799,8 @@ async fn concurrency_queue_settings_round_trip_into_the_runtime_snapshot() {
         .await
         .unwrap();
     let snapshot_values = serde_json::to_value(&snapshot.settings).unwrap();
+    assert_eq!(settings.values.max_rpm_per_account, 29);
+    assert_eq!(snapshot_values["max_rpm_per_account"], 29);
     assert_eq!(
         (
             snapshot_values["max_concurrent_per_account"]

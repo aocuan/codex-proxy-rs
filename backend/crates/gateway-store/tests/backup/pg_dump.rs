@@ -55,6 +55,7 @@ async fn dump_process_lifecycle() {
             mode,
             "test-password",
             database.pool.clone(),
+            crate::postgres::observability_query_budget(),
         )
     };
 
@@ -89,6 +90,7 @@ async fn dump_process_lifecycle() {
         "success",
         "test-password",
         database.pool.clone(),
+        crate::postgres::observability_query_budget(),
     )
     .dump(request("oversized"))
     .await
@@ -162,6 +164,7 @@ async fn cleanup_reports_failure_and_still_removes_the_other_archive() {
         sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/unused")
             .unwrap(),
+        crate::postgres::observability_query_budget(),
     );
     adapter.cleanup_staging("missing").await.unwrap();
     std::fs::create_dir(staging.partial_path("blocked")).unwrap();
@@ -173,6 +176,7 @@ async fn cleanup_reports_failure_and_still_removes_the_other_archive() {
 
 fn request(backup_id: &str) -> DumpRequest {
     DumpRequest {
+        staging_id: backup_id.to_owned(),
         backup_id: backup_id.to_owned(),
         cancellation: CancellationToken::new(),
     }

@@ -19,9 +19,11 @@ use gateway_core::task::{
 use gateway_host::workers::{WorkerStartError, WorkerSupervisor};
 use tokio::sync::Notify;
 
-const ACTIVE_KINDS: [WorkerKind; 12] = [
+const ACTIVE_KINDS: [WorkerKind; 14] = [
     WorkerKind::OAuthRefresh,
     WorkerKind::QuotaCatalogHealth,
+    WorkerKind::ProviderRuntime,
+    WorkerKind::SharedCacheSync,
     WorkerKind::RuntimeSnapshotReconciliation,
     WorkerKind::RuntimeChangeSubscription,
     WorkerKind::StaleModelRequestRecovery,
@@ -514,6 +516,31 @@ async fn long_cycle_renews_leader_lease_before_ttl() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_keeps_renewing_while_the_last_cycle_finishes() {
+    let leases = Arc::new(FakeLeasePort::default());
+    let task = lease_aware_task(&leases);
+    let supervisor = supervisor();
+    supervisor
+        .start(
+            target_plan(task.clone(), renewal_schedule()),
+            leases.clone(),
+            Arc::new(RecordingDiagnostics::default()),
+        )
+        .unwrap();
+    task.entered.notified().await;
+    let shutdown = supervisor.shutdown(Duration::from_secs(1));
+    tokio::pin!(shutdown);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    tokio::time::advance(Duration::from_millis(10)).await;
+    yield_until(|| leases.renewal_count(&target_worker()) >= 1).await;
+    assert!(lock_unpoisoned(&leases.active_guards).contains(&target_worker()));
+    task.release.notify_one();
+    shutdown.await;
+    assert!(task.completed.load(Ordering::SeqCst));
+    assert!(lock_unpoisoned(&leases.active_guards).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_signals_the_cycle_while_lease_renewal_is_pending() {
     let leases = Arc::new(FakeLeasePort::default());
     leases.renew_script(target_worker(), [RenewStep::Pending]);
@@ -880,10 +907,12 @@ fn complete_plan(mut custom: Vec<WorkerContribution>) -> Vec<WorkerContribution>
             ));
         }
     }
-    custom.push(WorkerContribution::Disabled {
-        kind: WorkerKind::OpsFlush,
-        reason: WorkerDisabledReason::NoBufferedOpsEvents,
-    });
+    if !present.contains(&WorkerKind::OpsFlush) {
+        custom.push(WorkerContribution::Disabled {
+            kind: WorkerKind::OpsFlush,
+            reason: WorkerDisabledReason::NoBufferedOpsEvents,
+        });
+    }
     custom
 }
 
@@ -1112,9 +1141,16 @@ impl DaemonTask for ControlledDaemon {
 }
 
 fn daemon_plan(task: impl DaemonTask + 'static) -> Vec<WorkerContribution> {
+    daemon_plan_for(
+        WorkerId::try_new(WorkerKind::Backup, "backup").unwrap(),
+        task,
+    )
+}
+
+fn daemon_plan_for(id: WorkerId, task: impl DaemonTask + 'static) -> Vec<WorkerContribution> {
     complete_plan(vec![WorkerContribution::Registration(
         WorkerRegistration::try_new(
-            WorkerId::try_new(WorkerKind::Backup, "backup").unwrap(),
+            id,
             WorkerRunnable::Daemon {
                 restart: DaemonRestartPolicy::try_new(
                     Duration::from_millis(10),
@@ -1126,6 +1162,37 @@ fn daemon_plan(task: impl DaemonTask + 'static) -> Vec<WorkerContribution> {
         )
         .unwrap(),
     )])
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_restart_backoff_runs_only_flush_tasks_with_cancellation() {
+    for kind in [WorkerKind::OpsFlush, WorkerKind::Backup] {
+        let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = supervisor();
+        let id = WorkerId::try_new(kind, "test").unwrap();
+        let task = ControlledDaemon {
+            contexts: contexts.clone(),
+            commands: tokio::sync::Mutex::new(receiver),
+        };
+        supervisor
+            .start(
+                daemon_plan_for(id.clone(), task),
+                Arc::new(FakeLeasePort::default()),
+                Arc::new(RecordingDiagnostics::default()),
+            )
+            .unwrap();
+        commands.send(DaemonCommand::Fail).unwrap();
+        yield_until(|| task_health(&supervisor, &id).state == WorkerRuntimeState::BackingOff).await;
+        supervisor.shutdown(Duration::from_secs(1)).await;
+        let runs = lock_unpoisoned(&contexts);
+        assert_eq!(runs.len(), if kind == WorkerKind::OpsFlush { 2 } else { 1 });
+        assert!(runs.iter().all(|run| run.cancellation().is_cancelled()));
+        assert_eq!(
+            task_health(&supervisor, &id).state,
+            WorkerRuntimeState::Stopped
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

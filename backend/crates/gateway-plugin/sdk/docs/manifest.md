@@ -34,7 +34,7 @@
 | 版本字段 | 当前值 | 对应合同 |
 | --- | --- | --- |
 | `manifestVersion` / `manifest_schema_versions` | `2` | 插件清单格式 |
-| `package.protocolVersion` / `protocol_versions` | `7` | 插件进程 RPC 封装，不是 OpenAI 或 xAI 的业务协议 |
+| `package.protocolVersion` / `protocol_versions` | `9` | [插件进程 RPC 封装](../README.md#帧与会话) |
 | `contributes.<capability>.version` / `capabilities[].versions` | 见[扩展项简写](#扩展项简写) | 指定扩展能力的行为合同 |
 | 宿主声明的 `schema_version` | `2` | 宿主兼容声明自身的格式 |
 
@@ -57,7 +57,7 @@ CLI 按 SDK 合同校验声明。安装包清单拒绝未知字段，并校验�
 
 | 能力 | 当前版本 |
 | --- | --- |
-| `middleware` | `6` |
+| `middleware` | `7` |
 | `scheduler` | `4` |
 | `upstream_adapter` | `5` |
 | `frontend_authentication`、`model_router`、`model_catalog`、`retry_policy`、`observer`、`management` | `2` |
@@ -71,7 +71,7 @@ CLI 按 SDK 合同校验声明。安装包清单拒绝未知字段，并校验�
     "management": { "version": 2 },
     "command_line": {},
     "middleware": {
-      "version": 6,
+      "version": 7,
       "stages": ["request"],
       "inputFormats": ["openai"],
       "outputFormats": ["openai"]
@@ -101,7 +101,7 @@ capability 固定并由工具生成：
 
 ```json
 {
-  "version": 6,
+  "version": 7,
   "stages": ["http", "request", "attempt", "websocket"],
   "inputFormats": ["http", "openai", "websocket"],
   "outputFormats": ["http", "openai", "websocket"],

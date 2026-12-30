@@ -74,6 +74,7 @@ impl ExecutionRequestMetadata {
             return;
         };
         // 执行入口可以是内部调用，客户端来源仍属于原始入口快照
+        let request = request.facts();
         self.client_ip = request.client_ip;
         self.user_agent = request
             .headers
@@ -415,6 +416,11 @@ pub trait ExecutionSession: Send {
 }
 
 pub trait ExecutionService: Send + Sync {
+    /// 在冻结入口中间件与每轮长连接设置前核对配置
+    fn confirm_configuration(&self) -> BoxFuture<'_, Result<(), GatewayError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// 未就绪时管理与健康接口仍可运行，模型认证按既有路径报告不可用
     fn request_settings(&self) -> Option<RequestSettings> {
         None
@@ -565,6 +571,13 @@ pub trait ClientKeyVerifier: Send + Sync {
         &self,
         plaintext: &str,
     ) -> Result<ClientApiKeyId, ClientAuthenticationError>;
+
+    fn verify_current_client_key<'a>(
+        &'a self,
+        plaintext: &'a str,
+    ) -> BoxFuture<'a, Result<ClientApiKeyId, ClientAuthenticationError>> {
+        Box::pin(async move { self.verify_client_key(plaintext) })
+    }
 }
 
 /// 成功认证后的 API Key 使用事实接收器

@@ -78,14 +78,49 @@ pub trait ProviderAccountAdminRepository: Send + Sync {
 
 #[derive(Clone)]
 pub struct PgProviderAccountRepository {
+    pub(super) scheduling_reads: std::sync::Arc<crate::postgres::admission_reads::AdmissionReads>,
     pub(crate) pool: PgPool,
     protection: Option<std::sync::Arc<dyn gateway_core::provider_ports::ProviderCooldownPort>>,
 }
 
 impl PgProviderAccountRepository {
+    pub(super) async fn import_with_task(
+        &self,
+        command: ImportProviderAccounts,
+        task: Option<gateway_admin::model::import_tasks::ImportTaskClaim>,
+    ) -> StoreResult<ProviderAccountAdminImport> {
+        let mut transaction = self.pool.begin().await.map_err(|source| {
+            postgres_unavailable("begin provider account admin import", source)
+        })?;
+        let result = async {
+            let imported =
+                import_provider_accounts_in_transaction(&mut transaction, command).await?;
+            if let Some(claim) = task {
+                crate::postgres::import_tasks::commit_item(
+                    &mut transaction,
+                    &claim,
+                    &imported.account_ids,
+                )
+                .await?;
+            }
+            Ok(imported)
+        }
+        .await;
+        let imported =
+            finish_admin_transaction(transaction, result, "provider account admin import").await?;
+        use futures::{StreamExt as _, stream};
+        stream::iter(&imported.credential_revisions)
+            .for_each_concurrent(32, |(account, revision)| {
+                self.advance_protection_revision(account, *revision)
+            })
+            .await;
+        Ok(imported)
+    }
+
     #[must_use]
-    pub const fn new(pool: PgPool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self {
+            scheduling_reads: Default::default(),
             pool,
             protection: None,
         }
@@ -99,8 +134,8 @@ impl PgProviderAccountRepository {
         self
     }
 
-    pub(super) async fn load_export_records(
-        &self,
+    pub(super) async fn load_scoped_records(
+        executor: impl sqlx::PgExecutor<'_>,
         provider_kind: &str,
         ids: &[String],
         authentication_kinds: Option<&[&str]>,
@@ -109,40 +144,32 @@ impl PgProviderAccountRepository {
             .bind(ids)
             .bind(provider_kind)
             .bind(authentication_kinds)
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
-            .map_err(|source| postgres_unavailable("export provider accounts", source))?;
+            .map_err(|source| postgres_unavailable("load scoped provider accounts", source))?;
         rows.into_iter().map(account_record_from_row).collect()
     }
 
-    pub(super) async fn list_provider_account_summaries(
+    pub(super) async fn list_provider_account_rows(
         &self,
+        select: &'static str,
         provider_kind: Option<&str>,
         include_disabled: bool,
         account_ids: Option<&[&str]>,
         omissions: Option<&gateway_core::account::AccountCatalogOmissions>,
-    ) -> StoreResult<Vec<ProviderAccountSummary>> {
-        let mut query = sqlx::QueryBuilder::<Postgres>::new(
-            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
-                    upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, account_health, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
-                    credential_observed_at, quota_access_state, quota_evidence,
-                    quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
-                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
-             from provider_accounts
-             left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
-               on outbound_proxy_id = location_proxy_id
-             where true",
-        );
+    ) -> StoreResult<Vec<sqlx::postgres::PgRow>> {
+        let mut query = sqlx::QueryBuilder::<Postgres>::new(select);
         if let Some(provider_kind) = provider_kind {
-            query.push(" and provider_kind = ").push_bind(provider_kind);
+            query
+                .push(" and a.provider_kind = ")
+                .push_bind(provider_kind);
         }
         if !include_disabled {
-            query.push(" and enabled");
+            query.push(" and a.enabled");
         }
         if let Some(account_ids) = account_ids {
             query
-                .push(" and id = any(")
+                .push(" and a.id = any(")
                 .push_bind(account_ids)
                 .push("::text[])");
         }
@@ -157,19 +184,31 @@ impl PgProviderAccountRepository {
                 .iter()
                 .map(|id| id.as_str())
                 .collect::<Vec<_>>();
-            query.push(" and not exists (select 1 from provider_account_model_catalogs c
-                where c.account_id=provider_accounts.id and c.credential_revision=provider_accounts.credential_revision
-                and c.plan_type is not distinct from provider_accounts.plan_type and c.document_hash=any(")
-                .push_bind(hashes).push("::bytea[]) and c.observed_at <= ").push_bind(DateTime::<Utc>::from(omit.as_of))
-                .push(" and not (c.account_id=any(").push_bind(exceptions).push("::text[])))");
+            query
+                .push(
+                    " and not exists (select 1 from provider_account_model_catalogs c
+                where c.account_id=a.id and c.credential_revision=a.credential_revision
+                and c.plan_type is not distinct from a.plan_type and c.document_hash=any(",
+                )
+                .push_bind(hashes)
+                .push("::bytea[]) and c.observed_at <= ")
+                .push_bind(DateTime::<Utc>::from(omit.as_of))
+                .push(" and not (c.account_id=any(")
+                .push_bind(exceptions)
+                .push("::text[])))");
         }
-        query.push(" order by provider_kind, name, id");
-        let rows = query
-            .build()
-            .fetch_all(&self.pool)
+        query.push(" order by a.provider_kind, a.name, a.id");
+        let mut connection = crate::timing::observe("pg_accounts_acquire", self.pool.acquire())
             .await
-            .map_err(|source| postgres_unavailable("list provider accounts", source))?;
-        rows.into_iter().map(account_summary_from_row).collect()
+            .map_err(|source| {
+                postgres_unavailable("acquire provider account connection", source)
+            })?;
+        crate::timing::observe(
+            "pg_accounts_query",
+            query.build().fetch_all(&mut *connection),
+        )
+        .await
+        .map_err(|source| postgres_unavailable("list provider accounts", source))
     }
 
     /// PostgreSQL 已提交的凭据结果不能因可丢失运行态失败而回报未提交
@@ -196,16 +235,46 @@ impl PgProviderAccountRepository {
     }
 }
 
+pub(super) async fn load_account_row<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+    select: &'static str,
+    id: &str,
+) -> StoreResult<Option<sqlx::postgres::PgRow>> {
+    require_nonempty(ENTITY, "id", id)?;
+    sqlx::query(select)
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+        .map_err(|source| postgres_unavailable("load provider account", source))
+}
+
+pub(super) async fn load_account_summary<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+    id: &str,
+) -> StoreResult<Option<ProviderAccountSummary>> {
+    load_account_row(executor, ACCOUNT_SUMMARY_BY_ID, id)
+        .await?
+        .map(account_summary_from_row)
+        .transpose()
+}
+
+pub(super) async fn load_core_account<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+    id: &str,
+) -> StoreResult<Option<CoreProviderAccount>> {
+    load_account_row(executor, CORE_ACCOUNT_BY_ID, id)
+        .await?
+        .map(core_account_from_row)
+        .transpose()
+}
+
 #[async_trait]
 impl ProviderAccountRepository for PgProviderAccountRepository {
     async fn load_provider_account(&self, id: &str) -> StoreResult<Option<ProviderAccountRecord>> {
-        require_nonempty(ENTITY, "id", id)?;
-        let row = sqlx::query(ACCOUNT_SELECT)
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|source| postgres_unavailable("load provider account", source))?;
-        row.map(account_record_from_row).transpose()
+        load_account_row(&self.pool, ACCOUNT_SELECT, id)
+            .await?
+            .map(account_record_from_row)
+            .transpose()
     }
 
     async fn list_plugin_accounts(
@@ -220,27 +289,13 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         if limit <= 0 {
             return Err(invalid("plugin account page limit must be positive"));
         }
-        let rows = sqlx::query(
-            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
-                    upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, account_health, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
-                    credential_observed_at, quota_access_state, quota_evidence,
-                    quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
-                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
-               from provider_accounts
-               left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
-                 on outbound_proxy_id = location_proxy_id
-              where ($1::text is null or provider_kind = $1)
-                and ($2::text is null or id > $2)
-              order by id
-              limit $3",
-        )
-        .bind(provider_kind)
-        .bind(cursor)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|source| postgres_unavailable("list plugin accounts", source))?;
+        let rows = sqlx::query(PLUGIN_ACCOUNTS_SELECT)
+            .bind(provider_kind)
+            .bind(cursor)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|source| postgres_unavailable("list plugin accounts", source))?;
         rows.into_iter().map(account_summary_from_row).collect()
     }
 
@@ -249,8 +304,17 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         provider_kind: Option<&str>,
         include_disabled: bool,
     ) -> StoreResult<Vec<ProviderAccountSummary>> {
-        self.list_provider_account_summaries(provider_kind, include_disabled, None, None)
-            .await
+        self.list_provider_account_rows(
+            ACCOUNT_SUMMARY_SELECT,
+            provider_kind,
+            include_disabled,
+            None,
+            None,
+        )
+        .await?
+        .into_iter()
+        .map(account_summary_from_row)
+        .collect()
     }
 
     async fn insert_provider_account(&self, account: NewProviderAccount) -> StoreResult<()> {
@@ -274,11 +338,11 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
                outbound_proxy_url, outbound_proxy_id, id, provider_kind, name, email, upstream_user_id,
                upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
                has_refresh_token, access_token_expires_at, next_refresh_at, enabled,
-               concurrency_limit, weight, model_access_json, credential_state, provider_quota_json,
+               concurrency_limit, rpm_limit, weight, model_access_json, credential_state, provider_quota_json,
                credential_observed_at, quota_access_observed_at, quota_observed_at, created_at, updated_at
              ) values (
                $18, $19, $1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $13,
-               $14, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $16, null, $17, null, null, now(), greatest(now(), $17)
+               $14, $21, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $16, null, $17, null, null, now(), greatest(now(), $17)
              )",
         )
         .bind(account.id)
@@ -301,6 +365,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
         .bind(account.outbound_proxy.as_ref().map(|proxy| proxy.expose_url()))
         .bind(proxy_id)
         .bind(account.model_access.as_ref().map(sqlx::types::Json))
+        .bind(account.rpm_limit.map(i64::from))
         .execute(&mut *transaction)
         .await
         .map_err(|source| postgres_unavailable("insert provider account", source))?;
@@ -345,6 +410,7 @@ impl ProviderAccountRepository for PgProviderAccountRepository {
             "update provider_accounts
              set quota_warmup_state = case when $7 then quota_warmup_state else '{}'::jsonb end, quota_warmup_revision = provider_accounts.quota_warmup_revision + 1, provider_quota_json = case when $7 then provider_quota_json else null end, quota_paused = case when $7 then quota_paused else false end,
                  quota_observed_at = case when $7 then quota_observed_at else null end,
+                 quota_group_limited_until = case when $7 then quota_group_limited_until else null end,
                  provider_credentials_json = $3,
                  credential_revision = credential_revision + 1,
                  has_refresh_token = $4,
@@ -469,9 +535,8 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
     ) -> StoreResult<Vec<ProviderAccountRecord>> {
         scope.validate()?;
         validate_admin_account_ids(&account_ids)?;
-        let records = self
-            .load_export_records(&scope.provider_kind, &account_ids, None)
-            .await?;
+        let records =
+            Self::load_scoped_records(&self.pool, &scope.provider_kind, &account_ids, None).await?;
         if records.len() != account_ids.len() {
             return Err(invalid(
                 "one or more exported accounts are missing or outside the Provider scope",
@@ -484,19 +549,7 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
         &self,
         command: ImportProviderAccounts,
     ) -> StoreResult<ProviderAccountAdminImport> {
-        let mut transaction = self.pool.begin().await.map_err(|source| {
-            postgres_unavailable("begin provider account admin import", source)
-        })?;
-        let result = import_provider_accounts_in_transaction(&mut transaction, command).await;
-        let imported =
-            finish_admin_transaction(transaction, result, "provider account admin import").await?;
-        use futures::{StreamExt as _, stream};
-        stream::iter(&imported.credential_revisions)
-            .for_each_concurrent(32, |(account, revision)| {
-                self.advance_protection_revision(account, *revision)
-            })
-            .await;
-        Ok(imported)
+        self.import_with_task(command, None).await
     }
 
     async fn rotate_provider_account(
@@ -552,11 +605,14 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
             changed.extend(update_provider_accounts_scheduling_in_transaction(
                 &mut transaction,
                 &command.account_ids,
-                command.enabled,
-                command.concurrency_limit,
-                command.weight,
-                command.model_access.as_ref(),
-                command.outbound_proxy.as_ref(),
+                SchedulingUpdate {
+                    enabled: command.enabled,
+                    concurrency_limit: command.concurrency_limit,
+                    rpm_limit: command.rpm_limit,
+                    weight: command.weight,
+                    model_access: command.model_access.as_ref(),
+                    outbound_proxy: command.outbound_proxy.as_ref(),
+                },
             )
             .await?);
             if let Some(enabled) = command.auto_use_quota_credits {
@@ -613,7 +669,7 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                          when access_token_expires_at <= now() then null
                          else access_token_expires_at
                      end,
-                     provider_quota_json = null, quota_paused = false, quota_warmup_state = '{}'::jsonb, quota_warmup_revision = provider_accounts.quota_warmup_revision + 1,
+                     provider_quota_json = null, quota_group_limited_until = null, quota_paused = false, quota_warmup_state = '{}'::jsonb, quota_warmup_revision = provider_accounts.quota_warmup_revision + 1,
                      quota_observed_at = null,
                      quota_access_state = 'allowed',
                      quota_evidence = null,
@@ -796,11 +852,11 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            outbound_proxy_url, outbound_proxy_id, id, provider_kind, name, email, upstream_user_id,
            upstream_account_id, plan_type, authentication_kind, provider_credentials_json, credential_revision,
            has_refresh_token, access_token_expires_at, next_refresh_at, enabled,
-           concurrency_limit, weight, model_access_json, credential_state, provider_quota_json,
+           concurrency_limit, rpm_limit, weight, model_access_json, credential_state, provider_quota_json,
            credential_observed_at, quota_access_observed_at, quota_observed_at, created_at, updated_at
          ) values (
            $18, $19, $1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $13,
-           $14, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $16, null, $17, null, null, now(), greatest(now(), $17)
+           $14, $22, $15, coalesce($20, '{\"mode\":\"all\",\"models\":[]}'::jsonb), $16, null, $17, null, null, now(), greatest(now(), $17)
          )
          on conflict (
            provider_kind,
@@ -823,8 +879,8 @@ pub(crate) async fn upsert_provider_account_in_transaction(
            next_refresh_at = excluded.next_refresh_at,
            enabled = excluded.enabled,
            credential_state = excluded.credential_state,
-           (provider_quota_json, quota_observed_at) = (
-               select provider_accounts.provider_quota_json, provider_accounts.quota_observed_at
+           (provider_quota_json, quota_observed_at, quota_group_limited_until) = (
+               select provider_accounts.provider_quota_json, provider_accounts.quota_observed_at, provider_accounts.quota_group_limited_until
                where provider_accounts.quota_paused or excluded.outbound_proxy_url is null
                   or provider_accounts.outbound_proxy_url is not distinct from excluded.outbound_proxy_url
            ),
@@ -856,6 +912,7 @@ pub(crate) async fn upsert_provider_account_in_transaction(
     .bind(proxy_id)
     .bind(account.model_access.as_ref().map(sqlx::types::Json))
     .bind(account.preserve_catalog_etag.is_some())
+    .bind(account.rpm_limit.map(i64::from))
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| {
@@ -897,7 +954,7 @@ pub(crate) async fn upsert_provider_account_in_transaction(
         if !carried {
             sqlx::query("update provider_accounts set
                 plan_type = $2,
-                provider_quota_json = null, quota_paused = false, quota_warmup_state = '{}'::jsonb,
+                provider_quota_json = null, quota_group_limited_until = null, quota_paused = false, quota_warmup_state = '{}'::jsonb,
                 quota_access_state = 'unknown', quota_evidence = null, quota_access_observed_at = null,
                 quota_reset_at = null, quota_exhaustion_deadline = null, quota_limit_window_minutes = null,
                 quota_observed_at = null where id = $1")
@@ -938,6 +995,7 @@ pub(crate) async fn rotate_provider_account_in_transaction(
              account_health = case when $11 then null else account_health end,
              quota_paused = case when $18 then quota_paused else false end,
              quota_observed_at = case when $18 then quota_observed_at else null end,
+             quota_group_limited_until = case when $18 then quota_group_limited_until else null end,
              quota_access_state = case when $11 then 'unknown' else quota_access_state end,
              quota_evidence = case when $11 then null else quota_evidence end,
              quota_access_observed_at = case when $11 then null else quota_access_observed_at end,
@@ -1024,15 +1082,28 @@ pub(crate) async fn rotate_provider_account_in_transaction(
     Revision::new(to_u64(next)?)
 }
 
-pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
-    transaction: &mut Transaction<'_, Postgres>,
-    account_ids: &[String],
+struct SchedulingUpdate<'a> {
     enabled: Option<bool>,
     concurrency_limit: Option<Option<AccountConcurrencyLimit>>,
+    rpm_limit: Option<Option<u32>>,
     weight: Option<AccountWeight>,
-    model_access: Option<&gateway_core::account::AccountModelAccess>,
-    outbound_proxy: Option<&gateway_admin::model::proxies::AccountProxySelection>,
+    model_access: Option<&'a gateway_core::account::AccountModelAccess>,
+    outbound_proxy: Option<&'a gateway_admin::model::proxies::AccountProxySelection>,
+}
+
+async fn update_provider_accounts_scheduling_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    account_ids: &[String],
+    update: SchedulingUpdate<'_>,
 ) -> StoreResult<Vec<String>> {
+    let SchedulingUpdate {
+        enabled,
+        concurrency_limit,
+        rpm_limit,
+        weight,
+        model_access,
+        outbound_proxy,
+    } = update;
     let (proxy_id, proxy) = match outbound_proxy {
         Some(selection) => {
             super::super::proxies::resolve_proxy_selection(transaction, selection).await?
@@ -1042,19 +1113,21 @@ pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
     // 只把发生变化的列名交给审计，代理地址在数据库内比较
     let (updated, changed) = sqlx::query_as::<_, (i64, Vec<String>)>(
         "with saved as (update provider_accounts
-         set enabled = coalesce($2, enabled), concurrency_limit = case when $9 then $3 else concurrency_limit end, weight = coalesce($4, weight), updated_at = greatest(now(), updated_at),
-             (provider_quota_json, quota_observed_at) = (
-                 select provider_quota_json, quota_observed_at
+         set enabled = coalesce($2, enabled), concurrency_limit = case when $9 then $3 else concurrency_limit end,
+             rpm_limit = case when $10 then $11 else rpm_limit end, weight = coalesce($4, weight), updated_at = greatest(now(), updated_at),
+             (provider_quota_json, quota_observed_at, quota_group_limited_until) = (
+                 select provider_quota_json, quota_observed_at, quota_group_limited_until
                  where quota_paused or not $5 or outbound_proxy_url is not distinct from $6
              ),
              outbound_proxy_url = case when $5 then $6 else outbound_proxy_url end,
              outbound_proxy_id = case when $5 then $7 else outbound_proxy_id end,
              model_access_json = coalesce($8, model_access_json)
          where id = any($1::text[])
-         returning id, enabled, concurrency_limit, weight, model_access_json, outbound_proxy_id, outbound_proxy_url)
+         returning id, enabled, concurrency_limit, rpm_limit, weight, model_access_json, outbound_proxy_id, outbound_proxy_url)
          select count(*), array_remove(array[
              case when bool_or(a.enabled is distinct from s.enabled) then 'enabled' end,
              case when bool_or(a.concurrency_limit is distinct from s.concurrency_limit) then 'concurrency_limit' end,
+             case when bool_or(a.rpm_limit is distinct from s.rpm_limit) then 'rpm_limit' end,
              case when bool_or(a.weight is distinct from s.weight) then 'weight' end,
              case when bool_or(a.model_access_json is distinct from s.model_access_json) then 'model_access' end,
              case when bool_or(a.outbound_proxy_id is distinct from s.outbound_proxy_id
@@ -1071,6 +1144,8 @@ pub(crate) async fn update_provider_accounts_scheduling_in_transaction(
     .bind(proxy_id)
     .bind(model_access.map(sqlx::types::Json))
     .bind(concurrency_limit.is_some())
+    .bind(rpm_limit.is_some())
+    .bind(rpm_limit.flatten().map(i64::from))
     .fetch_one(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("set provider accounts state in admin transaction", source))?;
@@ -1241,11 +1316,14 @@ pub(super) async fn import_provider_accounts_in_transaction(
         update_provider_accounts_scheduling_in_transaction(
             transaction,
             &unique_ids,
-            Some(settings.enabled),
-            Some(settings.concurrency_limit),
-            Some(settings.weight),
-            settings.model_access.as_ref(),
-            None,
+            SchedulingUpdate {
+                enabled: Some(settings.enabled),
+                concurrency_limit: Some(settings.concurrency_limit),
+                rpm_limit: settings.rpm_limit,
+                weight: Some(settings.weight),
+                model_access: settings.model_access.as_ref(),
+                outbound_proxy: None,
+            },
         )
         .await?;
         replace_account_group_assignments_in_transaction(
@@ -1318,11 +1396,14 @@ pub(super) async fn rotate_provider_account_admin_in_transaction(
         update_provider_accounts_scheduling_in_transaction(
             transaction,
             ids,
-            Some(settings.enabled),
-            Some(settings.concurrency_limit),
-            Some(settings.weight),
-            settings.model_access.as_ref(),
-            settings.outbound_proxy.as_ref(),
+            SchedulingUpdate {
+                enabled: Some(settings.enabled),
+                concurrency_limit: Some(settings.concurrency_limit),
+                rpm_limit: settings.rpm_limit,
+                weight: Some(settings.weight),
+                model_access: settings.model_access.as_ref(),
+                outbound_proxy: settings.outbound_proxy.as_ref(),
+            },
         )
         .await?;
         replace_account_group_assignments_in_transaction(transaction, ids, &settings.group_ids)
@@ -1355,28 +1436,12 @@ impl PgProviderAccountRepository {
             .iter()
             .map(AccountGroupId::as_str)
             .collect::<Vec<_>>();
-        let rows = sqlx::query(
-            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, notes, email, upstream_user_id,
-                    upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
-                    access_token_expires_at, next_refresh_at, enabled, account_health, quota_settings, quota_paused, auto_use_quota_credits, concurrency_limit, weight, model_access_json, credential_state,
-                    credential_observed_at, quota_access_state, quota_evidence,
-                    quota_access_observed_at, quota_reset_at, quota_exhaustion_deadline, quota_limit_window_minutes,
-                    quota_observed_at, last_error_reason, last_error_message, created_at, updated_at
-               from provider_accounts
-               left join (select id as location_proxy_id, enabled as proxy_enabled, max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone from outbound_proxies) proxy_location
-                 on outbound_proxy_id = location_proxy_id
-              where id = any($1::text[]) and exists (
-                select 1 from account_group_accounts membership
-                join account_groups account_group on account_group.id = membership.account_group_id
-                where membership.provider_account_id = provider_accounts.id
-                  and account_group.enabled and account_group.id = any($2::text[])
-              ) order by id",
-        )
-        .bind(account_ids)
-        .bind(group_ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|source| postgres_unavailable("load account summaries", source))?;
+        let rows = sqlx::query(GROUP_ACCOUNTS_SELECT)
+            .bind(account_ids)
+            .bind(group_ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|source| postgres_unavailable("load account summaries", source))?;
         rows.into_iter().map(account_summary_from_row).collect()
     }
 }
@@ -1437,8 +1502,8 @@ where
     let merge_base = observation.merge_base;
     let result = sqlx::query(
         "update provider_accounts
-             set provider_quota_json = $3, quota_observed_at = $4,
-                 account_health = coalesce($16, account_health),
+             set provider_quota_json = $3, quota_observed_at = $4, quota_group_limited_until = $16,
+                 account_health = coalesce($17, account_health),
                  quota_paused = $10,
                  plan_type = coalesce($9, plan_type),
                  quota_access_state = case
@@ -1491,6 +1556,7 @@ where
     .bind(merge_base.and_then(|base| base.observed_at).map(DateTime::<Utc>::from))
     .bind(state.limit_window_minutes().map(i32::from))
     .bind(state.exhaustion_deadline().map(DateTime::<Utc>::from))
+    .bind(state.group_limited_until().map(DateTime::<Utc>::from))
     .bind(health.map(sqlx::types::Json))
     .execute(executor)
     .await

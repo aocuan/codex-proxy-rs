@@ -185,10 +185,19 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
     let mut request_count = 0_u64;
     let mut replay = ConnectionReplaySnapshot::default();
     let mut response_control = ResponseControl::default();
+    let draining = lifecycle.draining();
 
     loop {
+        if draining.is_cancelled() {
+            connection.close_for_drain().await;
+            break;
+        }
         let event = tokio::select! {
+            () = draining.cancelled() => continue,
             event = connection.next_event() => {
+                if draining.is_cancelled() {
+                    continue;
+                }
                 let Some(event) = event else { break };
                 event
             }
@@ -282,14 +291,12 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
         let preparation = async {
             // 握手的显式改写可继承，Key 策略与宿主设置仍在每轮执行前刷新
             let mut client = client.clone();
+            execution.confirm_configuration().await?;
             let current = execution.request_settings();
             if let Some(settings) = client.request_settings().or(current.as_ref()) {
-                let current = current.as_ref().ok_or_else(|| {
-                    gateway_core::error::GatewayError::new(
-                        gateway_core::error::GatewayErrorKind::Internal,
-                        "Gateway configuration is unavailable.",
-                    )
-                })?;
+                let current = current.as_ref().ok_or_else(
+                    gateway_core::error::GatewayError::runtime_configuration_unavailable,
+                )?;
                 let rebased = settings.rebase(current.snapshot()).map_err(|_| {
                     gateway_core::error::GatewayError::new(
                         gateway_core::error::GatewayErrorKind::InvalidRequest,
@@ -409,7 +416,7 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
                     started
                         .session
                         .trace()
-                        .capture("client.request.body", &body);
+                        .capture_request("client.request.body", &body);
                     execution_response(started, capture_for_terminal, validation_for_terminal).await
                 })
             }),
@@ -477,7 +484,7 @@ fn trace_rejected_request(
         "client.connection",
         serde_json::json!({"connectionId": connection_id}),
     );
-    trace.capture("client.request.body", payload.as_bytes());
+    trace.capture_request("client.request.body", payload.as_bytes());
     trace.record(
         "client.request.rejected",
         serde_json::json!({

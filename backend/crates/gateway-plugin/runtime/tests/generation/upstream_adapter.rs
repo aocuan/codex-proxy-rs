@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures::{StreamExt as _, future::BoxFuture};
 use gateway_admin::model::plugins::instances::{PluginCapabilityBinding, PluginFailurePolicy};
@@ -89,7 +90,7 @@ impl UpstreamAccountConnection for Account {
 fn configuration(base: &str, streaming: bool) -> Value {
     json!({
         "upstream_registration":{"adapters":[{"id":"example","provider":"openai","base_url":format!("{base}/adapter/"),"paths":[{"path":"responses","purpose":"inference"}],"authentication_kinds":["oauth"],"account_ids":[],"transport":if streaming {"http_sse"} else {"http_json"},"protocol":"openai"}]},
-        "upstream_callbacks":[{"method":if streaming {"host.upstream.http.do_stream"} else {"host.upstream.http.do"},"params":{"method":"POST","path":"responses","headers":[["content-type",b"application/json".to_vec()]]},"body":"request"}],
+        "upstream_callbacks":[{"method":if streaming {"host.upstream.http.do_stream"} else {"host.upstream.http.do"},"params":{"method":"POST","path":"responses","headers":[["content-type",STANDARD.encode("application/json")]]},"body":"request"}],
         "upstream_events":[
             {"event":{"facts":[{"type":"started","id":"response-one","model":"native-model"}]}},
             {"event":{"facts":[{"type":"usage","usage":{"input_tokens":7,"output_tokens":2}},{"type":"completed","id":"response-one","model":"native-model","reason":"stop"}]},"wire":if streaming {"sse"} else {"http"},"continuation":{"scope":"persisted","upstream_response_id":"private-upstream-id","state":{"cursor":"opaque"}}}
@@ -722,7 +723,7 @@ async fn adapter_preserves_observation_updates_and_measures_only_real_output() {
             {"type":"content_added","index":0,"kind":"reasoning"}]},
          "observation":{"transport":"http_sse","http_version":"HTTP/2","status_code":200,
             "request_id":"upstream-494",
-            "client_headers":[{"name":"x-bytes","value":[255]},{"name":"x-bytes","value":[254]}],
+            "client_headers":[{"name":"x-bytes","value":"/w=="},{"name":"x-bytes","value":"/g=="}],
             "provider_metadata":"{ \"future\": 1e3 }","timings":{"connect_ms":5,"headers_ms":8}}},
         {"event":{"facts":[{"type":"reasoning_delta","index":0,"text":""}]}},
         {"event":{"facts":[{"type":"reasoning_delta","index":0,"text":"thinking"}]}},
@@ -824,12 +825,12 @@ async fn managed_http_preserves_byte_headers_trailers_and_version_for_plugins() 
             .collect();
         assert_eq!(observations[0]["http_version"], "HTTP/1.1");
         let headers = observations[0]["headers"].as_array().unwrap();
-        assert!(headers.contains(&json!(["x-bytes", [255]])));
-        assert!(headers.contains(&json!(["x-bytes", b"other".to_vec()])));
+        assert!(headers.contains(&json!(["x-bytes", "/w=="])));
+        assert!(headers.contains(&json!(["x-bytes", STANDARD.encode("other")])));
         let trailers = &observations.last().unwrap()["trailers"];
         assert_eq!(
             trailers,
-            &json!([["x-tail", [254]], ["x-tail", b"final".to_vec()]])
+            &json!([["x-tail", "/g=="], ["x-tail", STANDARD.encode("final")]])
         );
         drop(stream);
         drop(generation);
@@ -890,12 +891,13 @@ async fn adapter_failure_preserves_upstream_diagnostics_and_native_feedback() {
         .mount(&server)
         .await;
     let mut config = configuration(&server.uri(), false);
+    let message = format!("fixture rate limit {}", "x".repeat(64 * 1024));
     config["upstream_events"] = json!([{
         "event": {"facts": []},
         "observation":{"transport":"http_json","status_code":429,"timings":{"upstream_response_ms":230}},
         "failure": {
             "kind": "rate_limited", "status": 429, "retry_after_ms": 1500,
-            "message": "fixture rate limit", "code": "rate_limit_exceeded"
+            "message": message, "code": "rate_limit_exceeded"
         }
     }]);
     let (cache, _, runtime) = setup(config).await;
@@ -917,13 +919,21 @@ async fn adapter_failure_preserves_upstream_diagnostics_and_native_feedback() {
         "rate_limit_exceeded"
     );
     assert_eq!(error.retry_after(), Some(Duration::from_millis(1500)));
+    assert_eq!(
+        error.client_visible_upstream_error().unwrap().message(),
+        message
+    );
+    assert_eq!(
+        error.upstream_failure_fields().unwrap().message.as_deref(),
+        Some(message.as_str())
+    );
     let observations = error.take_atomic_client_events();
     let observation = observations[0].response_observation().unwrap();
     assert_eq!(observation.status_code(), Some(429));
     assert_eq!(observation.timings().upstream_response_ms, Some(230));
     let snapshot = error.stable_snapshot();
     let raw: Value = serde_json::from_str(snapshot.raw_upstream_error().unwrap().as_str()).unwrap();
-    assert_eq!(raw["message"], "fixture rate limit");
+    assert_eq!(raw["message"], message);
     assert_eq!(raw["code"], "rate_limit_exceeded");
     assert_eq!(raw["status"], 429);
     let diagnostic = snapshot.diagnostic().unwrap();
@@ -1021,6 +1031,10 @@ async fn adapter_replay_requires_a_single_managed_http_rejection_before_output()
         }
         if scenario == "wrong_kind" {
             failure["failure"]["kind"] = json!("unavailable");
+        }
+        if scenario == "text" {
+            // 长错误仍保留分类，但已有部分输出时不能据此重放请求
+            failure["failure"]["message"] = json!("x".repeat(64 * 1024 + 1));
         }
         if scenario == "failure_wire" {
             failure["wire"] = json!("http");
@@ -1168,7 +1182,7 @@ async fn adapter_overrides_auth_headers_and_rejects_stale_continuation() {
 
     let mut config = configuration(&server.uri(), false);
     config["upstream_callbacks"][0]["params"]["headers"] =
-        json!([["Authorization", b"injected".to_vec()]]);
+        json!([["Authorization", STANDARD.encode("injected")]]);
     let (cache, _, runtime) = setup(config).await;
     let generation = ExtensionPreparationPort::prepare(&runtime, ConfigRevision::new(1).unwrap())
         .await
@@ -1469,7 +1483,7 @@ async fn websocket_continuation_reuses_exact_connection_and_consumes_each_handle
         handshakes[0]["headers"]
             .as_array()
             .unwrap()
-            .contains(&json!(["x-bytes", b"handshake-value".to_vec()]))
+            .contains(&json!(["x-bytes", STANDARD.encode("handshake-value")]))
     );
 
     let error = execute(
@@ -1507,7 +1521,8 @@ async fn websocket_adapter_can_send_while_a_read_callback_is_pending() {
             socket.next().await.unwrap().unwrap(),
             Message::Text("control".into())
         );
-        socket.send(Message::Text("{}".into())).await.unwrap();
+        let payload = format!("{{}}{}", " ".repeat(1024 * 1024));
+        socket.send(Message::Text(payload.into())).await.unwrap();
         assert!(socket.next().await.is_none_or(|result| result.is_err()));
     });
     let mut config = configuration(&base, false);
@@ -1516,7 +1531,7 @@ async fn websocket_adapter_can_send_while_a_read_callback_is_pending() {
     config["upstream_callbacks"] = json!([
         {"method":"host.upstream.websocket.open","params":{"path":"responses","headers":[]}},
         [
-            {"method":"host.upstream.websocket.read","params":{}},
+            {"method":"host.upstream.websocket.read","params":{}, "expected_payload_bytes":1024 * 1024 + 2},
             {"method":"host.upstream.websocket.send","params":{"kind":"text"},"body":"control"}
         ]
     ]);

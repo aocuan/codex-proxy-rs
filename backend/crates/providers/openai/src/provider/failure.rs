@@ -219,7 +219,7 @@ impl ReplayBoundary {
 }
 
 pub(super) struct OpenAiFailureContext<'a> {
-    pub(super) authentication: &'a crate::credential::CodexRuntimeAuthentication,
+    pub(super) lease: &'a crate::credential::CodexCredentialLease,
     pub(super) client: &'a CodexBackendClient,
     pub(super) selector: &'a CodexCredentialSelector,
     pub(super) quota: &'a Arc<CodexCredentialQuotaService>,
@@ -428,7 +428,8 @@ pub(super) async fn apply_failure(
             .selector
             .record_failure(
                 account,
-                context.authentication,
+                context.lease.authentication(),
+                context.lease.cloudflare_cookies(),
                 account_failure,
                 failure.error_message.clone(),
             )
@@ -450,6 +451,7 @@ pub(super) async fn apply_failure(
             .selector
             .capture_response_cookies(
                 account,
+                context.lease.cloudflare_cookies(),
                 failure
                     .response_origin
                     .as_ref()
@@ -866,7 +868,6 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         }
         CredentialSelectionError::Store(_) => Some("account_store_unavailable"),
         CredentialSelectionError::Coordinator(_) => Some("account_coordinator_unavailable"),
-        CredentialSelectionError::CookiePolicy(_) => Some("account_cookie_policy_rejected"),
         CredentialSelectionError::PolicyUnavailable => Some("account_policy_unavailable"),
         CredentialSelectionError::PolicyFiltered => Some("account_policy_filtered"),
         _ => None,
@@ -885,6 +886,10 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         }
         CredentialSelectionError::SessionBound(error) => {
             selection_failure(error).with_retry_prohibited()
+        }
+        CredentialSelectionError::AdmissionUnavailable(_) => {
+            return provider_error(ProviderErrorKind::ProviderInfrastructureUnavailable, UpstreamSendState::NotSent)
+                .with_retry_prohibited();
         }
         CredentialSelectionError::QueueRejected(error) => {
             provider_error(error.provider_kind(), UpstreamSendState::NotSent)
@@ -966,8 +971,7 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         CredentialSelectionError::InvalidCredential(_)
         | CredentialSelectionError::RevisionConflict(_)
         | CredentialSelectionError::Store(_)
-        | CredentialSelectionError::Coordinator(_)
-        | CredentialSelectionError::CookiePolicy(_) => provider_error(
+        | CredentialSelectionError::Coordinator(_) => provider_error(
             ProviderErrorKind::ProviderInfrastructureUnavailable,
             UpstreamSendState::NotSent,
         ),

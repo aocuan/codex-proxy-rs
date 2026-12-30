@@ -18,13 +18,6 @@ struct CreditState {
 }
 
 impl CreditWindow {
-    pub(super) fn maximum_bytes(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .maximum_bytes
-    }
-
     pub(super) fn grant(&self, bytes: u32, frames: u32) -> Result<(), SessionError> {
         if bytes == 0 || frames == 0 {
             return Err(SessionError::Protocol);
@@ -49,11 +42,37 @@ impl CreditWindow {
         Ok(())
     }
 
-    pub(super) async fn initial_window(
-        &self,
+    // 只有信用不足才计时，避免每个可直接发送的分片读取系统时钟
+    async fn wait(
+        changed: impl Future<Output = ()>,
         deadline: &CallDeadline,
         cancellation: &CallCancellation,
-    ) -> Result<u64, SessionError> {
+    ) -> Result<(), SessionError> {
+        let started = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(SessionError::Cancelled),
+            () = deadline.wait() => Err(SessionError::Timeout),
+            () = changed => Ok(()),
+        };
+        if let Some(started) = started {
+            tracing::trace!(
+                event = "plugin.rpc.credit_wait",
+                wait_us = started.elapsed().as_micros() as u64,
+                interrupted = result.is_err(),
+                "插件流信用等待结束"
+            );
+        }
+        result
+    }
+
+    /// 分片必须能在初始窗口内独立发出，后续信用只补回已消费的分片
+    pub(super) async fn fragment_limit(
+        &self,
+        configured: usize,
+        deadline: &CallDeadline,
+        cancellation: &CallCancellation,
+    ) -> Result<usize, SessionError> {
         loop {
             let changed = self.changed.notified();
             {
@@ -62,15 +81,12 @@ impl CreditWindow {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if state.bytes > 0 && state.frames > 0 {
-                    return Ok(state.maximum_bytes);
+                    return Ok(
+                        configured.min(usize::try_from(state.maximum_bytes).unwrap_or(usize::MAX))
+                    );
                 }
             }
-            tokio::select! {
-                biased;
-                () = cancellation.cancelled() => return Err(SessionError::Cancelled),
-                () = deadline.wait() => return Err(SessionError::Timeout),
-                () = changed => {}
-            }
+            Self::wait(changed, deadline, cancellation).await?;
         }
     }
 
@@ -96,12 +112,7 @@ impl CreditWindow {
                     return Ok(());
                 }
             }
-            tokio::select! {
-                biased;
-                () = cancellation.cancelled() => return Err(SessionError::Cancelled),
-                () = deadline.wait() => return Err(SessionError::Timeout),
-                () = changed => {}
-            }
+            Self::wait(changed, deadline, cancellation).await?;
         }
     }
 }

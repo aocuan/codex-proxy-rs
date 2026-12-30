@@ -5,7 +5,7 @@ mod outbound;
 use gateway_plugin_sdk::{
     Capability, Stage,
     call::middleware::{
-        MiddlewareBodyDisposition, MiddlewareBodyFrame, MiddlewareBodyFraming,
+        AccountRelation, MiddlewareBodyDisposition, MiddlewareBodyFrame, MiddlewareBodyFraming,
         MiddlewareBodyHandle, MiddlewareBodyReadResult, MiddlewareHeader, MiddlewareHeaderMutation,
         MiddlewareMount, MiddlewareNextRequest, MiddlewareNextResponse, MiddlewareRequestBody,
         MiddlewareRequestHead, MiddlewareResponseBody, MiddlewareResponseHead, MiddlewareTransport,
@@ -59,6 +59,7 @@ fn middleware_request_keeps_body_out_of_json_and_rejects_unknown_fields() {
         provider: Some("openai".into()),
         model: Some("gpt-5".into()),
         account_id: Some("account-1".into()),
+        account_relation: AccountRelation::Same,
         headers: vec![MiddlewareHeader {
             name: "x-feature".into(),
             value: b"enabled".to_vec(),
@@ -66,17 +67,14 @@ fn middleware_request_keeps_body_out_of_json_and_rejects_unknown_fields() {
     };
     let wire = serde_json::to_value(&request).unwrap();
     assert_eq!(wire["mount"], "attempt");
+    assert_eq!(wire["account_relation"], "same");
+    let mut missing = wire.clone();
+    missing.as_object_mut().unwrap().remove("account_relation");
+    assert!(serde_json::from_value::<MiddlewareRequestHead>(missing).is_err());
     assert_eq!(wire["transport"], "http_sse");
-    assert_eq!(
-        wire["headers"][0]["value"],
-        json!([101, 110, 97, 98, 108, 101, 100])
-    );
+    assert_eq!(wire["headers"][0]["value"], "ZW5hYmxlZA==");
     assert!(wire.get("body").is_none());
-    assert!(serde_json::from_value::<MiddlewareRequestHead>(wire.clone()).is_ok());
-
-    let mut unknown = wire;
-    unknown["credential_revision"] = json!(7);
-    assert!(serde_json::from_value::<MiddlewareRequestHead>(unknown).is_err());
+    super::assert_rejects_unknown_field::<MiddlewareRequestHead>(wire);
 }
 
 #[test]
@@ -102,23 +100,29 @@ fn next_distinguishes_preserve_from_replace_empty_and_uses_incremental_headers()
             },
             MiddlewareHeaderMutation::Append {
                 name: "x-new".into(),
-                value: b"new".to_vec(),
+                value: vec![0, 255],
             },
         ],
         body: MiddlewareRequestBody::Replace,
         capabilities: None,
     };
+    let wire = serde_json::to_value(&replace).unwrap();
     assert_eq!(
-        serde_json::to_value(replace).unwrap(),
+        wire,
         json!({
             "protocol":"xai",
             "header_mutations":[
                 {"operation":"remove","name":"x-old"},
-                {"operation":"append","name":"x-new","value":[110,101,119]}
+                {"operation":"append","name":"x-new","value":"AP8="}
             ],
             "body":"replace"
         })
     );
+    assert!(serde_json::from_value::<MiddlewareNextRequest>(wire).unwrap() == replace);
+    for value in [json!([0, 255]), json!("AP8"), json!("!")] {
+        let append = json!({"operation":"append", "name":"x-new", "value":value});
+        assert!(serde_json::from_value::<MiddlewareHeaderMutation>(append).is_err());
+    }
 }
 
 #[test]
@@ -135,9 +139,13 @@ fn response_body_modes_distinguish_transfer_empty_and_plugin_stream() {
         headers: Vec::new(),
         body: Some(handle.clone()),
     };
-    let next_wire = serde_json::to_value(next).unwrap();
-    assert_eq!(next_wire["body"]["framing"], "sse_event");
-    assert!(next_wire.get("usage").is_none());
+    assert_eq!(
+        serde_json::to_value(next).unwrap(),
+        json!({
+            "response":"opaque-response","protocol":"openai","status":200,"headers":[],
+            "body":{"handle":"opaque-response-body","framing":"sse_event"}
+        })
+    );
 
     let pass_through = MiddlewareResponseHead {
         response: Some("opaque-response".into()),
@@ -147,14 +155,11 @@ fn response_body_modes_distinguish_transfer_empty_and_plugin_stream() {
         body: MiddlewareResponseBody::PassThrough { body: handle },
     };
     let mut extra = serde_json::to_value(&pass_through).unwrap();
+    assert_eq!(extra["body"]["kind"], "pass_through");
     extra["plugin_extra"] = json!(true);
     extra["body"]["plugin_extra"] = json!(true);
     extra["body"]["body"]["plugin_extra"] = json!(true);
     assert!(serde_json::from_value::<MiddlewareResponseHead>(extra).unwrap() == pass_through);
-    assert_eq!(
-        serde_json::to_value(pass_through).unwrap()["body"]["kind"],
-        "pass_through"
-    );
     assert_eq!(
         serde_json::to_value(MiddlewareResponseBody::Empty).unwrap(),
         json!({"kind":"empty"})

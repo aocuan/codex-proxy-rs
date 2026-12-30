@@ -148,22 +148,7 @@ async fn real_http_plugin_rewrites_full_request_without_eager_body_reads() {
             Ok(response)
         })
     });
-    let response = plan
-        .handle_http(
-            core::Context {
-                plugin_instance_id: None,
-                call_id: "http-call".into(),
-                parent_call_id: None,
-                extensions: Default::default(),
-                plan: None,
-                request_id: "http-request".into(),
-                cancellation: CancellationToken::new(),
-            },
-            request,
-            next,
-        )
-        .await
-        .unwrap();
+    let response = plan.handle_http(context(), request, next).await.unwrap();
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(response.headers()["x-http-plugin"], "active");
     assert_eq!(response.extensions().get::<u32>(), Some(&456));
@@ -200,22 +185,7 @@ async fn real_http_plugin_maps_stream_and_preserves_trailers() {
             Ok(core::Response::new(body))
         })
     });
-    let response = plan
-        .handle_http(
-            core::Context {
-                plugin_instance_id: None,
-                call_id: "http-call".into(),
-                parent_call_id: None,
-                extensions: Default::default(),
-                plan: None,
-                request_id: "http-stream".into(),
-                cancellation: CancellationToken::new(),
-            },
-            request,
-            next,
-        )
-        .await
-        .unwrap();
+    let response = plan.handle_http(context(), request, next).await.unwrap();
     let body = response.into_body().collect().await.unwrap();
     assert_eq!(body.trailers().unwrap().get_all("x-end").iter().count(), 2);
     assert_eq!(body.to_bytes(), "FIRSTSECOND");
@@ -307,7 +277,8 @@ async fn http_paths_scope_short_circuits_timeouts_and_failed_startup() {
 }
 
 #[tokio::test]
-async fn transformed_http_body_respects_a_smaller_host_credit_window() {
+async fn transformed_http_body_keeps_read_boundaries_and_trailers_with_a_small_buffer() {
+    const CHUNK: usize = 256 * 1024;
     let (_cache, runtime, generation, plan) = http_plugin_with_limits(
         "map",
         RpcLimits {
@@ -323,32 +294,33 @@ async fn transformed_http_body_respects_a_smaller_host_credit_window() {
         .unwrap();
     let next = compose(Vec::new(), |_: core::Request| {
         Box::pin(async {
-            // 单个源帧大于窗口，HTTP 转换应按可用信用拆分，而不要求业务更改源帧大小
-            Ok(core::Response::new(
-                http_body_util::Full::new(Bytes::from(vec![b'a'; 65536]))
-                    .map_err(|never| match never {})
-                    .boxed_unsync(),
-            ))
+            let mut trailers = ::http::HeaderMap::new();
+            trailers.insert("x-end", "complete".parse().unwrap());
+            let body = StreamBody::new(futures::stream::iter([
+                Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![b'a'; CHUNK + 1]))),
+                Ok(Frame::trailers(trailers)),
+            ]))
+            .map_err(|error| Box::new(error) as _)
+            .boxed_unsync();
+            Ok(core::Response::new(body))
         })
     });
-    let response = plan
-        .handle_http(
-            core::Context {
-                plugin_instance_id: None,
-                call_id: "http-call".into(),
-                parent_call_id: None,
-                extensions: Default::default(),
-                plan: None,
-                request_id: "small-window".into(),
-                cancellation: CancellationToken::new(),
-            },
-            request,
-            next,
-        )
+    let response = plan.handle_http(context(), request, next).await.unwrap();
+    let mut body = response.into_body();
+    for length in [CHUNK, 1] {
+        let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(bytes.len(), length);
+        assert!(bytes.iter().all(|byte| *byte == b'A'));
+    }
+    let trailers = body
+        .frame()
         .await
+        .unwrap()
+        .unwrap()
+        .into_trailers()
         .unwrap();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body, Bytes::from(vec![b'A'; 65536]));
+    assert_eq!(trailers["x-end"], "complete");
+    assert!(body.frame().await.is_none());
     drop(plan);
     drop(generation);
     runtime.shutdown().await;
@@ -390,19 +362,7 @@ async fn real_http_plugin_transforms_upload_with_early_and_late_response_headers
         });
         let response = tokio::time::timeout(
             Duration::from_secs(5),
-            plan.handle_http(
-                core::Context {
-                    plugin_instance_id: None,
-                    call_id: "http-call".into(),
-                    parent_call_id: None,
-                    extensions: Default::default(),
-                    plan: None,
-                    request_id: "upload".into(),
-                    cancellation: CancellationToken::new(),
-                },
-                request,
-                next,
-            ),
+            plan.handle_http(context(), request, next),
         )
         .await
         .unwrap()
@@ -462,19 +422,7 @@ async fn early_rejection_does_not_wait_for_or_mask_an_unconsumed_upload() {
     });
     let response = tokio::time::timeout(
         Duration::from_secs(5),
-        plan.handle_http(
-            core::Context {
-                plugin_instance_id: None,
-                call_id: "http-call".into(),
-                parent_call_id: None,
-                extensions: Default::default(),
-                plan: None,
-                request_id: "upload-rejected".into(),
-                cancellation: CancellationToken::new(),
-            },
-            request,
-            next,
-        ),
+        plan.handle_http(context(), request, next),
     )
     .await
     .unwrap()
@@ -528,13 +476,8 @@ async fn dropping_or_cancelling_a_response_releases_its_active_upload() {
         let response = plan
             .handle_http(
                 core::Context {
-                    plugin_instance_id: None,
-                    call_id: "http-call".into(),
-                    parent_call_id: None,
-                    extensions: Default::default(),
-                    plan: None,
-                    request_id: "cancel-upload".into(),
                     cancellation: cancellation.clone(),
+                    ..context()
                 },
                 request,
                 compose(Vec::new(), |request: core::Request| {
@@ -718,7 +661,7 @@ async fn benchmark_http_request(
         runtime: Some(settings.clone()),
         timeout: None,
     });
-    let entry = Arc::new(gateway_core::engine::extensions::RequestContext {
+    let entry = gateway_core::engine::extensions::RequestFacts {
         method: request.method().to_string(),
         uri: request.uri().to_string(),
         http_version: format!("{:?}", request.version()),
@@ -734,7 +677,8 @@ async fn benchmark_http_request(
             .collect(),
         peer_addr: None,
         client_ip: None,
-    });
+    }
+    .freeze();
     let next = compose(Vec::new(), |request: core::Request| {
         Box::pin(async { Ok(core::Response::new(request.into_body())) })
     });

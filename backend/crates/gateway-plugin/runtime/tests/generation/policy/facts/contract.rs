@@ -16,11 +16,14 @@ async fn reading_websocket_facts_preserves_original_text_and_opaque_messages() {
             vec!["openai".into()],
         )]),
     );
-    let (_cache, runtime) = setup_package(vec![InstanceFixture {
+    let (_cache, runtime) = setup_package_with_limits(vec![InstanceFixture {
         id: "facts-reader",
         configuration: serde_json::json!({"mode":"facts", "attempt":true, "facts_marker":marker}),
         bindings: vec![binding(MIDDLEWARE_CONTRIBUTION, "attempt", 0, PluginFailurePolicy::Reject)],
-    }], package).await;
+    }], package, RpcLimits {
+        maximum_buffered_body_bytes: 1024,
+        ..Default::default()
+    }).await;
     let generation = prepare(&runtime).await;
     let plan = runtime
         .execution_registry()
@@ -33,7 +36,7 @@ async fn reading_websocket_facts_preserves_original_text_and_opaque_messages() {
             "[".repeat(140),
             "]".repeat(140)
         ),
-        "future non-JSON text".to_owned(),
+        "future non-JSON text".repeat(256),
     ];
     let events: Vec<_> = messages
         .iter()
@@ -259,7 +262,7 @@ async fn facts_are_readable_without_replacing_or_duplicating_the_original_execut
     assert_eq!(facts["costs"][1]["total"]["amount"], "0.0000000456");
     assert_eq!(
         facts["observation"]["client_headers"][0]["value"],
-        serde_json::json!(b"fixture=secret".to_vec())
+        STANDARD.encode(b"fixture=secret")
     );
     assert_eq!(
         facts["observation"]["provider_metadata"],

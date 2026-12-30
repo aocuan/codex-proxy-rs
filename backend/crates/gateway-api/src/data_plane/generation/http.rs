@@ -40,8 +40,8 @@ use crate::data_plane::error::{
 };
 use crate::data_plane::headers::forwardable_response_headers;
 use crate::data_plane::middleware::{
-    ExpectedBody, PendingExecution, RequestInput, StreamDelivery, cancel_and_detach_session,
-    error_response, finalize_session, into_http_response, invoke_request,
+    ExpectedBody, PendingExecution, RequestInput, RequestInvocation, StreamDelivery,
+    cancel_and_detach_session, error_response, finalize_session, into_http_response,
     pending_execution_response, request_parts, wrap_response_body,
 };
 use crate::data_plane::service::DataPlaneService;
@@ -104,7 +104,6 @@ pub(crate) async fn execute_prepared_generation(
         ClientTransport::HttpJson
     };
     let model_hint = Some(generation.model.clone());
-    let execution = service.execution();
     let request_id = prepared.request_id().clone();
     let cancellation = prepared.cancellation();
     let execution_entered = Arc::new(AtomicBool::new(false));
@@ -142,12 +141,15 @@ pub(crate) async fn execute_prepared_generation(
         headers: encode_headers(&middleware_headers),
         body: middleware_body,
     };
-    let terminal_service = service.clone();
-    let validation = GenerationValidationFacts::new(protocol);
+    let invocation = RequestInvocation::new(service.execution().as_ref(), prepared);
+    // 原生 Responses 流只在可能改写或撤权时需要跟踪校验事实和已交付的响应 ID
+    let validation = (!stream
+        || protocol != GenerationEndpoint::Responses
+        || invocation.has_middleware()
+        || authorization.is_some())
+    .then(|| GenerationValidationFacts::new(protocol));
     let terminal_validation = validation.clone();
-    let middleware = invoke_request(
-        execution,
-        prepared,
+    let middleware = invocation.invoke(
         input,
         Box::new(move |prepared, request| {
             Box::pin(async move {
@@ -179,7 +181,7 @@ pub(crate) async fn execute_prepared_generation(
                 }
                 let connection_guard = if stream {
                     Some(
-                        terminal_service
+                        service
                             .try_register_connection()
                             .map_err(|_| MiddlewareError::Fault)?,
                     )
@@ -187,7 +189,7 @@ pub(crate) async fn execute_prepared_generation(
                     None
                 };
                 terminal_entered.store(true, Ordering::Relaxed);
-                let started = terminal_service
+                let started = service
                     .start_prepared_generation(prepared, decoded, transport, endpoint)
                     .await
                     .map_err(MiddlewareError::Gateway)?;
@@ -207,7 +209,7 @@ pub(crate) async fn execute_prepared_generation(
                 started
                     .session
                     .trace()
-                    .capture("client.request.body", &request_body);
+                    .capture_request("client.request.body", &request_body);
                 if let Some(admitted) = admitted {
                     let _ = admitted.send(started.session.response_commit());
                 }
@@ -396,7 +398,7 @@ impl MiddlewareBody for AuthorizedResponseBody {
 async fn execution_middleware_response(
     started: StartedExecution,
     connection_guard: Option<Box<dyn ConnectionGuard>>,
-    validation: GenerationValidationFacts,
+    validation: Option<GenerationValidationFacts>,
     protocol: GenerationEndpoint,
 ) -> Result<MiddlewareResponse, MiddlewareError> {
     let StartedExecution {
@@ -413,7 +415,7 @@ async fn execution_middleware_response(
 
 async fn buffered_execution_middleware_response(
     session: Box<dyn ExecutionSession>,
-    validation: GenerationValidationFacts,
+    validation: Option<GenerationValidationFacts>,
     protocol: GenerationEndpoint,
 ) -> Result<MiddlewareResponse, MiddlewareError> {
     let mut execution = PendingExecution::new(session);
@@ -442,7 +444,9 @@ async fn buffered_execution_middleware_response(
             return guarded_http_response(execution, response, protocol).await;
         }
     };
-    validation.observe_buffered(&events, &encoded);
+    if let Some(validation) = validation {
+        validation.observe_buffered(&events, &encoded);
+    }
     let session = execution
         .session_mut()
         .ok_or(MiddlewareError::InvalidState)?;
@@ -465,7 +469,7 @@ async fn buffered_execution_middleware_response(
 async fn streaming_execution_middleware_response(
     session: Box<dyn ExecutionSession>,
     connection_guard: Option<Box<dyn ConnectionGuard>>,
-    validation: GenerationValidationFacts,
+    validation: Option<GenerationValidationFacts>,
     protocol: GenerationEndpoint,
 ) -> Result<MiddlewareResponse, MiddlewareError> {
     let mut body = StreamingExecutionBody::new(session, connection_guard, validation, protocol);
@@ -490,14 +494,14 @@ async fn streaming_execution_middleware_response(
 
 fn validated_middleware_response(
     response: MiddlewareResponse,
-    facts: GenerationValidationFacts,
+    facts: Option<GenerationValidationFacts>,
     streaming: bool,
     protocol: GenerationEndpoint,
 ) -> MiddlewareResponse {
-    if !(200..300).contains(&response.status_code()) {
-        // 非成功响应沿用通用 SinglePayload 边界，不能套用成功 Responses 终态状态机
+    // 非成功响应沿用通用 SinglePayload 边界，不能套用成功 Responses 终态状态机
+    let Some(facts) = facts.filter(|_| (200..300).contains(&response.status_code())) else {
         return response;
-    }
+    };
     wrap_response_body(response, |body| {
         Box::new(ValidatedGenerationBody {
             inner: Some(body),
@@ -691,7 +695,7 @@ struct StreamingExecutionBody {
     session: Option<Box<dyn ExecutionSession>>,
     encoder: GenerationEncoder,
     protocol: GenerationEndpoint,
-    validation: GenerationValidationFacts,
+    validation: Option<GenerationValidationFacts>,
     pending: VecDeque<MiddlewareFrame>,
     awaiting_terminal_eof: bool,
     output_finished: bool,
@@ -704,7 +708,7 @@ impl StreamingExecutionBody {
     fn new(
         session: Box<dyn ExecutionSession>,
         connection_guard: Option<Box<dyn ConnectionGuard>>,
-        validation: GenerationValidationFacts,
+        validation: Option<GenerationValidationFacts>,
         protocol: GenerationEndpoint,
     ) -> Self {
         Self {
@@ -770,9 +774,12 @@ impl StreamingExecutionBody {
                 }
                 Err(error) => return Err(error),
             };
-            let mut encoded = VecDeque::new();
+            // 复用已排空的队列，终态 EOF 复核通过后再交付整批
+            let mut encoded = std::mem::take(&mut self.pending);
             for event in coordinated.into_provider_events() {
-                self.validation.observe_event(&event);
+                if let Some(validation) = &self.validation {
+                    validation.observe_event(&event);
+                }
                 let transformed = self.transformed_pending || event.middleware_transformed();
                 let frames = self.encoder.push_sse(&event);
                 if frames.is_empty() {

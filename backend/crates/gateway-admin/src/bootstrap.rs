@@ -120,6 +120,7 @@ async fn initialize_inner(
         backup_ports.dump(),
         backup_ports.object_store(),
     )
+    .with_owner(store.instance_id.clone())
     .with_timezone(timezone);
     let evaluations = Arc::new(
         evaluation::EvaluationService::new(
@@ -172,7 +173,11 @@ async fn initialize_inner(
             upstream_info.clone(),
         )
     });
-    let import_tasks = use_case::import_tasks::DefaultImportTasksService::new(credentials.clone());
+    let import_tasks = use_case::import_tasks::DefaultImportTasksService::new(
+        credentials.clone(),
+        store.imports.clone(),
+        store.instance_id.clone(),
+    );
     let import_task = use_case::import_tasks::ImportTaskWorker(import_tasks.clone());
     let settings = initialize_settings(
         store.settings(),

@@ -187,6 +187,18 @@ impl MemoryAccountStore {
         transport: provider_openai::credential::ResponsesTransport,
         protocol: provider_openai::credential::ApiKeyProtocol,
     ) {
+        self.seed_api_key_with_secret(id, base_url, transport, protocol, "sk-api-test-only")
+            .await;
+    }
+
+    pub(crate) async fn seed_api_key_with_secret(
+        &self,
+        id: &str,
+        base_url: String,
+        transport: provider_openai::credential::ResponsesTransport,
+        protocol: provider_openai::credential::ApiKeyProtocol,
+        key: &str,
+    ) {
         let credential = provider_openai::credential::CodexCredentialCodec::encode_complete(
             provider_openai::credential::CodexCredentialData::ApiKey(
                 provider_openai::credential::ApiKeyCredentialData {
@@ -194,7 +206,7 @@ impl MemoryAccountStore {
                     installation_id: uuid::Uuid::new_v4().to_string(),
                     base_url,
                     protocol,
-                    api_key: "sk-api-test-only".to_owned(),
+                    api_key: key.to_owned(),
                     transport,
                 },
             ),
@@ -1160,6 +1172,7 @@ fn rebuild_account(current: &ProviderAccount, rebuild: AccountRebuild) -> Provid
     )
     .with_scheduling(current.concurrency_limit(), current.weight())
     .with_health(current.health().cloned().map(Arc::new))
+    .with_rpm_limit(current.rpm_limit())
     .with_quota_settings(current.quota_settings().clone(), current.quota_paused())
     .with_auto_use_quota_credits(current.auto_use_quota_credits())
     .with_refresh_schedule(rebuild.has_refresh_token, rebuild.next_refresh_at)
@@ -1415,6 +1428,7 @@ impl ProviderResourceStore for MemorySessionAffinity {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ProviderStoreError>> {
         Box::pin(async move {
             assert_eq!(provider.as_str(), "openai");
+            self.delay_operation().await;
             Ok(self
                 .resources
                 .lock()
@@ -1454,6 +1468,14 @@ impl ProviderResourceStore for MemorySessionAffinity {
                 }
                 ResourceUpdate::Replace { expected, value } if expected == entry.value => {
                     entry.value = value.to_vec()
+                }
+                ResourceUpdate::ReplaceWithTtl {
+                    expected,
+                    value,
+                    ttl,
+                } if expected == entry.value => {
+                    entry.value = value.to_vec();
+                    entry.ttl = ttl;
                 }
                 ResourceUpdate::Remove { expected } if expected == entry.value => {
                     resources.remove(key);
@@ -1831,6 +1853,7 @@ pub(crate) fn fedramp_secret(access_token: &str) -> CodexOAuthSecret {
 
 pub(crate) fn secret(access_token: &str) -> CodexOAuthSecret {
     CodexOAuthSecret {
+        pat_fedramp: false,
         access_token: SecretString::from(access_token.to_owned()),
         refresh_token: Some(SecretString::from(format!("rt-{access_token}"))),
         id_token: None,

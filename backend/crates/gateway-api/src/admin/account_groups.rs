@@ -17,12 +17,12 @@ use gateway_admin::model::{
     account_groups::{
         AccountGroupAccountSummary, AccountGroupCapacity, AccountGroupColor, AccountGroupListQuery,
         AccountGroupMutation, AccountGroupOptionsPage, AccountGroupPage, AccountGroupRecord,
-        AccountGroupUsage, CreateAccountGroup, DeleteAccountGroup, SetAccountGroupEnabled,
-        UpdateAccountGroup,
+        AccountGroupUsage, CreateAccountGroup, DeleteAccountGroup, GroupPermissionsPatch,
+        SetAccountGroupEnabled, UpdateAccountGroup,
     },
 };
 use gateway_core::{
-    account::{AccountModelAccess, FastMode},
+    account::{AccountModelAccess, FastMode, GroupPermissions},
     routing::AccountGroupId,
 };
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,14 @@ struct CreateAccountGroupRequest {
     allow_image_generation: bool,
     #[serde(default = "default_allowed")]
     allow_subagents: bool,
+    #[serde(default = "default_allowed")]
+    allow_sound: bool,
+    #[serde(default = "default_allowed")]
+    allow_video_understanding: bool,
+    #[serde(default = "default_allowed")]
+    allow_live: bool,
+    #[serde(default = "default_allowed")]
+    allow_transcription: bool,
     #[serde(default)]
     model_access: AccountModelAccess,
     #[serde(default)]
@@ -118,6 +126,10 @@ struct CreateAccountGroupRequest {
 struct UpdateAccountGroupRequest {
     allow_image_generation: Option<bool>,
     allow_subagents: Option<bool>,
+    allow_sound: Option<bool>,
+    allow_video_understanding: Option<bool>,
+    allow_live: Option<bool>,
+    allow_transcription: Option<bool>,
     model_access: Option<AccountModelAccess>,
     fast_mode: Option<FastMode>,
     id: String,
@@ -137,6 +149,10 @@ struct AccountGroupIdRequest {
 struct AccountGroupView {
     allow_image_generation: bool,
     allow_subagents: bool,
+    allow_sound: bool,
+    allow_video_understanding: bool,
+    allow_live: bool,
+    allow_transcription: bool,
     model_access: AccountModelAccess,
     fast_mode: FastMode,
     id: String,
@@ -185,8 +201,12 @@ impl From<(AccountGroupRecord, crate::time::TimePresenter)> for AccountGroupView
             name: record.name,
             description: record.description,
             fast_mode: record.fast_mode,
-            allow_image_generation: record.allow_image_generation,
-            allow_subagents: record.allow_subagents,
+            allow_image_generation: record.permissions.image_generation,
+            allow_subagents: record.permissions.subagents,
+            allow_sound: record.permissions.sound,
+            allow_video_understanding: record.permissions.video_understanding,
+            allow_live: record.permissions.live,
+            allow_transcription: record.permissions.transcription,
             model_access: record.model_access,
             color: record.color.as_str().to_owned(),
             enabled: record.enabled,
@@ -410,8 +430,14 @@ where
             .create(
                 &auth.context().mutation_context(),
                 CreateAccountGroup {
-                    allow_image_generation: request.allow_image_generation,
-                    allow_subagents: request.allow_subagents,
+                    permissions: GroupPermissions {
+                        image_generation: request.allow_image_generation,
+                        subagents: request.allow_subagents,
+                        sound: request.allow_sound,
+                        video_understanding: request.allow_video_understanding,
+                        live: request.allow_live,
+                        transcription: request.allow_transcription,
+                    },
                     model_access: request.model_access,
                     name: request.name,
                     description: request.description,
@@ -441,8 +467,14 @@ where
             .update(
                 &auth.context().mutation_context(),
                 UpdateAccountGroup {
-                    allow_image_generation: request.allow_image_generation,
-                    allow_subagents: request.allow_subagents,
+                    permissions: GroupPermissionsPatch {
+                        image_generation: request.allow_image_generation,
+                        subagents: request.allow_subagents,
+                        sound: request.allow_sound,
+                        video_understanding: request.allow_video_understanding,
+                        live: request.allow_live,
+                        transcription: request.allow_transcription,
+                    },
                     model_access: request.model_access,
                     id: group_id(request.id)?,
                     name: request.name,

@@ -1,5 +1,6 @@
 //! Codex credential 领域导出
 
+mod account_request;
 mod admin;
 mod affinity;
 mod api_key;
@@ -78,8 +79,8 @@ pub use refresh::{
 };
 pub use repository::{CodexCredentialRepository, CredentialRepositoryError};
 pub use selector::{
-    CodexAccountFailure, CodexCredentialLease, CodexCredentialSelector, CredentialSelectionError,
-    SelectCodexCredential,
+    CloudflareCookieSnapshot, CodexAccountFailure, CodexCredentialLease, CodexCredentialSelector,
+    CredentialSelectionError, SelectCodexCredential,
 };
 pub(crate) use selector::{
     CodexCyberPolicyScope, GenerationConstraints, SelectCodexProviderEndpointCredential,
@@ -88,7 +89,7 @@ pub use transport::ResponsesTransport;
 pub use types::{
     CODEX_AUTHENTICATION_KIND_OAUTH, CodexAccountProfile, CodexCookie, CodexCookieCaptureOutcome,
     CodexCredentialData, CodexCredentialPrincipal, CodexOAuthCredentialData, CodexOAuthSecret,
-    RuntimeCodexCookie, UpsertCodexCookie,
+    RuntimeCodexCookie,
 };
 
 mod diagnostics;

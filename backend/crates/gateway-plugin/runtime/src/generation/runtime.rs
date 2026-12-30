@@ -47,6 +47,8 @@ pub struct PluginRuntimeConfig {
     pub package_limits: PackageLimits,
     pub rpc_limits: RpcLimits,
     pub restart_circuit: PluginRestartCircuitConfig,
+    /// 多进程调用需要在迁移前协调不同宿主持有的会话
+    pub shared_calls: bool,
 }
 
 /// 只索引有主人的候选；当前代次仅由 Core 的发布视图持有
@@ -66,6 +68,7 @@ pub struct PluginRuntime {
     shutdown_lock: Mutex<()>,
     pub(super) processes: Arc<gateway_host::process::ProcessSupervisor>,
     pub(super) validators: Arc<Semaphore>,
+    pub(super) staged_packages: Arc<Semaphore>,
     pub(super) configuration_schemas: Arc<super::configuration::ConfigurationSchemas>,
     pub(super) log_slots: Arc<Semaphore>,
     pub(super) account_ports: Arc<PluginAccountPortSlot>,
@@ -112,6 +115,7 @@ impl PluginRuntime {
             shutdown_lock: Mutex::new(()),
             processes,
             validators: Arc::new(Semaphore::new(MAXIMUM_PARALLEL_PREPARATIONS)),
+            staged_packages: Arc::new(Semaphore::new(MAXIMUM_PARALLEL_PREPARATIONS)),
             configuration_schemas: Arc::default(),
             request_limits: Arc::default(),
             service_ports: Arc::new(crate::callback::services::ServicePorts::default()),
@@ -158,6 +162,16 @@ impl PluginRuntime {
         registry: &Arc<gateway_admin::public_service::Registry>,
     ) -> Result<(), AdminError> {
         self.service_ports.bind(registry)
+    }
+
+    pub fn bind_backup(
+        &self,
+        service: &Arc<gateway_admin::BackupExporter>,
+    ) -> Result<(), AdminError> {
+        self.service_ports
+            .backup
+            .set(crate::callback::backup::BackupPort::new(service))
+            .map_err(|_| AdminError::conflict("备份导出端口已经绑定"))
     }
 
     pub fn bind_usage_queries(

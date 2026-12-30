@@ -6,6 +6,8 @@ pub mod websocket;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::http::MiddlewareHeader;
+
 pub const HANDLE_METHOD: &str = "middleware.handle";
 pub const NEXT_METHOD: &str = "host.middleware.next";
 pub const BODY_READ_METHOD: &str = "host.middleware.body_read";
@@ -20,6 +22,16 @@ const BODY_FRAME_PREFIX: [u8; 4] = *b"GMB1";
 pub enum MiddlewareMount {
     Request,
     Attempt,
+}
+
+/// 本次实际选中账号相对已知状态归属或会话绑定的关系
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountRelation {
+    Same,
+    Different,
+    /// 尚未选号或没有归属依据
+    Unknown,
 }
 
 /// 客户端交付形态；它不授予插件访问底层 HTTP 或 WebSocket 连接
@@ -42,23 +54,20 @@ pub enum MiddlewareBodyFraming {
     RawBytes,
 }
 
-/// 一个保留顺序与重复项的 HTTP header
-///
-/// Header 值可能包含不适合日志的客户端数据，因此故意不实现 `Debug`
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MiddlewareHeader {
-    pub name: String,
-    pub value: Vec<u8>,
-}
-
 /// 对宿主保存的原始 header 集合做增量修改；未列出的项保持原样
 ///
 /// Header 值可能包含不适合日志的客户端数据，因此故意不实现 `Debug`
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum MiddlewareHeaderMutation {
-    Remove { name: String },
-    Append { name: String, value: Vec<u8> },
+    Remove {
+        name: String,
+    },
+    Append {
+        name: String,
+        #[serde(with = "crate::http::bytes")]
+        value: Vec<u8>,
+    },
 }
 
 /// `middleware.handle` 的请求头
@@ -89,6 +98,8 @@ pub struct MiddlewareRequestHead {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// 由宿主冻结，request 阶段始终为 Unknown
+    pub account_relation: AccountRelation,
     #[serde(default)]
     pub headers: Vec<MiddlewareHeader>,
 }

@@ -303,6 +303,13 @@ impl PluginPreparation for LifecycleFixture {
         self.prepare(snapshot).await
     }
 
+    fn configuration_change(
+        &self,
+        digest: &str,
+    ) -> Box<dyn gateway_admin::ports::plugins::PluginConfigurationChange + '_> {
+        Box::new(super::TestConfigurationChange(self, digest.to_owned()))
+    }
+
     async fn configuration_ready(
         &self,
         instance: PluginInstance,
@@ -1296,15 +1303,9 @@ async fn rollback_of_a_disabled_instance_never_enables_it() {
         .unwrap();
     assert_eq!(result.instance.artifact_sha256, NEW_ARTIFACT);
     assert!(!result.instance.enabled);
-    assert!(
-        fixture
-            .data
-            .lock()
-            .unwrap()
-            .saves
-            .iter()
-            .all(|saved| !saved.enabled)
-    );
+    let data = fixture.data.lock().unwrap();
+    assert_eq!(data.quiesced, 1);
+    assert!(data.saves.iter().all(|saved| !saved.enabled));
 }
 
 #[tokio::test]

@@ -56,6 +56,7 @@ struct FixtureObservabilityStore {
     account_usage: Mutex<Vec<DashboardAccountUsage>>,
     dashboard_delay: Mutex<StdDuration>,
     dashboard_summary_calls: AtomicUsize,
+    generation_reads: AtomicUsize,
     usage_summary_filters: Mutex<Vec<UsageFilter>>,
 }
 
@@ -86,6 +87,7 @@ impl FixtureObservabilityStore {
             account_usage: Mutex::new(Vec::new()),
             dashboard_delay: Mutex::new(StdDuration::ZERO),
             dashboard_summary_calls: AtomicUsize::new(0),
+            generation_reads: AtomicUsize::new(0),
             usage_summary_filters: Mutex::new(Vec::new()),
         }
     }
@@ -201,6 +203,7 @@ impl ObservabilityStore for FixtureObservabilityStore {
     }
 
     async fn analytics_cache_generation(&self) -> AdminStoreResult<u64> {
+        self.generation_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self.overview.lock().expect("overview").analytics.generation)
     }
 
@@ -350,6 +353,7 @@ impl SettingsStore for FixtureSettingsStore {
                 refresh_margin_seconds: 300,
                 refresh_concurrency: 2,
                 max_concurrent_per_account: self.max_concurrent_per_account,
+                max_rpm_per_account: 0,
                 max_waiting_per_key: 0,
                 max_waiting_per_account: 0,
                 key_queue_timeout_seconds: 30,
@@ -424,6 +428,52 @@ async fn observability_services(store: Arc<FixtureObservabilityStore>) -> AdminS
         .provider(super::dashboard_profile_provider())
         .build()
         .await
+}
+
+pub(super) async fn historical_peer_flags(
+    peer: Arc<dyn gateway_admin::ports::peer::PeerUpstreamService>,
+    ids: &[String],
+) -> (Vec<Option<bool>>, Vec<Option<bool>>) {
+    let now = Utc::now();
+    let range = observation_range(now);
+    let store = Arc::new(FixtureObservabilityStore::new(range));
+    store.replace_usage_records(
+        ids.iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let mut record = total_record(&format!("request_{index}"), None, "unknown", now);
+                record.provider_account_ref = Some(id.clone());
+                record
+            })
+            .collect(),
+    );
+    store.replace_diagnostics(DiagnosticsObservation {
+        analytics: Default::default(),
+        total_request_count: ids.len() as u64,
+        items: ids.iter().map(|id| diagnostic(id, 1)).collect(),
+    });
+    let services = super::AdminHarness::new()
+        .observability(store)
+        .upstream_info(peer)
+        .build()
+        .await;
+    let service = services.observability();
+    let page = service.usage_records(usage_query(now)).await.unwrap();
+    let diagnostics = service
+        .diagnostics(range, UsageFilter::default(), DiagnosticDimension::Account)
+        .await
+        .unwrap();
+    (
+        page.items
+            .iter()
+            .map(|item| item.provider_account_upstream_peer)
+            .collect(),
+        diagnostics
+            .items
+            .iter()
+            .map(|item| item.account_upstream_peer)
+            .collect(),
+    )
 }
 
 async fn observability_services_with_calculated_billing(

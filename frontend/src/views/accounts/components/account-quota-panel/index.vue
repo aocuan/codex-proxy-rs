@@ -5,9 +5,10 @@ import { ZDialog, ZEmpty, ZScrollbar } from '@codex-proxy/ui'
 
 import { ChartNoAxesCombined, Link2, MonitorSmartphone, RefreshCw, TicketCheck, UserRound } from '@lucide/vue'
 
-import { computed, shallowRef, watch } from 'vue'
+import { computed, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
+import { useRefreshSpin } from '@/composables/useRefreshSpin'
 import { formatRelativeTime } from '@/utils/relative-time'
 import { groupedAccountQuotaWindows, orderedPanelQuotaWindows } from '../../constants'
 import AccountDevicesModal from '../account-devices-modal/index.vue'
@@ -33,6 +34,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n({ useScope: 'global' })
+const spinning = useRefreshSpin(() => props.refreshing, useTemplateRef('refreshIcon'))
 const poolWindows = usePoolQuotaWindows(() => props.account)
 const hasUpstreamPool = computed(() => props.account.upstream?.discovered && (
   props.account.upstream.pool || props.account.upstream.maxConcurrency != null || props.account.upstream.requestsPerMinute != null
@@ -87,7 +89,7 @@ watch(() => props.account.capabilities.quotaForecast, (available) => {
 <template>
   <section class="flex max-h-72 min-h-0 min-w-0 flex-col rounded-lg bg-z-bg-container p-4 shadow-z-tertiary">
     <div class="mb-3 grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1">
-      <h3 class="m-0 text-z-lg font-heavy text-z-text">
+      <h3 class="m-0 text-z-lg font-heavy text-z-text" :class="{ 'min-h-z-control-sm': hasActions }">
         {{ account.upstream?.discovered ? t('accounts.upstream.quota') : t('accounts.quota.accountLimit') }}
       </h3>
       <p
@@ -97,7 +99,7 @@ watch(() => props.account.capabilities.quotaForecast, (available) => {
         <AccountPlanBadge v-if="hasPlanBadge" :upstream="account.upstream" :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" size="sm" class="shrink-0" />
         <span v-if="lastRefreshed" class="min-w-0 truncate">{{ lastRefreshed }}</span>
       </p>
-      <div v-if="hasActions" class="col-start-2 row-start-1 flex items-center gap-0.5 [&_svg]:size-3.5 [&_svg]:stroke-2">
+      <div v-if="hasActions" class="col-start-2 row-start-1 flex h-lh items-center gap-0.5 text-z-lg [&_svg]:size-3.5 [&_svg]:stroke-2">
         <QuotaActionButton
           v-if="hasPersonalInfo"
           :label="t('accounts.quota.viewPersonalInformation')"
@@ -152,12 +154,14 @@ watch(() => props.account.capabilities.quotaForecast, (available) => {
         <QuotaActionButton
           v-if="account.capabilities.quotaRefresh"
           :label="needsPeerDiscovery ? t('accounts.actions.discoverPeer') : t('accounts.quotaForecast.refreshQuota')"
-          :loading="refreshing"
-          :disabled="refreshing"
+          :loading="spinning"
+          :disabled="spinning"
           @click="emit('refreshQuota', account.id)"
         >
           <template #loading>
-            <RefreshCw class="size-3.5 animate-spin motion-reduce:animate-none" />
+            <span ref="refreshIcon" class="inline-flex motion-safe:animate-spin">
+              <RefreshCw class="size-3.5" aria-hidden="true" />
+            </span>
           </template>
           <Link2 v-if="needsPeerDiscovery" class="size-3.5" />
           <RefreshCw v-else class="size-3.5" />

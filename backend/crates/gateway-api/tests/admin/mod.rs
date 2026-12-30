@@ -203,6 +203,8 @@ impl AdminTestFixture {
             plugin_ports.clone(),
             plugin_ports.clone(),
             plugin_ports.clone(),
+            uuid::Uuid::now_v7().to_string(),
+            Arc::new(ImportProgress::default()),
         );
         let provider_quota = Arc::new(Mutex::new(None));
         let provider_quota_gate = Arc::new(Mutex::new(None));
@@ -743,8 +745,7 @@ impl MemoryAccountGroupStore {
             (
                 primary_id.clone(),
                 AccountGroupRecord {
-                    allow_image_generation: true,
-                    allow_subagents: true,
+                    permissions: Default::default(),
                     model_access: Default::default(),
                     fast_mode: FastMode::Default,
                     id: primary_id,
@@ -768,8 +769,7 @@ impl MemoryAccountGroupStore {
             (
                 secondary_id.clone(),
                 AccountGroupRecord {
-                    allow_image_generation: true,
-                    allow_subagents: true,
+                    permissions: Default::default(),
                     model_access: Default::default(),
                     fast_mode: FastMode::Default,
                     id: secondary_id,
@@ -935,8 +935,7 @@ impl AccountGroupStore for MemoryAccountGroupStore {
         let mut state = self.state.lock().expect("account groups");
         let now = Utc::now();
         let record = AccountGroupRecord {
-            allow_image_generation: command.allow_image_generation,
-            allow_subagents: command.allow_subagents,
+            permissions: command.permissions,
             model_access: command.model_access,
             fast_mode: command.fast_mode,
             id: command.id.clone(),
@@ -973,14 +972,26 @@ impl AccountGroupStore for MemoryAccountGroupStore {
         if let Some(fast_mode) = command.fast_mode {
             record.fast_mode = fast_mode;
         }
-        if let Some(allowed) = command.allow_subagents {
-            record.allow_subagents = allowed;
+        if let Some(value) = command.permissions.image_generation {
+            record.permissions.image_generation = value;
+        }
+        if let Some(value) = command.permissions.subagents {
+            record.permissions.subagents = value;
+        }
+        if let Some(value) = command.permissions.sound {
+            record.permissions.sound = value;
+        }
+        if let Some(value) = command.permissions.video_understanding {
+            record.permissions.video_understanding = value;
+        }
+        if let Some(value) = command.permissions.transcription {
+            record.permissions.transcription = value;
+        }
+        if let Some(value) = command.permissions.live {
+            record.permissions.live = value;
         }
         if let Some(model_access) = command.model_access {
             record.model_access = model_access;
-        }
-        if let Some(allowed) = command.allow_image_generation {
-            record.allow_image_generation = allowed;
         }
         record.updated_at = Utc::now();
         mutation(&mut state, command.id, true)
@@ -2112,6 +2123,7 @@ fn test_runtime_settings() -> RuntimeSettings {
             refresh_margin_seconds: 3_600,
             refresh_concurrency: 2,
             max_concurrent_per_account: 3,
+            max_rpm_per_account: 0,
             max_waiting_per_key: 0,
             max_waiting_per_account: 0,
             key_queue_timeout_seconds: 30,
@@ -2204,6 +2216,15 @@ fn unavailable_system() -> SystemOperationError {
 
 #[async_trait]
 impl gateway_admin::ports::reset_credit_automation::ResetCreditAutomationStore for UnusedStore {
+    async fn try_lock_reset_credit(
+        &self,
+        _: &str,
+    ) -> AdminStoreResult<
+        Option<Box<dyn gateway_admin::ports::reset_credit_automation::ResetCreditGuard>>,
+    > {
+        Ok(None)
+    }
+
     async fn reset_credit_automation(
         &self,
         _: &str,
@@ -2242,5 +2263,32 @@ impl gateway_admin::ports::account_schedules::AccountScheduleStore for UnusedSto
         _: &gateway_admin::model::MutationContext,
     ) -> AdminStoreResult<gateway_admin::model::Revision> {
         unreachable!()
+    }
+}
+
+#[derive(Default)]
+struct ImportProgress {
+    tasks: std::sync::Mutex<Vec<gateway_admin::ports::import_tasks::ImportTaskRecord>>,
+    clock: std::sync::OnceLock<(tokio::time::Instant, chrono::DateTime<chrono::Utc>)>,
+}
+
+impl gateway_admin::ports::import_tasks::ImportTaskStore for ImportProgress {
+    fn transact<'a>(
+        &'a self,
+        _: gateway_admin::ports::import_tasks::ImportTaskScope,
+        edit: &'a mut gateway_admin::ports::import_tasks::ImportTaskEdit<'_>,
+    ) -> futures::future::BoxFuture<'a, Result<(), gateway_admin::model::AdminError>> {
+        Box::pin(async move {
+            let (start, utc) = self
+                .clock
+                .get_or_init(|| (tokio::time::Instant::now(), chrono::Utc::now()));
+            let now = *utc + chrono::Duration::from_std(start.elapsed()).unwrap();
+            let mut tasks = self.tasks.lock().unwrap();
+            tasks.retain(|task| {
+                task.finished_at
+                    .is_none_or(|end| end + chrono::Duration::hours(1) > now)
+            });
+            edit(&mut tasks, now)
+        })
     }
 }

@@ -1,8 +1,9 @@
 //! 请求认证时冻结的账号范围与目录，不依赖路由选择器
 
-use super::{AccountModelAccess, FastMode, ProviderAccountId};
+use super::{AccountModelAccess, FastMode, GroupFeature, GroupPermissions, ProviderAccountId};
 use crate::identity::ProviderKind;
 use crate::validation::{IdentifierError, RoutingError};
+use indexmap::IndexMap;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -105,11 +106,13 @@ impl RuntimeAccount {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeAccountDirectory {
     pub schedules: super::duty::AccountSchedules,
-    accounts: BTreeMap<ProviderAccountId, RuntimeAccount>,
+    // 从有序输入一次性构造，冻结后保留原遍历顺序并支持按 ID 常数期望时间查找
+    accounts: IndexMap<ProviderAccountId, RuntimeAccount>,
     providers_with_accounts: BTreeSet<ProviderKind>,
     providers_by_group: BTreeMap<AccountGroupId, BTreeSet<ProviderKind>>,
     group_model_access: BTreeMap<AccountGroupId, AccountModelAccess>,
     group_fast_modes: BTreeMap<AccountGroupId, FastMode>,
+    group_permissions: BTreeMap<AccountGroupId, GroupPermissions>,
 }
 
 impl RuntimeAccountDirectory {
@@ -128,11 +131,12 @@ impl RuntimeAccountDirectory {
         }
         Self {
             schedules: Default::default(),
-            accounts,
+            accounts: accounts.into_iter().collect(),
             providers_with_accounts,
             providers_by_group,
             group_model_access: BTreeMap::new(),
             group_fast_modes: BTreeMap::new(),
+            group_permissions: BTreeMap::new(),
         }
     }
 
@@ -155,6 +159,22 @@ impl RuntimeAccountDirectory {
     pub fn with_group_fast_modes(mut self, policies: BTreeMap<AccountGroupId, FastMode>) -> Self {
         self.group_fast_modes = policies;
         self
+    }
+
+    #[must_use]
+    pub fn with_group_permissions(
+        mut self,
+        policies: BTreeMap<AccountGroupId, GroupPermissions>,
+    ) -> Self {
+        self.group_permissions = policies;
+        self
+    }
+
+    fn permissions_for(&self, group: &AccountGroupId) -> GroupPermissions {
+        self.group_permissions
+            .get(group)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub(crate) fn accounts_in_group(
@@ -302,21 +322,38 @@ impl ClientRoutingScope {
 /// 一次认证随 RuntimeSnapshot 冻结的账号目录与 Key 权限
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrozenAccountScope {
-    allow_image_generation: bool,
-    allow_subagents: bool,
+    permissions: GroupPermissions,
+    common_permissions: GroupPermissions,
     fast_mode_override: Option<FastMode>,
     request_profiles: BTreeMap<ProviderKind, super::OpaqueProviderData>,
     directory: Arc<RuntimeAccountDirectory>,
     client_scope: ClientRoutingScope,
+    // 功能权限只收窄本次请求，不能覆盖 Key 原有的启用分组
+    request_group_ids: Option<Arc<BTreeSet<AccountGroupId>>>,
     provider_kinds: Arc<BTreeSet<ProviderKind>>,
     allowed_account_ids: Option<Arc<BTreeSet<ProviderAccountId>>>,
     excluded_account_ids: Arc<BTreeSet<ProviderAccountId>>,
 }
 
 impl FrozenAccountScope {
+    /// 仅用于判断是否值得缩小重查范围，不代替分组、模型与排除条件的实际授权
+    #[must_use]
+    pub fn account_count_upper_bound(&self) -> usize {
+        let count = self.directory.accounts.len();
+        self.allowed_account_ids
+            .as_ref()
+            .map_or(count, |ids| count.min(ids.len()))
+    }
+
     /// 枚举冻结权限实际允许的账号，保留所有分组和请求局部约束
     pub fn allowed_account_ids(&self) -> impl Iterator<Item = &ProviderAccountId> {
-        self.directory.accounts.keys().filter(|id| self.allows(id))
+        let restricted = self.allowed_account_ids.as_deref();
+        let all = restricted.is_none().then(|| self.directory.accounts.keys());
+        restricted
+            .into_iter()
+            .flatten()
+            .chain(all.into_iter().flatten())
+            .filter(|id| self.allows(id))
     }
 
     /// 共享 Key 删除最后一个分组后保持空池，不得回退到全池
@@ -328,21 +365,50 @@ impl FrozenAccountScope {
         self
     }
 
-    /// Key 绑定分组合并后的生图权限，与账号成员资格一同冻结
+    /// 附加整把 Key 的功能限制
     #[must_use]
-    pub const fn with_image_generation(mut self, allowed: bool) -> Self {
-        self.allow_image_generation = allowed;
+    pub const fn with_permissions(mut self, permissions: GroupPermissions) -> Self {
+        self.permissions.restrict(permissions);
+        self.common_permissions.restrict(permissions);
         self
     }
 
     #[must_use]
-    pub const fn allows_image_generation(&self) -> bool {
-        self.allow_image_generation
+    pub const fn permissions(&self) -> GroupPermissions {
+        self.permissions
     }
 
     #[must_use]
-    pub const fn allows_subagents(&self) -> bool {
-        self.allow_subagents
+    pub const fn common_permissions(&self) -> GroupPermissions {
+        self.common_permissions
+    }
+
+    /// 同一次请求逐项收窄启用分组，保留原始绑定用于历史记录和插件上下文
+    pub fn for_feature(&self, feature: GroupFeature) -> Result<Self, GroupFeature> {
+        if !self.permissions.allows(feature) {
+            return Err(feature);
+        }
+        let mut scope = self.clone();
+        if !self.common_permissions.allows(feature)
+            && let Some(groups) = &mut scope.request_group_ids
+        {
+            let ids = Arc::make_mut(groups);
+            ids.retain(|id| self.directory.permissions_for(id).allows(feature));
+            let providers = self.directory.providers_for_groups(ids.iter());
+            Arc::make_mut(&mut scope.provider_kinds).retain(|kind| providers.contains(kind));
+            let (mut any, mut all) = GroupPermissions::aggregate(
+                ids.iter().map(|id| self.directory.permissions_for(id)),
+            );
+            any.restrict(self.permissions);
+            all.restrict(self.permissions);
+            scope.permissions = any;
+            scope.common_permissions = all;
+        }
+        Ok(scope)
+    }
+
+    pub(crate) fn needs_generation_filter(&self) -> bool {
+        !self.common_permissions.image_generation || !self.common_permissions.subagents
     }
 
     /// 与 Key 授权范围一同冻结；具体字段只由对应 Provider 解释
@@ -363,12 +429,6 @@ impl FrozenAccountScope {
     #[must_use]
     pub fn request_profiles(&self) -> &BTreeMap<ProviderKind, super::OpaqueProviderData> {
         &self.request_profiles
-    }
-
-    #[must_use]
-    pub const fn with_subagents(mut self, allowed: bool) -> Self {
-        self.allow_subagents = allowed;
-        self
     }
 
     /// 显式请求覆盖独立于分组策略；None 表示按选中账号的有效分组计算
@@ -403,17 +463,39 @@ impl FrozenAccountScope {
 
     #[must_use]
     pub fn new(directory: Arc<RuntimeAccountDirectory>, client_scope: ClientRoutingScope) -> Self {
-        let provider_kinds = match &client_scope {
-            ClientRoutingScope::AllAccounts => Arc::new(directory.providers_with_accounts.clone()),
-            ClientRoutingScope::Restricted { provider_kinds, .. } => Arc::clone(provider_kinds),
+        let (provider_kinds, request_group_ids) = match &client_scope {
+            ClientRoutingScope::AllAccounts => {
+                (Arc::new(directory.providers_with_accounts.clone()), None)
+            }
+            ClientRoutingScope::Restricted {
+                provider_kinds,
+                enabled_group_ids,
+                ..
+            } => (
+                Arc::clone(provider_kinds),
+                Some(Arc::clone(enabled_group_ids)),
+            ),
+        };
+        let (permissions, common_permissions) = match &client_scope {
+            ClientRoutingScope::AllAccounts => {
+                (GroupPermissions::default(), GroupPermissions::default())
+            }
+            ClientRoutingScope::Restricted {
+                enabled_group_ids, ..
+            } => GroupPermissions::aggregate(
+                enabled_group_ids
+                    .iter()
+                    .map(|id| directory.permissions_for(id)),
+            ),
         };
         Self {
-            allow_image_generation: true,
-            allow_subagents: true,
+            permissions,
+            common_permissions,
             fast_mode_override: None,
             request_profiles: BTreeMap::new(),
             directory,
             client_scope,
+            request_group_ids,
             provider_kinds,
             allowed_account_ids: None,
             excluded_account_ids: Arc::default(),
@@ -475,6 +557,20 @@ impl FrozenAccountScope {
         Arc::make_mut(&mut self.excluded_account_ids).extend(accounts);
     }
 
+    /// 仅判断目录中的账号是否已不属于 Key 的任何启用分组，不用于请求准入
+    #[must_use]
+    pub fn excluded_by_client_groups(&self, account_id: &ProviderAccountId) -> bool {
+        let ClientRoutingScope::Restricted {
+            enabled_group_ids, ..
+        } = &self.client_scope
+        else {
+            return false;
+        };
+        self.directory
+            .account(account_id)
+            .is_some_and(|account| account.group_ids().is_disjoint(enabled_group_ids))
+    }
+
     #[must_use]
     pub fn allows(&self, account_id: &ProviderAccountId) -> bool {
         self.allows_with_policy(account_id, |_| true)
@@ -498,12 +594,7 @@ impl FrozenAccountScope {
         {
             return false;
         }
-        match &self.client_scope {
-            ClientRoutingScope::AllAccounts => true,
-            ClientRoutingScope::Restricted { .. } => {
-                self.matching_groups(account, accepts).next().is_some()
-            }
-        }
+        self.request_group_ids.is_none() || self.matching_groups(account, accepts).next().is_some()
     }
 
     fn matching_groups<'a>(
@@ -511,12 +602,7 @@ impl FrozenAccountScope {
         account: &'a RuntimeAccount,
         accepts: impl Fn(&AccountModelAccess) -> bool + 'a,
     ) -> impl Iterator<Item = &'a AccountGroupId> {
-        let enabled = match &self.client_scope {
-            ClientRoutingScope::AllAccounts => None,
-            ClientRoutingScope::Restricted {
-                enabled_group_ids, ..
-            } => Some(enabled_group_ids),
-        };
+        let enabled = self.request_group_ids.as_deref();
         account.group_ids().iter().filter(move |id| {
             enabled.is_some_and(|groups| groups.contains(*id))
                 && self
@@ -553,10 +639,7 @@ impl FrozenAccountScope {
     /// 只报告所有已启用绑定分组均明确拒绝模型的情况，空池沿用原路由错误
     #[must_use]
     pub fn groups_deny_model(&self, upstream_model: Option<&str>) -> bool {
-        let ClientRoutingScope::Restricted {
-            enabled_group_ids, ..
-        } = &self.client_scope
-        else {
+        let Some(enabled_group_ids) = &self.request_group_ids else {
             return false;
         };
         !enabled_group_ids.is_empty()

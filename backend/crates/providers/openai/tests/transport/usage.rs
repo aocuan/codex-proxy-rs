@@ -40,7 +40,7 @@ async fn exact_limit_success_body_should_be_accepted() {
 }
 
 #[tokio::test]
-async fn fetch_should_use_wham_usage_headers_only() {
+async fn cli_usage_should_only_send_core_account_headers() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/codex/usage"))
@@ -65,8 +65,7 @@ async fn fetch_should_use_wham_usage_headers_only() {
             parent_thread_id: Some("parent-1"),
             cookie_header: Some("session=old"),
             installation_id: Some("install-1"),
-            client_api_key_id: None,
-            provider_account_id: None,
+            correlation_scope: None,
             session_id: Some("session-1"),
             thread_id: Some("thread-1"),
             client_request_id: Some("client-request-1"),
@@ -98,7 +97,7 @@ async fn fetch_should_use_wham_usage_headers_only() {
         headers
             .get("user-agent")
             .and_then(|value| value.to_str().ok()),
-        Some("codex_cli_rs/0.144.0 (linux 6.8; x86_64) xterm (codex_cli_rs; 1.0.0)")
+        Some("codex_cli_rs/0.144.0 (linux 6.8; x86_64) xterm")
     );
     let quota_header_names = headers
         .keys()
@@ -456,11 +455,12 @@ fn client(base_url: &str) -> CodexBackendClient {
 
 fn profile() -> CodexWireProfileState {
     CodexWireProfileState::new(CodexWireProfile {
-        client_kind: provider_openai::profile::selection::ClientKind::Desktop,
+        client_kind: provider_openai::profile::selection::ClientKind::Cli,
         originator: "codex_cli_rs".to_owned(),
         codex_version: "0.144.0".to_owned(),
-        desktop_version: "1.0.0".to_owned(),
-        desktop_build: "1".to_owned(),
+        desktop_version: String::new(),
+        desktop_build: String::new(),
+        chromium_major: None,
         os_type: "linux".to_owned(),
         os_version: "6.8".to_owned(),
         arch: "x86_64".to_owned(),
@@ -491,8 +491,7 @@ fn context() -> CodexRequestContext<'static> {
         parent_thread_id: None,
         cookie_header: None,
         installation_id: None,
-        client_api_key_id: None,
-        provider_account_id: None,
+        correlation_scope: None,
         session_id: None,
         thread_id: None,
         client_request_id: None,

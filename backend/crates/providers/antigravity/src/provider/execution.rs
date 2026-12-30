@@ -4,7 +4,7 @@ use super::AntigravityProvider;
 use crate::transport::{UpstreamResponse, unsent};
 use futures::StreamExt;
 use gateway_core::{
-    account::AccountEligibilityPolicy,
+    account::{AccountEligibilityPolicy, AccountRelation},
     engine::{
         AttemptContext,
         provider::{
@@ -12,6 +12,7 @@ use gateway_core::{
         },
     },
     error::{ProviderError, ProviderErrorKind as Kind},
+    event::{FinishReason, GatewayEvent},
     operation::Operation,
     upstream::{UpstreamSendState, UpstreamTransport},
 };
@@ -110,6 +111,14 @@ impl AntigravityProvider {
                 .get(self.kind.as_str())
                 .and_then(|models| models.get(model.as_str())),
         );
+        let account_switch = selected.affinity_relation == AccountRelation::Different
+            || ctx
+                .account_state_owner()
+                .is_some_and(|owner| !owner.matches(&self.kind, selected.account.id()));
+        let relation = ctx
+            .state_owner_relation(&self.kind, selected.account.id(), None)
+            .or_binding(selected.affinity_relation);
+        let ctx = ctx.with_account_relation(relation);
         let terminal_context = ctx.clone();
         ctx.execute_middleware(
             request.operation().clone(),
@@ -132,7 +141,7 @@ impl AntigravityProvider {
                     (operation, translator, None)
                 };
                 let headers = crate::transport::request_headers(
-                    &operation, headers, selected.account_switch, profile.passthrough, native_api,
+                    &operation, headers, account_switch, profile.passthrough, native_api,
                 );
                 let resource = match &selected.material {
                     crate::credential::Authentication::OAuth(_) => {
@@ -235,12 +244,24 @@ impl AntigravityProvider {
                         {
                             pending_credit = Some(credit);
                         }
-                        let terminal = event.as_ref().map_or(true, |event| event.canonical_facts().iter().any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_))));
-                        if terminal && let Some(credit) = pending_credit.take() {
+                        let completed = event.as_ref().ok().and_then(|event| event.canonical_facts().iter().find_map(|fact| match fact {
+                            GatewayEvent::Completed(meta) => Some(meta),
+                            _ => None,
+                        }));
+                        if (event.is_err() || completed.is_some()) && let Some(credit) = pending_credit.take() {
                             // 正文立即交付，只在终态前合并一次余额写入，不创建脱离请求的任务
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_millis(100),
                                 feedback.quota.record_credit(&selected.account, &credit, quota_started_at),
+                            ).await;
+                        } else if records_account_feedback && !native_api && !counted && !search
+                            && terminal_context.is_diagnostic_required_account()
+                            && matches!(completed.and_then(|meta| meta.finish_reason()), Some(FinishReason::Stop | FinishReason::Length | FinishReason::ToolCall))
+                        {
+                            // 只有指定账号的诊断能绕过分组拒绝，普通请求成功无需额外读写
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(100),
+                                feedback.quota.record_successful_probe(&selected.account, model.as_str(), quota_started_at),
                             ).await;
                         }
                         let event = match event {
